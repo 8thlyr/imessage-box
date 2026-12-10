@@ -40,8 +40,8 @@ changing anything.
 |---|---|
 | CPU | x86_64 with VT-x or AMD-V, and AVX2 (Ventura needs it). Intel is tested; OSX-KVM reports modern Ryzen works. |
 | Virtualization | `/dev/kvm`. On a cloud VM that means nested virtualization must be on (GCP `--enable-nested-virtualization`, Azure Dv3/Ev3 and newer, Proxmox `cpu: host`, or a bare-metal instance). `install.sh` detects a VM without it and says so. |
-| RAM | 4 GB for the VM plus ~0.5 GB (set `RAM_MB`). |
-| Disk | ~45 GB free during install; the image is ~16 GB afterwards. It grows with use and does not shrink when macOS deletes files (TRIM does not work in this VM yet). Plus ~4 GB download cache. |
+| RAM | 4 GB for the VM plus ~0.5 GB (set `RAM_MB`; 3072 MB works with `TRIM_GUEST=1`). |
+| Disk | ~45 GB free during install; ~8-9 GB zstd-compressed base image plus a small thin overlay afterwards. Run `./vm.sh compact` anytime to reclaim deleted space. Plus ~1-4 GB download cache. |
 | Distro | Arch, Debian/Ubuntu, Fedora (openSUSE best effort). Packages are installed with your package manager; `sudo` is used for that, the kvm module setting and the systemd unit. RHEL/CentOS `qemu-kvm` lacks the `isa-applesmc` device and will not work. |
 | Network | Outbound HTTPS to Apple (macOS download, iMessage) and GitHub (OSX-KVM, OpenCore, BlueBubbles). |
 
@@ -75,13 +75,16 @@ to `state/logs/guest-events.log`; screenshots of each phase to `state/shots/`.
 7. **Provisioning from Recovery**: `guest/stage2.sh` creates the admin user with `dscl`
    directly on the installed disk, marks Setup Assistant done, writes auto-login, enables ssh,
    turns off updates and blocks BlueBubbles' Cloudflare/ngrok tunnel hosts.
-8. **First boot**: `guest/firstboot.sh` (a one-shot LaunchDaemon) installs BlueBubbles, sets
-   its config (password, port 1234, manual/dynamic-DNS URL, no tunnel, no update checks),
-   grants its privacy permissions and adds a login agent.
-9. **Snapshot**: the clean disk becomes a read-only `base.qcow2` with a thin overlay on top.
-   `./vm.sh reset` goes back to it in seconds instead of reinstalling.
-10. **Service**: a systemd unit `imessage-box.service` starts the VM at boot and shuts it down
-    cleanly. `--no-service` skips it.
+8. **First boot**: `guest/firstboot.sh` (a one-shot LaunchDaemon) trims non-iMessage macOS bloat
+   (Spotlight, Time Machine, animations, Siri, Photos ML, telemetry), installs BlueBubbles, sets
+   its config (password, port 1234, manual/dynamic-DNS URL, no tunnel, no update checks), grants
+   its privacy permissions, and adds login and keepalive agents.
+9. **Snapshot**: the clean disk is compressed with zstd into a read-only `base.qcow2` (~8-9 GB)
+   with a thin uncompressed overlay on top. `./vm.sh reset` goes back to it in seconds instead of
+   reinstalling.
+10. **Service**: a systemd unit `imessage-box.service` starts the VM at boot with cgroup memory,
+    CPU and I/O guardrails, and shuts it down cleanly. `--no-service` skips it. VNC stays off in
+    steady state until you run `./vm.sh vnc on`.
 
 `./install.sh --smoke-test` stops after step 5 plus a Recovery boot: it proves the host can
 boot macOS and that the Terminal automation works, and erases nothing. It took 2 minutes on
@@ -91,12 +94,13 @@ the test host once the ~1 GB of downloads were cached.
 
 | Command | |
 |---|---|
-| `./status.sh` | VM, service, BlueBubbles, iMessage account. Exit 0 = all good, 2 = not signed in. |
+| `./status.sh` | VM, RAM/CPU/disk usage, service, VNC state, BlueBubbles, iMessage account. Exit 0 = all good, 2 = not signed in. |
 | `./signin.sh` | Apple ID sign-in. `--force` to redo it. |
 | `./vm.sh start\|stop\|restart` | Start/stop (use `sudo systemctl ... imessage-box` when the unit is installed). |
 | `./vm.sh ssh [cmd]` | Shell in the guest (key auth, 127.0.0.1 only). |
-| `./vm.sh vnc` | VNC address and password file, for anything you want to see or click. |
+| `./vm.sh vnc [on\|off\|status]` | Toggle the on-demand VNC listener (off by default in steady state). |
 | `./vm.sh shot [name]` | Screenshot to `state/shots/`. |
+| `./vm.sh compact` | Stop the VM, reclaim sparse/zeroed space in `disk.qcow2`, and restart. |
 | `./vm.sh reset` | Back to the clean post-install disk. Signs iMessage out. |
 | `./uninstall.sh` | Stop and delete everything except the download cache (`--purge-cache` too). |
 
@@ -111,8 +115,18 @@ Copy `box.conf.example` to `box.conf`. The settings you are most likely to chang
 - `BIND_ADDR` (default `127.0.0.1`): where BlueBubbles and VNC listen on the host. For a phone
   to reach the box, use a private address such as the host's Tailscale IP. Do not expose these
   ports to the internet: the API is guarded by one password and VNC by an 8-character one.
+- `VNC_MODE` (default `ondemand`): keeps VNC disabled in steady state (`-vnc none`); run
+  `./vm.sh vnc on` whenever you need the screen and `./vm.sh vnc off` afterwards. Set `always` to
+  keep VNC listening continuously.
 - `BB_PORT`, `VNC_PORT`, `SSH_PORT`, `PROV_PORT`, `VM_NAME`: to run more than one box per host.
 - `SERVER_URL`: the URL BlueBubbles hands its clients, if it differs from `http://BIND_ADDR:BB_PORT`.
+- `RAM_MB`, `CPUS`, `MEM_HIGH_MB`, `MEM_MAX_MB`, `CPU_QUOTA`, `IO_WEIGHT`: VM size and systemd
+  cgroup guardrails so the VM cannot starve other services on a shared host.
+- `COMPRESS_BASE` (default `1`) and `TRIM_GUEST` (default `1`): zstd-compresses the read-only
+  base image and disables non-iMessage macOS background agents (Spotlight, Time Machine, Siri,
+  Photos ML, animations, telemetry).
+- `DISK_BUS` (default `sata`): tested AHCI SATA controller. Set `nvme` to experiment with QEMU's
+  emulated NVMe controller for higher IOPS and native macOS TRIM.
 - `SIP` (default `off`; set `SIP=on` in `box.conf` to keep it on): see below.
 
 ### SIP and permissions
@@ -124,7 +138,7 @@ BlueBubbles needs Full Disk Access (to read the Messages database), Accessibilit
 Automation of Messages. macOS only lets a user grant those in System Settings, unless SIP is off,
 in which case `firstboot.sh` writes them into the TCC databases itself.
 
-With `SIP=on`, after install open VNC (`./vm.sh vnc`) and in System Settings > Privacy &
+With `SIP=on`, after install open VNC (`./vm.sh vnc on`) and in System Settings > Privacy &
 Security turn on BlueBubbles under Full Disk Access and Accessibility; the first message sent
 asks to let BlueBubbles control Messages (click OK). `install.sh` warns when this is needed.
 
@@ -168,6 +182,7 @@ lib/common.sh    config defaults, logging, helpers
 lib/boxctl.py    QMP, screen/keyboard automation, install server, OpenCore/SMBIOS/kcpassword
 guest/stage1.sh  Recovery: erase + startosinstall
 guest/stage2.sh  Recovery: user, auto-login, ssh, first-boot payload
-guest/firstboot.sh  first boot: BlueBubbles, permissions
+guest/firstboot.sh  first boot: guest trimming, BlueBubbles, keepalive, permissions
+tests/test_boxctl.py  stdlib unit and QMP tests for boxctl.py
 state/           per-box disks, secrets, logs (gitignored)
 ```

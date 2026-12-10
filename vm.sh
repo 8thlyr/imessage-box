@@ -5,25 +5,35 @@
 #   ./vm.sh restart
 #   ./vm.sh ssh [CMD...]     shell in the guest as the box user
 #   ./vm.sh shot [NAME]      screenshot to state/shots/NAME.png
-#   ./vm.sh vnc              print VNC address and password file
+#   ./vm.sh vnc [on|off|status]  toggle or show the VNC listener (off by default in steady state)
+#   ./vm.sh compact          stop the VM, reclaim sparse/zeroed space in disk.qcow2, and restart
 #   ./vm.sh reset            go back to the clean post-install image (signs out of iMessage)
 # BOOT_MODE=install|recovery|run (default: state/vm/boot-mode, else run) selects the OpenCore image.
 set -euo pipefail
 . "$(dirname "$0")/lib/common.sh"
 
+vnc_at_start() { [[ "$1" != run || "$VNC_MODE" == always ]]; }
+
 qemu_args() {
-  local mode="$1" osk mac oc
+  local mode="$1" osk mac oc vnc_arg
   osk="$(cat "$VMD/osk")"
   mac="$(cat "$SECRETS/smbios-rom-mac")"   # NIC MAC == OpenCore ROM, required for iMessage
   oc="$VMD/opencore-$mode.qcow2"
+  if vnc_at_start "$mode"; then
+    vnc_arg="$BIND_ADDR:$((VNC_PORT - 5900)),password=on"
+  else
+    vnc_arg="none,password=on"
+  fi
   # shellcheck disable=SC2054  # commas belong to qemu option values
   ARGS=(
     -name "$VM_NAME" -daemonize -pidfile "$PIDFILE"
     -enable-kvm -m "$RAM_MB"
     -cpu Skylake-Client,-hle,-rtm,kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt,check
-    -machine q35
+    -machine q35,vmport=off
+    -nodefaults -no-user-config
+    -rtc base=utc,clock=host,driftfix=slew
     -smp "$CPUS,cores=$CPUS,sockets=1,threads=1"
-    -device qemu-xhci,id=xhci
+    -device qemu-xhci,id=xhci,p2=4,p3=0
     -device usb-kbd,bus=xhci.0 -device usb-tablet,bus=xhci.0
     -device "isa-applesmc,osk=$osk"
     -drive "if=pflash,format=raw,readonly=on,file=$VMD/OVMF_CODE_4M.fd"
@@ -32,13 +42,22 @@ qemu_args() {
     -device ich9-ahci,id=sata
     -drive "id=OpenCoreBoot,if=none,snapshot=on,format=qcow2,file=$oc"
     -device ide-hd,bus=sata.2,drive=OpenCoreBoot
-    -drive "id=MacHDD,if=none,file=$VMD/disk.qcow2,format=qcow2,discard=unmap"
-    -device ide-hd,bus=sata.4,drive=MacHDD,rotation_rate=1
+    -drive "id=MacHDD,if=none,file=$VMD/disk.qcow2,format=qcow2,discard=unmap,detect-zeroes=unmap,l2-cache-size=8M"
+  )
+  if [[ "$DISK_BUS" == nvme ]]; then
+    # shellcheck disable=SC2054
+    ARGS+=(-device nvme,id=nvme0,serial=imessage-box -device nvme-ns,drive=MacHDD,bus=nvme0)
+  else
+    # shellcheck disable=SC2054
+    ARGS+=(-device ide-hd,bus=sata.4,drive=MacHDD,rotation_rate=1)
+  fi
+  # shellcheck disable=SC2054
+  ARGS+=(
     -netdev "user,id=net0,hostfwd=tcp:$BIND_ADDR:$BB_PORT-:1234,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22"
     -device "virtio-net-pci,netdev=net0,id=net0,mac=$mac"
-    -device vmware-svga
+    -device vmware-svga,vgamem_mb=16
     -display none
-    -vnc "$BIND_ADDR:$((VNC_PORT - 5900)),password=on" -k en-us
+    -vnc "$vnc_arg" -k en-us
     -qmp "unix:$QMP_SOCK,server=on,wait=off"
     -qmp "unix:$QMP_TOOL,server=on,wait=off"
     -monitor none
@@ -51,8 +70,6 @@ qemu_args() {
   fi
 }
 
-port_free() { ! ss -Hltn "sport = :$2" 2>/dev/null | awk '{print $4}' | grep -qE "^(\[?$1\]?|0\.0\.0\.0|\*|\[::\]):$2$"; }
-
 cmd_start() {
   local mode="${BOOT_MODE:-}" pid
   [[ -n "$mode" ]] || mode="$(cat "$VMD/boot-mode" 2>/dev/null || echo run)"
@@ -64,15 +81,23 @@ cmd_start() {
     ip -o addr show | grep -q "inet6\? $BIND_ADDR/" || die "BIND_ADDR $BIND_ADDR is not on any interface"
   fi
   port_free "$BIND_ADDR" "$BB_PORT" || die "port $BIND_ADDR:$BB_PORT is in use (set BB_PORT in box.conf)"
-  port_free "$BIND_ADDR" "$VNC_PORT" || die "port $BIND_ADDR:$VNC_PORT is in use (set VNC_PORT in box.conf)"
+  if vnc_at_start "$mode"; then
+    port_free "$BIND_ADDR" "$VNC_PORT" || die "port $BIND_ADDR:$VNC_PORT is in use (set VNC_PORT in box.conf)"
+  fi
   port_free 127.0.0.1 "$SSH_PORT" || die "port 127.0.0.1:$SSH_PORT is in use (set SSH_PORT in box.conf)"
   qemu_args "$mode"
   rm -f "$QMP_SOCK" "$QMP_TOOL"
-  log "starting $VM_NAME ($mode mode): BlueBubbles $BIND_ADDR:$BB_PORT, VNC $BIND_ADDR:$VNC_PORT"
+  if vnc_at_start "$mode"; then
+    log "starting $VM_NAME ($mode mode): BlueBubbles $BIND_ADDR:$BB_PORT, VNC $BIND_ADDR:$VNC_PORT"
+  else
+    log "starting $VM_NAME ($mode mode): BlueBubbles $BIND_ADDR:$BB_PORT, VNC off (./vm.sh vnc on)"
+  fi
   nice -n "$NICE" qemu-system-x86_64 "${ARGS[@]}"
   for _ in $(seq 1 50); do [[ -S "$QMP_SOCK" ]] && break; sleep 0.2; done
   # VNC refuses every client until a password is set.
-  boxctl vnc-password "$QMP_SOCK" "$SECRETS/vnc-password"
+  if vnc_at_start "$mode"; then
+    boxctl vnc-password "$QMP_SOCK" "$SECRETS/vnc-password"
+  fi
 }
 
 cmd_stop() {
@@ -97,6 +122,71 @@ cmd_stop() {
   return 0
 }
 
+cmd_vnc() {
+  local sub="${1:-status}" st
+  case "$sub" in
+    on)
+      vm_running || die "$VM_NAME is not running"
+      st="$(boxctl vnc-status "$QMP_SOCK" 2>/dev/null || echo off)"
+      if [[ "$st" != on\ * ]]; then
+        port_free "$BIND_ADDR" "$VNC_PORT" || die "port $BIND_ADDR:$VNC_PORT is in use (set VNC_PORT in box.conf)"
+        boxctl vnc-on "$QMP_SOCK" "$BIND_ADDR" "$VNC_PORT" "$SECRETS/vnc-password"
+      fi
+      echo "VNC: $BIND_ADDR:$VNC_PORT  password file: $SECRETS/vnc-password"
+      [[ "$BIND_ADDR" == 127.0.0.1 ]] && echo "From another machine: ssh -L $VNC_PORT:127.0.0.1:$VNC_PORT $(id -un)@$(hostname), then VNC to localhost:$VNC_PORT"
+      echo "Turn it back off when done: ./vm.sh vnc off"
+      ;;
+    off)
+      vm_running || die "$VM_NAME is not running"
+      boxctl vnc-off "$QMP_SOCK"
+      ok "VNC listener disabled"
+      ;;
+    status)
+      if vm_running; then
+        st="$(boxctl vnc-status "$QMP_SOCK" 2>/dev/null || echo unknown)"
+        if [[ "$st" == on\ * ]]; then
+          echo "VNC: $st  password file: $SECRETS/vnc-password (disable with: ./vm.sh vnc off)"
+          [[ "$BIND_ADDR" == 127.0.0.1 ]] && echo "From another machine: ssh -L $VNC_PORT:127.0.0.1:$VNC_PORT $(id -un)@$(hostname), then VNC to localhost:$VNC_PORT"
+        else
+          echo "VNC: off (enable with: ./vm.sh vnc on; password file: $SECRETS/vnc-password)"
+        fi
+      else
+        echo "VNC: $BIND_ADDR:$VNC_PORT (VM not running)  password file: $SECRETS/vnc-password"
+      fi
+      ;;
+    *) die "usage: ./vm.sh vnc [on|off|status]" ;;
+  esac
+}
+
+cmd_compact() {
+  [[ -f "$VMD/disk.qcow2" ]] || die "no disk image at $VMD/disk.qcow2"
+  local svc=0 was_running=0 before after backing
+  if systemctl is-active --quiet "$VM_NAME.service" 2>/dev/null; then
+    svc=1; was_running=1; sudo systemctl stop "$VM_NAME.service"
+  elif vm_running; then
+    was_running=1
+  fi
+  cmd_stop
+  before="$(du -h "$VMD/disk.qcow2" | cut -f1)"
+  backing="$(qemu-img info --output=json "$VMD/disk.qcow2" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("backing-filename",""))')"
+  log "compacting $VMD/disk.qcow2 (currently $before)..."
+  (
+    cd "$VMD"
+    rm -f disk.compact.qcow2
+    if [[ -n "$backing" ]]; then
+      qemu-img convert -f qcow2 -O qcow2 -B "$backing" -F qcow2 disk.qcow2 disk.compact.qcow2
+    else
+      qemu-img convert -f qcow2 -O qcow2 disk.qcow2 disk.compact.qcow2
+    fi
+    qemu-img check -q disk.compact.qcow2
+    mv disk.compact.qcow2 disk.qcow2
+  )
+  after="$(du -h "$VMD/disk.qcow2" | cut -f1)"
+  ok "compacted disk.qcow2: $before -> $after"
+  if (( svc )); then sudo systemctl start "$VM_NAME.service"
+  elif (( was_running )); then cmd_start; fi
+}
+
 cmd_reset() {
   [[ -f "$VMD/base.qcow2" ]] || die "no clean base image (SNAPSHOT=0 or install not finished)"
   local svc=0
@@ -116,8 +206,8 @@ case "${1:-}" in
     else cmd_stop; cmd_start; fi ;;
   ssh) shift; guest_ssh "$@" ;;
   shot) mkdir -p "$SHOTS"; boxctl shot "$QMP_TOOL" "$SHOTS/${2:-$(date +%H%M%S)}.png" ;;
-  vnc) echo "VNC: $BIND_ADDR:$VNC_PORT  password file: $SECRETS/vnc-password"
-       [[ "$BIND_ADDR" == 127.0.0.1 ]] && echo "From another machine: ssh -L $VNC_PORT:127.0.0.1:$VNC_PORT $(id -un)@$(hostname), then VNC to localhost:$VNC_PORT" ;;
+  vnc) cmd_vnc "${2:-status}" ;;
+  compact) cmd_compact ;;
   reset) cmd_reset ;;
-  *) sed -n '2,10p' "$0"; exit 2 ;;
+  *) sed -n '2,11p' "$0"; exit 2 ;;
 esac

@@ -34,10 +34,10 @@ sleep 8
 mkdir -p "$SHOTS"
 boxctl click "$QMP_TOOL" 640 354   # the Apple ID field of the sign-in sheet (1280x800 screen)
 sleep 0.5
-printf '%s\n' "$APPLE_ID" | boxctl type-stdin "$QMP_TOOL" || die "cannot type that Apple ID; sign in over VNC instead ($BOX_DIR/vm.sh vnc)"
+printf '%s\n' "$APPLE_ID" | boxctl type-stdin "$QMP_TOOL" || die "cannot type that Apple ID; sign in over VNC instead ($BOX_DIR/vm.sh vnc on)"
 boxctl key "$QMP_TOOL" ret
 sleep 4
-printf '%s\n' "$APPLE_PW" | boxctl type-stdin "$QMP_TOOL" || die "cannot type that password; sign in over VNC instead ($BOX_DIR/vm.sh vnc)"
+printf '%s\n' "$APPLE_PW" | boxctl type-stdin "$QMP_TOOL" || die "cannot type that password; sign in over VNC instead ($BOX_DIR/vm.sh vnc on)"
 unset APPLE_PW
 boxctl key "$QMP_TOOL" ret
 
@@ -61,7 +61,7 @@ if [[ -n "$acct" ]]; then
   echo "Client settings: URL $(server_url), password in $SECRETS/bluebubbles-password"
 else
   warn "BlueBubbles does not see an iMessage account yet. Screenshot: $SHOTS/signin.png"
-  echo "Apple sometimes needs a few minutes, or shows an extra prompt. Check the screen over VNC:"
-  "$BOX_DIR/vm.sh" vnc
+  echo "Apple sometimes needs a few minutes, or shows an extra prompt. Enable VNC to inspect:"
+  echo "  $BOX_DIR/vm.sh vnc on"
   exit 1
 fi

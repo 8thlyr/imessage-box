@@ -64,8 +64,51 @@ pkill -f KeyboardSetupAssistant 2>/dev/null
 au defaults -currentHost write com.apple.screensaver idleTime -int 0
 au defaults write com.apple.screensaver askForPassword -int 0
 
+# --- trim non-iMessage macOS background bloat (CPU, RAM and disk savings).
+# Never touches imagent, imtransferagent, identityservicesd, apsd, cloudd, accountsd,
+# akd, securityd, tccd, Contacts or Messages.
+if [ "${TRIM_GUEST:-1}" = 1 ]; then
+  mdutil -a -i off >/dev/null 2>&1 || true
+  mdutil -a -E >/dev/null 2>&1 || true
+  tmutil disable >/dev/null 2>&1 || true
+  defaults write "/Library/Application Support/CrashReporter/DiagnosticMessagesHistory.plist" AutoSubmit -bool false 2>/dev/null || true
+  au defaults write com.apple.universalaccess reduceTransparency -bool true
+  au defaults write com.apple.universalaccess reduceMotion -bool true
+  au defaults write NSGlobalDomain NSAutomaticWindowAnimationsEnabled -bool false
+  au defaults write NSGlobalDomain NSWindowResizeTime -float 0.001
+  au defaults write com.apple.dock launchanim -bool false
+  au defaults write com.apple.dock expose-animation-duration -float 0
+  au defaults write com.apple.finder DisableAllAnimations -bool true
+  au defaults write com.apple.desktopservices DSDontWriteNetworkStores -bool true
+  au defaults write com.apple.assistant.support "Assistant Enabled" -bool false
+  au defaults write com.apple.Siri StatusMenuVisible -bool false
+  au defaults write com.apple.CrashReporter DialogType -string none
+  for svc in \
+    com.apple.photoanalysisd com.apple.mediaanalysisd com.apple.photolibraryd com.apple.cloudphotod \
+    com.apple.assistantd com.apple.assistant_service com.apple.Siri.agent com.apple.siriknowledged \
+    com.apple.suggestd com.apple.parsecd com.apple.parsec-fbf com.apple.triald \
+    com.apple.knowledge-agent com.apple.biomeagent com.apple.gamed com.apple.homed \
+    com.apple.newsd com.apple.tipsd com.apple.FollowUpUI com.apple.proactived \
+    com.apple.routined com.apple.screensharing.agent; do
+    launchctl disable "gui/$UID_N/$svc" >/dev/null 2>&1 || true
+    launchctl kill SIGTERM "gui/$UID_N/$svc" >/dev/null 2>&1 || true
+  done
+  for svc in \
+    com.apple.analyticsd com.apple.osanalytics.osanalyticshelper com.apple.SubmitDiagInfo \
+    com.apple.bluetoothd com.apple.locationd com.apple.backupd com.apple.backupd-helper \
+    com.apple.triald.system com.apple.biomed; do
+    launchctl disable "system/$svc" >/dev/null 2>&1 || true
+    launchctl kill SIGTERM "system/$svc" >/dev/null 2>&1 || true
+  done
+  step guest-trimmed "Spotlight, Time Machine, animations and non-iMessage agents disabled"
+fi
+
 # --- BlueBubbles config: first launch creates config.db, then we set it before it is ever used.
 DB="$HOME_D/Library/Application Support/bluebubbles-server/config.db"
+PWFILE="$HOME_D/Library/Application Support/imessage-box-bb.pw"
+umask 077
+printf '%s' "$BB_PASSWORD" > "$PWFILE"
+chown "$GUEST_USER:staff" "$PWFILE"; chmod 600 "$PWFILE"
 q() { sqlite3 "$DB" "$1"; }
 if [ ! -f "$L/.bbconfig" ]; then
   au open -g -a "$APP"
@@ -77,17 +120,24 @@ if [ ! -f "$L/.bbconfig" ]; then
   osascript -e 'quit app "BlueBubbles"' >/dev/null 2>&1; sleep 3; pkill -f BlueBubbles.app; sleep 2; pkill -9 -f BlueBubbles.app
   pkill -f cloudflared; pkill -f ngrok; pkill -f zrok
   [ -f "$DB" ] || { step firstboot-error "BlueBubbles did not create config.db"; exit 1; }
-  set_cfg() { q "update config set value='$2' where name='$1'"; [ "$(q "select count(*) from config where name='$1'")" = 1 ] || q "insert into config (name, value) values ('$1', '$2')"; }
+  set_cfg() {
+    local k v
+    k=$(printf '%s' "$1" | sed "s/'/''/g")
+    v=$(printf '%s' "$2" | sed "s/'/''/g")
+    q "update config set value='$v' where name='$k'"
+    [ "$(q "select count(*) from config where name='$k'")" = 1 ] || q "insert into config (name, value) values ('$k', '$v')"
+  }
   set_cfg proxy_service dynamic-dns
   set_cfg server_address "$SERVER_URL"
   set_cfg socket_port 1234
   set_cfg password "$BB_PASSWORD"
-  set_cfg auto_caffeinate 1
+  set_cfg auto_caffeinate 0
   set_cfg check_for_updates 0
   set_cfg auto_install_updates 0
   set_cfg open_findmy_on_startup 0
   set_cfg enable_private_api 0
   set_cfg start_minimized 1
+  set_cfg hide_dock_icon 1
   set_cfg tutorial_is_done 1
   set_cfg auto_start 0
   set_cfg auto_start_method none
@@ -95,7 +145,7 @@ if [ ! -f "$L/.bbconfig" ]; then
   step bluebubbles-configured "proxy=dynamic-dns url=$SERVER_URL"
 fi
 
-# --- start BlueBubbles at every login
+# --- start BlueBubbles at every login and restart it if the API stops answering
 LA="$HOME_D/Library/LaunchAgents/local.imessagebox.bluebubbles.plist"
 cat > "$LA" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -110,6 +160,45 @@ cat > "$LA" <<'EOF'
 </plist>
 EOF
 chown "$GUEST_USER:staff" "$LA"; chmod 644 "$LA"
+
+KA="$L/keepalive.sh"
+cat > "$KA" <<'EOF'
+#!/bin/bash
+PW="$HOME/Library/Application Support/imessage-box-bb.pw"
+MISS="/tmp/imessage-box-bb-miss"
+[ -r "$PW" ] || exit 0
+if curl -fsS -m 5 -G http://127.0.0.1:1234/api/v1/ping --data-urlencode "password@$PW" 2>/dev/null | grep -q pong; then
+  rm -f "$MISS"
+  exit 0
+fi
+n=$(cat "$MISS" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$MISS"
+if [ "$n" -ge 2 ]; then
+  rm -f "$MISS"
+  pkill -f BlueBubbles.app 2>/dev/null || true
+  sleep 2
+  /usr/bin/open -g -a /Applications/BlueBubbles.app
+fi
+EOF
+chown 0:0 "$KA"; chmod 755 "$KA"
+# Make /Library/imessage-box traversable for the user keepalive script while keeping box.env mode 600 root-only.
+chmod 711 "$L"
+
+KALA="$HOME_D/Library/LaunchAgents/local.imessagebox.keepalive.plist"
+cat > "$KALA" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.imessagebox.keepalive</string>
+  <key>ProgramArguments</key><array><string>/bin/bash</string><string>/Library/imessage-box/keepalive.sh</string></array>
+  <key>StartInterval</key><integer>60</integer>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+</dict>
+</plist>
+EOF
+chown "$GUEST_USER:staff" "$KALA"; chmod 644 "$KALA"
 
 # --- privacy permissions (TCC). Needs SIP off; otherwise they are a VNC step (see README).
 csreq_hex() {
@@ -153,7 +242,7 @@ fi
 au open -g -a "$APP"
 bb=down
 for _ in $(seq 1 60); do
-  curl -fsS -m 5 -G http://127.0.0.1:1234/api/v1/ping --data-urlencode "password=$BB_PASSWORD" 2>/dev/null | grep -q pong && { bb=up; break; }
+  curl -fsS -m 5 -G http://127.0.0.1:1234/api/v1/ping --data-urlencode "password@$PWFILE" 2>/dev/null | grep -q pong && { bb=up; break; }
   sleep 5
 done
 pgrep -lf 'cloudflared|ngrok|zrok' >/dev/null && step firstboot-error "a tunnel process is running"

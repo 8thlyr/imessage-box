@@ -10,16 +10,26 @@ VM_NAME=imessage-box
 BIND_ADDR=127.0.0.1
 BB_PORT=1234          # BlueBubbles REST/socket API
 VNC_PORT=5910         # 5900-5999
+VNC_MODE=ondemand     # ondemand (off in steady state; ./vm.sh vnc on|off) or always
 SSH_PORT=2222         # guest ssh, always 127.0.0.1
 PROV_PORT=8767        # install-time file server, 127.0.0.1 only
 
 # URL BlueBubbles tells its clients to use. Default: http://BIND_ADDR:BB_PORT
 #SERVER_URL=https://imessage.example.ts.net
 
-# VM size. 2 CPUs / 4 GB is enough for Messages + BlueBubbles.
+# VM size. 2 CPUs / 4 GB is comfortable for Messages + BlueBubbles (3072 MB works with TRIM_GUEST=1).
 CPUS=2
 RAM_MB=4096
-DISK_GB=64            # thin; ~15 GB used after install
+DISK_GB=64            # thin; ~8-9 GB compressed base + small overlay
+#DISK_BUS=sata        # sata (tested default) or nvme (experimental: faster IOPS + native TRIM)
+
+# Systemd resource guardrails (leave empty to disable a specific cap).
+#MEM_HIGH_MB=4608     # default: RAM_MB + 512
+#MEM_MAX_MB=5120      # default: RAM_MB + 1024
+#MEM_SWAP_MAX_MB=1024
+#CPU_QUOTA=170%       # default: CPUS * 85%
+#IO_WEIGHT=50
+#OOM_SCORE_ADJUST=200
 
 # Where the VM lives and where downloads are cached.
 #STATE_DIR=/path/to/imessage-box/state
@@ -33,5 +43,9 @@ GUEST_USER=imsg
 # Automation by itself. With SIP=on you click those in System Settings over VNC.
 SIP=off
 
-# Keep the clean post-install disk as a read-only base; ./vm.sh reset goes back to it.
+# Keep the clean post-install disk as a zstd-compressed read-only base; ./vm.sh reset goes back to it.
 SNAPSHOT=1
+COMPRESS_BASE=1
+
+# Disable non-iMessage macOS background bloat (Spotlight, Time Machine, Siri, Photos ML, animations).
+TRIM_GUEST=1

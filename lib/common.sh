@@ -17,11 +17,21 @@ MACOS="${MACOS:-ventura}"            # recovery shortname for fetch-macOS-v2.py;
 RAM_MB="${RAM_MB:-4096}"
 CPUS="${CPUS:-2}"
 DISK_GB="${DISK_GB:-64}"
+DISK_BUS="${DISK_BUS:-sata}"         # sata (tested default) or nvme (experimental: faster IOPS + native TRIM)
 NICE="${NICE:-10}"
+
+# Systemd cgroup caps (applied to the installed unit; leave a value empty to omit that limit).
+MEM_HIGH_MB="${MEM_HIGH_MB-$((RAM_MB + 512))}"
+MEM_MAX_MB="${MEM_MAX_MB-$((RAM_MB + 1024))}"
+MEM_SWAP_MAX_MB="${MEM_SWAP_MAX_MB-1024}"
+CPU_QUOTA="${CPU_QUOTA-$((CPUS * 85))%}"
+IO_WEIGHT="${IO_WEIGHT-50}"
+OOM_SCORE_ADJUST="${OOM_SCORE_ADJUST-200}"
 
 BIND_ADDR="${BIND_ADDR:-127.0.0.1}"  # host address for BlueBubbles + VNC; a tailnet IP is a good choice
 BB_PORT="${BB_PORT:-1234}"           # host port forwarded to BlueBubbles (guest 1234)
 VNC_PORT="${VNC_PORT:-5910}"         # must be 5900-5999 (QEMU display = port - 5900)
+VNC_MODE="${VNC_MODE:-ondemand}"     # ondemand: VNC off in steady state (toggle with ./vm.sh vnc on|off); always: always listening
 SSH_PORT="${SSH_PORT:-2222}"         # guest ssh, always bound to 127.0.0.1
 PROV_PORT="${PROV_PORT:-8767}"       # install-time file server, 127.0.0.1 only (guest sees it as 10.0.2.2)
 SERVER_URL="${SERVER_URL:-}"         # URL BlueBubbles advertises to clients; default http://BIND_ADDR:BB_PORT
@@ -32,6 +42,8 @@ GUEST_TZ="${GUEST_TZ:-}"             # default: the host's time zone
 SMBIOS_MODEL="${SMBIOS_MODEL:-iMacPro1,1}"
 SIP="${SIP:-off}"                    # off lets firstboot grant BlueBubbles its privacy permissions without clicks
 SNAPSHOT="${SNAPSHOT:-1}"            # keep a clean post-install base image; `./vm.sh reset` returns to it
+COMPRESS_BASE="${COMPRESS_BASE:-1}"  # zstd-compress the read-only base.qcow2 (~16 GB -> ~8-9 GB)
+TRIM_GUEST="${TRIM_GUEST:-1}"        # disable Spotlight, Time Machine, animations, Siri, Photos ML & telemetry in guest
 INSTALL_TIMEOUT_MIN="${INSTALL_TIMEOUT_MIN:-150}"
 
 # Pinned downloads (bump together with a test run).
@@ -87,6 +99,12 @@ unmark()  { rm -f "$PROGRESS/$1"; }
 # Address the host uses to reach the forwarded ports itself.
 local_addr() { if [[ "$BIND_ADDR" == 0.0.0.0 ]]; then echo 127.0.0.1; else echo "$BIND_ADDR"; fi; }
 server_url() { echo "${SERVER_URL:-http://$(local_addr):$BB_PORT}"; }
+
+# port_free ADDR PORT: returns 0 if nothing is listening on ADDR:PORT (or wildcard on PORT).
+port_free() {
+  local esc="${1//./\\.}"
+  ! ss -Hltn "sport = :$2" 2>/dev/null | awk '{print $4}' | grep -qE "^(\[?${esc}\]?|0\.0\.0\.0|\*|\[::\]):$2$"
+}
 
 vm_pid() {
   local pid

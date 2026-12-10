@@ -6,6 +6,9 @@ Secrets are read from files or stdin and never printed.
 
   boxctl.py qmp SOCK JSON                      raw QMP command, prints the reply
   boxctl.py vnc-password SOCK FILE             set the VNC password from FILE
+  boxctl.py vnc-on SOCK HOST PORT FILE         start VNC listener and set password from FILE
+  boxctl.py vnc-off SOCK                       stop VNC listener
+  boxctl.py vnc-status SOCK                    print "on HOST:PORT" or "off"
   boxctl.py powerdown SOCK                     ACPI power button
   boxctl.py quit SOCK                          stop qemu now
   boxctl.py shot SOCK OUT.png                  screenshot
@@ -54,6 +57,12 @@ class QMP:
             raise EOFError("qmp closed")
         return json.loads(line)
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
     def close(self):
         # makefile() keeps the fd open after socket.close(); QEMU serves one client per socket,
         # so a half-closed connection blocks every later one.
@@ -88,7 +97,8 @@ def screendump(q):
     try:
         os.chmod(ppm, 0o600)
         q.run("screendump", filename=ppm)
-        data = open(ppm, "rb").read()
+        with open(ppm, "rb") as f:
+            data = f.read()
     finally:
         os.unlink(ppm)
     parts, idx = [], 0
@@ -297,10 +307,12 @@ NV_APPLE = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
 
 
 def opencore(src, dst, mode, secdir, sip):
-    d = plistlib.load(open(src, "rb"))
+    with open(src, "rb") as f:
+        d = plistlib.load(f)
 
     def sec(name):
-        return open(os.path.join(secdir, name)).read().strip()
+        with open(os.path.join(secdir, name)) as f:
+            return f.read().strip()
 
     g = d["PlatformInfo"]["Generic"]
     g["SystemProductName"] = sec("smbios-model")
@@ -354,7 +366,8 @@ def smbios(macserial, model, secdir):
 
 def kcpassword(pwfile, out):
     key = [0x7D, 0x89, 0x52, 0x23, 0xD2, 0xBC, 0xDD, 0xEA, 0xA3, 0xB9, 0x1F]
-    pw = open(pwfile).read().strip().encode()
+    with open(pwfile) as f:
+        pw = f.read().strip().encode()
     pad = len(pw) + (12 - len(pw) % 12 if len(pw) % 12 else 12)
     b = (pw + b"\0" * (pad - len(pw)))
     enc = bytes(c ^ key[i % len(key)] for i, c in enumerate(b))
@@ -385,23 +398,48 @@ def main(argv):
         sys.exit(__doc__)
     a = argv[1]
     if a == "qmp":
-        print(json.dumps(QMP(argv[2]).cmd(json.loads(argv[3]))))
+        with QMP(argv[2]) as q:
+            print(json.dumps(q.cmd(json.loads(argv[3]))))
     elif a == "vnc-password":
-        pw = open(argv[3]).read().strip()
-        QMP(argv[2]).run("set_password", protocol="vnc", password=pw)
+        with open(argv[3]) as f:
+            pw = f.read().strip()
+        with QMP(argv[2]) as q:
+            q.run("set_password", protocol="vnc", password=pw)
+    elif a == "vnc-on":
+        with open(argv[5]) as f:
+            pw = f.read().strip()
+        host, port = argv[3], str(int(argv[4]))
+        with QMP(argv[2]) as q:
+            q.run("display-update", type="vnc",
+                  addresses=[{"type": "inet", "host": host, "port": port}])
+            q.run("set_password", protocol="vnc", password=pw)
+    elif a == "vnc-off":
+        with QMP(argv[2]) as q:
+            q.run("display-update", type="vnc", addresses=[])
+    elif a == "vnc-status":
+        with QMP(argv[2], timeout=10) as q:
+            st = q.run("query-vnc")
+        if st.get("enabled"):
+            print("on %s:%s" % (st.get("host", "?"), st.get("service", "?")))
+        else:
+            print("off")
     elif a == "powerdown":
-        QMP(argv[2], timeout=10).run("system_powerdown")
+        with QMP(argv[2], timeout=10) as q:
+            q.run("system_powerdown")
     elif a == "quit":
         try:
-            QMP(argv[2], timeout=10).run("quit")
+            with QMP(argv[2], timeout=10) as q:
+                q.run("quit")
         except (EOFError, OSError):
             pass
     elif a == "shot":
-        w, h, px = screendump(QMP(argv[2]))
+        with QMP(argv[2]) as q:
+            w, h, px = screendump(q)
         write_png(argv[3], w, h, px)
         print(argv[3])
     elif a == "stats":
-        print("%.0f %.0f %s" % screen_stats(QMP(argv[2])))
+        with QMP(argv[2]) as q:
+            print("%.0f %.0f %s" % screen_stats(q))
     elif a == "wait-screen":
         import argparse
         p = argparse.ArgumentParser()
@@ -418,17 +456,20 @@ def main(argv):
         return wait_screen(o.sock, o.min, o.max, o.stable, o.timeout, o.min_sat, o.max_sat,
                            still=not o.changing, wake=o.wake)
     elif a == "key":
-        q = QMP(argv[2])
-        for combo in argv[3:]:
-            parts = combo.split("-")
-            press(q, [MODS.get(p, p) for p in parts[:-1]] + [parts[-1]])
+        with QMP(argv[2]) as q:
+            for combo in argv[3:]:
+                parts = combo.split("-")
+                press(q, [MODS.get(p, p) for p in parts[:-1]] + [parts[-1]])
     elif a == "type":
-        type_text(QMP(argv[2]), argv[3])
+        with QMP(argv[2]) as q:
+            type_text(q, argv[3])
     elif a == "type-stdin":
         line = sys.stdin.readline().rstrip("\n")
-        type_text(QMP(argv[2]), line)
+        with QMP(argv[2]) as q:
+            type_text(q, line)
     elif a == "click":
-        click(QMP(argv[2]), int(argv[3]), int(argv[4]))
+        with QMP(argv[2]) as q:
+            click(q, int(argv[3]), int(argv[4]))
     elif a == "serve":
         serve(argv[2], int(argv[3]), argv[4], argv[5])
     elif a == "opencore":

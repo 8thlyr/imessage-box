@@ -6,9 +6,20 @@ set -uo pipefail
 
 rc=0
 if pid="$(vm_pid)"; then
-  printf 'VM           running (%s, pid %s, up %s)\n' "$VM_NAME" "$pid" "$(ps -o etime= -p "$pid" | tr -d ' ')"
+  read -r etime rss_kb pcpu < <(ps -o etime=,rss=,%cpu= -p "$pid")
+  printf 'VM           running (%s, pid %s, up %s, RSS %s MB, CPU %s%%)\n' \
+    "$VM_NAME" "$pid" "$etime" "$((rss_kb / 1024))" "$pcpu"
 else
   printf 'VM           not running\n'; rc=1
+fi
+if [[ -f "$VMD/disk.qcow2" ]]; then
+  disk_sz="$(du -h "$VMD/disk.qcow2" | cut -f1)"
+  if [[ -f "$VMD/base.qcow2" ]]; then
+    base_sz="$(du -h "$VMD/base.qcow2" | cut -f1)"
+    printf 'disk         overlay %s + base %s\n' "$disk_sz" "$base_sz"
+  else
+    printf 'disk         %s\n' "$disk_sz"
+  fi
 fi
 if systemctl cat "$VM_NAME.service" >/dev/null 2>&1; then
   printf 'service      %s.service %s, %s\n' "$VM_NAME" "$(systemctl is-enabled "$VM_NAME.service" 2>/dev/null)" "$(systemctl is-active "$VM_NAME.service" 2>/dev/null)"
@@ -34,5 +45,14 @@ else
 fi
 
 printf 'client URL   %s (password: %s)\n' "$(server_url)" "$SECRETS/bluebubbles-password"
-printf 'VNC          %s:%s (password: %s)\n' "$BIND_ADDR" "$VNC_PORT" "$SECRETS/vnc-password"
+if vm_running; then
+  vnc_st="$(boxctl vnc-status "$QMP_SOCK" 2>/dev/null || echo unknown)"
+  if [[ "$vnc_st" == on\ * ]]; then
+    printf 'VNC          %s (password: %s; disable with ./vm.sh vnc off)\n' "$vnc_st" "$SECRETS/vnc-password"
+  else
+    printf 'VNC          off (enable with ./vm.sh vnc on)\n'
+  fi
+else
+  printf 'VNC          %s:%s (mode: %s, password: %s)\n' "$BIND_ADDR" "$VNC_PORT" "$VNC_MODE" "$SECRETS/vnc-password"
+fi
 exit "$rc"

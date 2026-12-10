@@ -114,6 +114,8 @@ for k in AutomaticCheckEnabled AutomaticDownload AutomaticallyInstallMacOSUpdate
   defaults write "$SU" "$k" -bool false
 done
 defaults write "$DATA/Library/Preferences/com.apple.commerce" AutoUpdate -bool false
+defaults write "$DATA/Library/Preferences/com.apple.TimeMachine" AutoBackup -bool false
+defaults write "$DATA/Library/Preferences/com.apple.CrashReporter" DialogType -string none
 defaults write "$DATA/Library/Preferences/com.apple.screensaver" loginWindowIdleTime -int 0
 # QEMU's USB keyboard (vendor 0x0627, product 0x0001) as ANSI, so the Keyboard Setup Assistant stays away.
 defaults write "$DATA/Library/Preferences/com.apple.keyboardtype" keyboardtype -dict-add "1-1575-0" -integer 40

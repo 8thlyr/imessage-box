@@ -81,17 +81,19 @@ preflight() {
   [[ -f "$VMD/disk.qcow2" ]] && used_gb=$(( $(du -k "$VMD/disk.qcow2" | cut -f1) / 1024 / 1024 ))
   need_gb=$(( 45 - used_gb )); (( need_gb < 5 )) && need_gb=5
   if ! is_done macos-installed && (( free_gb < need_gb )); then
-    warn "${free_gb} GB free under $STATE_DIR; the install needs about $need_gb GB more (about 16 GB stays in use afterwards)"; fail=1
+    warn "${free_gb} GB free under $STATE_DIR; the install needs about $need_gb GB more (about 9-16 GB stays in use afterwards)"; fail=1
   fi
   if ! vm_running; then
     local p
     for p in "$BIND_ADDR:$BB_PORT" "$BIND_ADDR:$VNC_PORT" "127.0.0.1:$SSH_PORT" "127.0.0.1:$PROV_PORT"; do
-      if ss -Hltn "sport = :${p##*:}" 2>/dev/null | awk '{print $4}' | grep -qE "^(${p%:*}|0\.0\.0\.0|\*|\[::\]):${p##*:}$"; then
+      if ! port_free "${p%:*}" "${p##*:}"; then
         warn "port $p is already in use; set a different one in box.conf"; fail=1
       fi
     done
   fi
   (( VNC_PORT >= 5900 && VNC_PORT <= 5999 )) || { warn "VNC_PORT must be 5900-5999"; fail=1; }
+  [[ "$DISK_BUS" == sata || "$DISK_BUS" == nvme ]] || { warn "DISK_BUS must be sata or nvme"; fail=1; }
+  [[ "$VNC_MODE" == ondemand || "$VNC_MODE" == always ]] || { warn "VNC_MODE must be ondemand or always"; fail=1; }
   [[ "$MACOS" == ventura ]] || warn "MACOS=$MACOS is untested; Ventura is the tested version"
   if (( fail )); then
     [[ "$MODE" == check ]] && die "host checks found problems (above)"
@@ -146,13 +148,24 @@ deps() {
 
 kvm_tuning() {
   # macOS touches MSRs KVM does not emulate; without ignore_msrs the guest crashes at boot.
-  if [[ "$(cat /sys/module/kvm/parameters/ignore_msrs 2>/dev/null)" == Y ]]; then return 0; fi
-  step "Setting kvm ignore_msrs=1"
+  local ig rep
+  ig="$(cat /sys/module/kvm/parameters/ignore_msrs 2>/dev/null || true)"
+  rep="$(cat /sys/module/kvm/parameters/report_ignored_msrs 2>/dev/null || true)"
+  if [[ "$ig" == Y && "$rep" != Y ]]; then return 0; fi
+  step "Setting kvm ignore_msrs=1 report_ignored_msrs=0"
   if ! grep -qs 'ignore_msrs=1' /etc/modprobe.d/*.conf; then
     run $SUDO tee /etc/modprobe.d/imessage-box-kvm.conf >/dev/null <<<"options kvm ignore_msrs=1 report_ignored_msrs=0"
   fi
-  if [[ "$DRY_RUN" == 1 ]]; then run "echo 1 > /sys/module/kvm/parameters/ignore_msrs"
-  else echo 1 | $SUDO tee /sys/module/kvm/parameters/ignore_msrs >/dev/null; fi
+  if [[ "$DRY_RUN" == 1 ]]; then
+    run "echo 1 > /sys/module/kvm/parameters/ignore_msrs"
+    run "echo 0 > /sys/module/kvm/parameters/report_ignored_msrs"
+  else
+    echo 1 | $SUDO tee /sys/module/kvm/parameters/ignore_msrs >/dev/null
+    [[ -w /sys/module/kvm/parameters/report_ignored_msrs ]] || true
+    if [[ -e /sys/module/kvm/parameters/report_ignored_msrs ]]; then
+      echo 0 | $SUDO tee /sys/module/kvm/parameters/report_ignored_msrs >/dev/null
+    fi
+  fi
 }
 
 # ------------------------------------------------------------------ downloads (cached)
@@ -304,6 +317,7 @@ GUEST_TZ='$GUEST_TZ'
 BB_PASSWORD='$(cat "$SECRETS/bluebubbles-password")'
 SERVER_URL='$(server_url)'
 REPORT_URL='$GURL'
+TRIM_GUEST=$TRIM_GUEST
 EOF
 }
 
@@ -419,7 +433,7 @@ phase_firstboot() {
   local from; from="$(event_lines)"
   vm_running || vm_start run
   wait_event firstboot-done 2400 "$from" "firstboot-error" || die "first boot did not finish; see $EVENTS and, in the guest, /Library/imessage-box/firstboot.log (./vm.sh ssh). $(vnc_hint)"
-  tail -n +"$((from + 1))" "$EVENTS" | grep -qE '^[^ ]+ permissions-manual' && warn "BlueBubbles still needs Full Disk Access: grant it over VNC (README, 'Manual permissions')"
+  tail -n +"$((from + 1))" "$EVENTS" | grep -qE '^[^ ]+ permissions-manual' && warn "BlueBubbles still needs Full Disk Access: grant it over VNC (README, 'SIP and permissions')"
   local i
   for ((i = 0; i < 60; i++)); do bb_api ping 2>/dev/null | grep -q pong && break; sleep 10; done
   bb_api ping 2>/dev/null | grep -q pong || die "BlueBubbles does not answer on $(local_addr):$BB_PORT. $(vnc_hint)"
@@ -434,10 +448,30 @@ phase_snapshot() {
   step "Saving the clean install as the base image"
   [[ "$DRY_RUN" == 1 ]] && { log "[dry-run] would stop the VM and turn disk.qcow2 into base.qcow2 + overlay"; return 0; }
   "$BOX_DIR/vm.sh" stop
-  (cd "$VMD" && mv disk.qcow2 base.qcow2 && chmod 444 base.qcow2 \
-    && qemu-img create -q -f qcow2 -b base.qcow2 -F qcow2 disk.qcow2)
+  local free_gb before
+  free_gb=$(( $(df -P -k "$VMD" | awk 'NR==2{print $4}') / 1024 / 1024 ))
+  before="$(du -h "$VMD/disk.qcow2" | cut -f1)"
+  if [[ "$COMPRESS_BASE" == 1 ]] && (( free_gb >= 12 )); then
+    log "compressing read-only base image ($before, zstd)..."
+    (
+      cd "$VMD"
+      rm -f base.qcow2.tmp
+      if ! qemu-img convert -c -o compression_type=zstd -O qcow2 disk.qcow2 base.qcow2.tmp 2>/dev/null; then
+        qemu-img convert -c -O qcow2 disk.qcow2 base.qcow2.tmp
+      fi
+      qemu-img check -q base.qcow2.tmp
+      mv base.qcow2.tmp base.qcow2
+      chmod 444 base.qcow2
+      rm -f disk.qcow2
+      qemu-img create -q -f qcow2 -b base.qcow2 -F qcow2 disk.qcow2
+    )
+  else
+    [[ "$COMPRESS_BASE" == 1 ]] && warn "only ${free_gb} GB free; skipping base image compression"
+    (cd "$VMD" && mv disk.qcow2 base.qcow2 && chmod 444 base.qcow2 \
+      && qemu-img create -q -f qcow2 -b base.qcow2 -F qcow2 disk.qcow2)
+  fi
   cp "$VMD/OVMF_VARS.fd" "$VMD/OVMF_VARS.base.fd"
-  ok "base image saved ($(du -h "$VMD/base.qcow2" | cut -f1)); ./vm.sh reset returns here"
+  ok "base image saved ($before -> $(du -h "$VMD/base.qcow2" | cut -f1)); ./vm.sh reset returns here"
   mark snapshot
 }
 
@@ -445,8 +479,15 @@ phase_service() {
   [[ "$DRY_RUN" == 1 ]] || echo run > "$VMD/boot-mode"
   if [[ "$SERVICE" == 1 ]] && have systemctl && [[ -d /run/systemd/system ]]; then
     step "Installing systemd unit $VM_NAME.service"
-    local unit="/etc/systemd/system/$VM_NAME.service" after="network-online.target"
+    local unit="/etc/systemd/system/$VM_NAME.service" after="network-online.target" limits=""
     systemctl cat tailscaled.service >/dev/null 2>&1 && after+=" tailscaled.service"
+    [[ -n "$NICE" ]] && limits+=$'\n'"Nice=$NICE"
+    [[ -n "$OOM_SCORE_ADJUST" ]] && limits+=$'\n'"OOMScoreAdjust=$OOM_SCORE_ADJUST"
+    [[ -n "$MEM_HIGH_MB" ]] && limits+=$'\n'"MemoryHigh=${MEM_HIGH_MB}M"
+    [[ -n "$MEM_MAX_MB" ]] && limits+=$'\n'"MemoryMax=${MEM_MAX_MB}M"
+    [[ -n "$MEM_SWAP_MAX_MB" ]] && limits+=$'\n'"MemorySwapMax=${MEM_SWAP_MAX_MB}M"
+    [[ -n "$CPU_QUOTA" ]] && limits+=$'\n'"CPUQuota=$CPU_QUOTA"
+    [[ -n "$IO_WEIGHT" ]] && limits+=$'\n'"IOWeight=$IO_WEIGHT"
     local body
     body="[Unit]
 Description=imessage-box macOS VM ($VM_NAME)
@@ -465,6 +506,9 @@ TimeoutStartSec=300
 TimeoutStopSec=200
 Restart=on-failure
 RestartSec=30
+MemoryAccounting=yes
+CPUAccounting=yes
+IOAccounting=yes${limits}
 
 [Install]
 WantedBy=multi-user.target"
