@@ -17,10 +17,24 @@ set -euo pipefail
 vnc_at_start() { [[ "$1" != run || "$VNC_MODE" == always ]]; }
 
 qemu_args() {
-  local mode="$1" osk mac oc vnc_arg
+  local mode="$1" osk mac oc vnc_arg vcpus vram hdd_opts fast=0 avail_mb
   osk="$(cat "$VMD/osk")"
   mac="$(cat "$SECRETS/smbios-rom-mac")"   # NIC MAC == OpenCore ROM, required for iMessage
   oc="$VMD/opencore-$mode.qcow2"
+  if [[ "$mode" != run || "${INSTALLING:-0}" == 1 ]]; then fast=1; fi
+  if (( fast )); then
+    vcpus="${INSTALL_CPUS:-$CPUS}"
+    vram="${INSTALL_RAM_MB:-$RAM_MB}"
+    if [[ -z "${INSTALL_RAM_MB:-}" ]] && (( RAM_MB < 4096 )) && [[ -r /proc/meminfo ]]; then
+      avail_mb="$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)"
+      (( avail_mb >= 4608 )) && vram=4096
+    fi
+    hdd_opts="id=MacHDD,if=none,file=$VMD/disk.qcow2,format=qcow2,discard=unmap,cache=unsafe"
+  else
+    vcpus="$CPUS"
+    vram="$RAM_MB"
+    hdd_opts="id=MacHDD,if=none,file=$VMD/disk.qcow2,format=qcow2,discard=unmap"
+  fi
   if vnc_at_start "$mode"; then
     vnc_arg="$BIND_ADDR:$((VNC_PORT - 5900)),password=on"
   else
@@ -29,12 +43,12 @@ qemu_args() {
   # shellcheck disable=SC2054  # commas belong to qemu option values
   ARGS=(
     -name "$VM_NAME" -daemonize -pidfile "$PIDFILE"
-    -enable-kvm -m "$RAM_MB"
+    -enable-kvm -m "$vram"
     -cpu Skylake-Client,-hle,-rtm,kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt,check
     -machine q35,vmport=off
     -nodefaults -no-user-config
     -rtc base=utc,clock=host,driftfix=slew
-    -smp "$CPUS,cores=$CPUS,sockets=1,threads=1"
+    -smp "$vcpus,cores=$vcpus,sockets=1,threads=1"
     # p2=4,p3=0 (as perf/lightweight-review had it) hangs Ventura's XHCI driver at boot; keep the defaults
     -device qemu-xhci,id=xhci
     -device usb-kbd,bus=xhci.0 -device usb-tablet,bus=xhci.0
@@ -46,7 +60,7 @@ qemu_args() {
     -drive "id=OpenCoreBoot,if=none,snapshot=on,format=qcow2,file=$oc"
     -device ide-hd,bus=sata.2,drive=OpenCoreBoot
     # detect-zeroes=unmap and l2-cache-size=8M (perf/lightweight-review) stall Ventura's boot; keep discard only
-    -drive "id=MacHDD,if=none,file=$VMD/disk.qcow2,format=qcow2,discard=unmap"
+    -drive "$hdd_opts"
   )
   if [[ "$DISK_BUS" == nvme ]]; then
     # shellcheck disable=SC2054
@@ -97,7 +111,9 @@ cmd_start() {
   else
     log "starting $VM_NAME ($mode mode): BlueBubbles $BIND_ADDR:$BB_PORT, VNC off (./vm.sh vnc on)"
   fi
-  nice -n "$NICE" qemu-system-x86_64 "${ARGS[@]}"
+  local run_nice="$NICE"
+  if [[ "$mode" != run || "${INSTALLING:-0}" == 1 ]]; then run_nice=0; fi
+  nice -n "$run_nice" qemu-system-x86_64 "${ARGS[@]}"
   for _ in $(seq 1 50); do [[ -S "$QMP_SOCK" ]] && break; sleep 0.2; done
   # VNC refuses every client until a password is set.
   if vnc_at_start "$mode"; then

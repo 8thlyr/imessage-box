@@ -16,8 +16,19 @@ CACHE_DIR="${CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/imessage-box}"
 MACOS="${MACOS:-ventura}"            # recovery shortname for fetch-macOS-v2.py; only ventura is tested
 RAM_MB="${RAM_MB:-4096}"
 CPUS="${CPUS:-2}"
+# During install/recovery/firstboot, use more host CPUs (power of 2, capped at 8) and >= 4096 MB RAM
+# when the host has headroom, then drop back to CPUS/RAM_MB for steady-state run mode.
+_auto_install_cpus() {
+  local n=2 p=1
+  n="$(nproc 2>/dev/null || echo 2)"
+  while (( p * 2 <= n && p * 2 <= 8 )); do p=$((p * 2)); done
+  (( p < CPUS )) && p="$CPUS"
+  echo "$p"
+}
+INSTALL_CPUS="${INSTALL_CPUS:-$(_auto_install_cpus)}"
+INSTALL_RAM_MB="${INSTALL_RAM_MB:-}"
 DISK_GB="${DISK_GB:-64}"
-DISK_BUS="${DISK_BUS:-sata}"         # sata (tested default) or nvme (experimental: faster IOPS + native TRIM)
+DISK_BUS="${DISK_BUS:-nvme}"         # nvme (default: faster IOPS + native macOS TRIM -> ~11 GB base) or sata
 NICE="${NICE:-10}"
 
 # Systemd cgroup caps (applied to the installed unit; leave a value empty to omit that limit).

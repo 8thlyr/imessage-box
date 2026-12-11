@@ -142,7 +142,6 @@ preflight() {
     die "the CPU does not expose Intel VT-x or AMD-V; enable virtualization in the BIOS/UEFI"
   fi
   grep -qw avx2 <<<"$flags" || die "the CPU lacks AVX2, which macOS Ventura needs"
-  grep -qw GenuineIntel /proc/cpuinfo || warn "AMD host: OSX-KVM reports modern Ryzen works, but imessage-box is only tested on Intel"
   if [[ ! -e /dev/kvm ]]; then
     local kvm_mod=kvm_intel
     grep -qw vmx <<<"$flags" || kvm_mod=kvm_amd
@@ -185,6 +184,9 @@ preflight() {
     if ! grep -q '"vmware-svga"' <<<"$devs"; then
       warn "installed qemu has no vmware-svga device"; fail=1
     fi
+    if [[ "$DISK_BUS" == nvme ]] && ! grep -q '"nvme"' <<<"$devs"; then
+      warn "installed qemu has no nvme device (set DISK_BUS=sata in box.conf)"; fail=1
+    fi
   fi
   avail_mb=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
   if (( avail_mb < RAM_MB + 512 )); then
@@ -193,9 +195,15 @@ preflight() {
   check_dir="$STATE_DIR"
   while [[ ! -d "$check_dir" && "$check_dir" != / ]]; do check_dir="$(dirname "$check_dir")"; done
   free_gb=$(( $(df -P -k "$check_dir" | awk 'NR==2{print $4}') / 1024 / 1024 ))
-  # Measured on Ventura: ~44 GB peak during install + zstd base compression, ~21 GB final (~27 GB uncompressed).
-  local used_gb=0 peak_gb=45 final_gb="~21 GB" need_gb
-  if [[ "$SNAPSHOT" != 1 || "$COMPRESS_BASE" != 1 ]]; then peak_gb=40; final_gb="~27 GB"; fi
+  # Measured on Ventura: NVMe (with native TRIM) peaks ~32 GB / ~11 GB final (~15 GB uncompressed);
+  # SATA (no TRIM) peaks ~45 GB / ~21 GB final (~27 GB uncompressed).
+  local used_gb=0 peak_gb=32 final_gb="~11 GB" need_gb
+  if [[ "$DISK_BUS" == nvme ]]; then
+    if [[ "$SNAPSHOT" != 1 || "$COMPRESS_BASE" != 1 ]]; then peak_gb=30; final_gb="~15 GB"; fi
+  else
+    peak_gb=45; final_gb="~21 GB"
+    if [[ "$SNAPSHOT" != 1 || "$COMPRESS_BASE" != 1 ]]; then peak_gb=40; final_gb="~27 GB"; fi
+  fi
   [[ -f "$VMD/disk.qcow2" ]] && used_gb=$(( used_gb + $(du -k "$VMD/disk.qcow2" | cut -f1) / 1024 / 1024 ))
   [[ -f "$VMD/base.qcow2" ]] && used_gb=$(( used_gb + $(du -k "$VMD/base.qcow2" | cut -f1) / 1024 / 1024 ))
   need_gb=$(( peak_gb - used_gb )); (( need_gb < 5 )) && need_gb=5
@@ -275,7 +283,7 @@ deps() {
     log "installing: ${pkgs[*]}"
     case "$pm" in
       pacman) run $SUDO pacman -S --needed --noconfirm "${pkgs[@]}" ;;
-      apt) run $SUDO apt-get update; run $SUDO apt-get install -y "${pkgs[@]}" ;;
+      apt) run $SUDO apt-get update; run $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y "${pkgs[@]}" ;;
       dnf) run $SUDO dnf install -y "${pkgs[@]}" ;;
       zypper) run $SUDO zypper --non-interactive install "${pkgs[@]}" ;;
       *) die "unknown distro; install these yourself: qemu (system-x86_64 + qemu-img), mtools, python3, curl, git, openssh client, iproute2" ;;
@@ -326,26 +334,38 @@ fetch() { # URL OUT SHA256
 
 downloads() {
   step "Downloading (cached in $CACHE_DIR)"
+  local pids=() p fail=0
   if [[ ! -f "$OSXKVM/OpenCore/OpenCore.qcow2" ]]; then
-    log "OSX-KVM @ ${OSXKVM_COMMIT:0:12}"
-    run rm -rf "$OSXKVM.tmp"
-    run git init -q "$OSXKVM.tmp"
-    run git -C "$OSXKVM.tmp" fetch -q --depth 1 "$OSXKVM_REPO" "$OSXKVM_COMMIT"
-    run git -C "$OSXKVM.tmp" checkout -q FETCH_HEAD
-    run mv "$OSXKVM.tmp" "$OSXKVM"
+    (
+      log "OSX-KVM @ ${OSXKVM_COMMIT:0:12}"
+      run rm -rf "$OSXKVM.tmp"
+      run git init -q "$OSXKVM.tmp"
+      run git -C "$OSXKVM.tmp" fetch -q --depth 1 "$OSXKVM_REPO" "$OSXKVM_COMMIT"
+      run git -C "$OSXKVM.tmp" checkout -q FETCH_HEAD
+      run mv "$OSXKVM.tmp" "$OSXKVM"
+    ) &
+    pids+=($!)
   fi
-  fetch "https://github.com/acidanthera/OpenCorePkg/releases/download/$OPENCORE_VERSION/OpenCore-$OPENCORE_VERSION-RELEASE.zip" \
-    "$CACHE_DIR/OpenCore-$OPENCORE_VERSION-RELEASE.zip" "$OPENCORE_SHA256"
-  if [[ ! -x "$CACHE_DIR/macserial" && "$DRY_RUN" != 1 ]]; then
-    python3 - "$CACHE_DIR/OpenCore-$OPENCORE_VERSION-RELEASE.zip" "$CACHE_DIR/macserial" <<'EOF'
+  (
+    fetch "https://github.com/acidanthera/OpenCorePkg/releases/download/$OPENCORE_VERSION/OpenCore-$OPENCORE_VERSION-RELEASE.zip" \
+      "$CACHE_DIR/OpenCore-$OPENCORE_VERSION-RELEASE.zip" "$OPENCORE_SHA256"
+    if [[ ! -x "$CACHE_DIR/macserial" && "$DRY_RUN" != 1 ]]; then
+      python3 - "$CACHE_DIR/OpenCore-$OPENCORE_VERSION-RELEASE.zip" "$CACHE_DIR/macserial" <<'EOF'
 import sys, zipfile
 with zipfile.ZipFile(sys.argv[1]) as z, open(sys.argv[2], "wb") as f:
     f.write(z.read("Utilities/macserial/macserial.linux"))
 EOF
-    chmod 755 "$CACHE_DIR/macserial"
-  fi
-  fetch "https://github.com/BlueBubblesApp/bluebubbles-server/releases/download/v$BB_VERSION/BlueBubbles-$BB_VERSION-mac.zip" \
-    "$BB_ZIP" "$BB_SHA256"
+      chmod 755 "$CACHE_DIR/macserial"
+    fi
+  ) &
+  pids+=($!)
+  (
+    fetch "https://github.com/BlueBubblesApp/bluebubbles-server/releases/download/v$BB_VERSION/BlueBubbles-$BB_VERSION-mac.zip" \
+      "$BB_ZIP" "$BB_SHA256"
+  ) &
+  pids+=($!)
+  for p in "${pids[@]}"; do wait "$p" || fail=1; done
+  (( fail == 0 )) || die "one or more downloads failed"
   if [[ ! -f "$INSTALLER_IMG" ]]; then
     mkdir -p "$MACOS_DIR"
     if [[ ! -f "$MACOS_DIR/BaseSystem.dmg.ok" ]]; then
@@ -365,8 +385,8 @@ EOF
 convert_installer() {
   local dmg="$MACOS_DIR/BaseSystem.dmg" out="$INSTALLER_IMG"
   log "converting BaseSystem.dmg to a raw disk image"
-  [[ "$DRY_RUN" == 1 ]] && { run qemu-img convert -f dmg -O raw "$dmg" "$out"; return 0; }
-  if qemu-img convert -f dmg -O raw "$dmg" "$out.part" 2>"$LOGS/convert.log"; then mv "$out.part" "$out"; return 0; fi
+  [[ "$DRY_RUN" == 1 ]] && { run qemu-img convert -m 16 -f dmg -O raw "$dmg" "$out"; return 0; }
+  if qemu-img convert -m 16 -f dmg -O raw "$dmg" "$out.part" 2>"$LOGS/convert.log"; then mv "$out.part" "$out"; return 0; fi
   rm -f "$out.part"
   log "qemu-img cannot read this dmg ($(tail -1 "$LOGS/convert.log")); using dmg2img"
   if ! have dmg2img && [[ ! -x "$CACHE_DIR/dmg2img/dmg2img" ]]; then
@@ -410,7 +430,7 @@ build_vm() {
   [[ "$DRY_RUN" == 1 ]] && { log "[dry-run] would build OpenCore images (install/recovery/run) and a ${DISK_GB}G disk in $VMD"; return 0; }
   # nodatacow on btrfs before any image exists, or the qcow2 fragments badly
   if [[ "$(stat -f -c %T "$VMD")" == btrfs ]]; then chattr +C "$VMD" 2>/dev/null || true; fi
-  cp -n "$OSXKVM/OVMF_CODE_4M.fd" "$VMD/OVMF_CODE_4M.fd"
+  [[ -f "$VMD/OVMF_CODE_4M.fd" ]] || cp "$OSXKVM/OVMF_CODE_4M.fd" "$VMD/OVMF_CODE_4M.fd"
   [[ -f "$VMD/OVMF_VARS.fd" ]] || cp "$OSXKVM/OVMF_VARS-1920x1080.fd" "$VMD/OVMF_VARS.fd"
   # Apple's SMC key is read from OSX-KVM's launcher, not shipped here.
   grep -o 'osk="[^"]*"' "$OSXKVM/OpenCore-Boot.sh" | head -1 | cut -d'"' -f2 > "$VMD/osk"
@@ -485,7 +505,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-vm_start() { echo "$1" > "$VMD/boot-mode"; BOOT_MODE="$1" "$BOX_DIR/vm.sh" start; }
+vm_start() { echo "$1" > "$VMD/boot-mode"; INSTALLING="${2:-1}" BOOT_MODE="$1" "$BOX_DIR/vm.sh" start; }
 vm_kill() { # stop without guest cooperation (installer phases have no ssh)
   local pid i
   pid="$(vm_pid)" || { rm -f "$QMP_SOCK" "$QMP_TOOL" "$PIDFILE"; return 0; }
@@ -506,14 +526,14 @@ recovery_run() { # SCRIPT START_EVENT
   local script="$1" event="$2" attempt from
   log "waiting for macOS Recovery to come up (about 3-5 min)"
   for attempt in 1 2 3 4 5; do
-    boxctl wait-screen "$QMP_TOOL" --min 12 --max 70 --max-sat 40 --stable 15 --timeout $(( attempt == 1 ? 1200 : 120 )) \
+    boxctl wait-screen "$QMP_TOOL" --min 12 --max 70 --max-sat 40 --stable 8 --timeout $(( attempt == 1 ? 1200 : 120 )) \
       || { shot "recovery-timeout"; die "macOS Recovery did not appear. Screenshot: $SHOTS/recovery-timeout.png. $(vnc_hint)"; }
     shot "recovery-$attempt"
     from="$(event_lines)"
     boxctl key "$QMP_TOOL" esc
     sleep 1
     boxctl key "$QMP_TOOL" shift-meta-t
-    sleep 8
+    sleep 5
     boxctl type "$QMP_TOOL" "B=$GURL; curl -fsSo /tmp/s \$B/f/$script && bash /tmp/s \$B"
     boxctl key "$QMP_TOOL" ret
     if wait_event "$event" 90 "$from"; then ok "Recovery Terminal is running $script"; return 0; fi
@@ -561,7 +581,7 @@ phase_macos() {
   fi
   shot install-done
   ok "macOS is installed (Setup Assistant reached)"
-  vm_kill 60
+  vm_kill 15
   mark macos-installed
 }
 
@@ -593,7 +613,7 @@ phase_firstboot() {
   wait_event firstboot-done 2400 "$from" "firstboot-error" || die "first boot did not finish; see $EVENTS and, in the guest, /Library/imessage-box/firstboot.log (./vm.sh ssh). $(vnc_hint)"
   tail -n +"$((from + 1))" "$EVENTS" | grep -qE '^[^ ]+ permissions-manual' && warn "BlueBubbles still needs Full Disk Access: grant it over VNC (README, 'SIP and permissions')"
   local i
-  for ((i = 0; i < 60; i++)); do bb_api ping 2>/dev/null | grep -q pong && break; sleep 10; done
+  for ((i = 0; i < 150; i++)); do bb_api ping 2>/dev/null | grep -q pong && break; sleep 2; done
   bb_api ping 2>/dev/null | grep -q pong || die "BlueBubbles does not answer on $(local_addr):$BB_PORT. $(vnc_hint)"
   timeout 30 "${GSSH[@]}" true || die "guest ssh is not answering on 127.0.0.1:$SSH_PORT. $(vnc_hint)"
   ok "BlueBubbles answers on $(local_addr):$BB_PORT"
@@ -617,11 +637,11 @@ phase_snapshot() {
     need_compress_gb=$(( disk_gb + 2 ))
     before="$(du -h "$VMD/disk.qcow2" | cut -f1)"
     if [[ "$COMPRESS_BASE" == 1 ]] && (( free_gb >= need_compress_gb )); then
-      log "compressing read-only base image ($before, zstd; takes ~5 min)..."
+      log "compressing read-only base image ($before, zstd, 16 coroutines)..."
       (
         cd "$VMD"
-        if ! qemu-img convert -c -o compression_type=zstd -O qcow2 disk.qcow2 base.qcow2.tmp 2>/dev/null; then
-          qemu-img convert -c -O qcow2 disk.qcow2 base.qcow2.tmp
+        if ! qemu-img convert -m 16 -c -o compression_type=zstd -O qcow2 disk.qcow2 base.qcow2.tmp 2>/dev/null; then
+          qemu-img convert -m 16 -c -O qcow2 disk.qcow2 base.qcow2.tmp
         fi
         qemu-img check -q base.qcow2.tmp
         mv base.qcow2.tmp base.qcow2
@@ -713,7 +733,7 @@ phase_service
 step "Done"
 if [[ "$SNAPSHOT" == 1 ]] || ! bb_api ping 2>/dev/null | grep -q pong; then
   log "waiting for the VM to boot and BlueBubbles to answer"
-  for _ in $(seq 1 36); do bb_api ping 2>/dev/null | grep -q pong && break; sleep 5; done
+  for _ in $(seq 1 90); do bb_api ping 2>/dev/null | grep -q pong && break; sleep 2; done
 fi
 "$BOX_DIR/status.sh" || true
 cat <<EOF

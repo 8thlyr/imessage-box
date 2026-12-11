@@ -43,7 +43,7 @@ SP=$!
 r installing "startosinstall pid $SP"
 last=""; still=0
 while kill -0 "$SP" 2>/dev/null; do
-  sleep 30
+  sleep 10
   if [ -f /tmp/prepared ]; then
     r prepared "staging done, rebooting into the installer"
     kill -USR1 "$SP" 2>/dev/null
@@ -51,7 +51,7 @@ while kill -0 "$SP" 2>/dev/null; do
     reboot
   fi
   cur=$(tail -c 300 "$LOGF" | tr '\r' '\n' | grep -v '^ *$' | tail -1)
-  if [ "$cur" != "$last" ]; then r progress "$cur"; last="$cur"; still=0; else still=$((still + 30)); fi
+  if [ "$cur" != "$last" ]; then r progress "$cur"; last="$cur"; still=0; else still=$((still + 10)); fi
   # Seen once: staging finished at "164.8%" and nothing rebooted. Staged data present + 20 min idle = reboot.
   if [ "$still" -ge 1200 ] && [ -d "/Volumes/Macintosh HD/macOS Install Data" ]; then
     r stall-reboot "$cur"

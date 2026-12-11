@@ -43,7 +43,16 @@ step bluebubbles-installed "$(defaults read "$APP/Contents/Info.plist" CFBundleS
 
 # --- wait for auto-login. The very first boot of a freshly installed macOS shows the login
 # window even with kcpassword + autoLoginUser set (seen in testing); the next boot logs in.
-for _ in $(seq 1 24); do [ "$(stat -f %Su /dev/console)" = "$GUEST_USER" ] && break; sleep 5; done
+# Once loginwindow has sat at console=root for 20 s, reboot immediately instead of waiting 2 min.
+lw_ticks=0
+for _ in $(seq 1 24); do
+  [ "$(stat -f %Su /dev/console)" = "$GUEST_USER" ] && break
+  if pgrep -x loginwindow >/dev/null 2>&1; then
+    lw_ticks=$((lw_ticks + 1))
+    [ "$lw_ticks" -ge 4 ] && break
+  fi
+  sleep 5
+done
 if [ "$(stat -f %Su /dev/console)" != "$GUEST_USER" ]; then
   n=$(cat "$L/.loginreboots" 2>/dev/null || echo 0)
   if [ "$n" -lt 2 ]; then
@@ -59,7 +68,8 @@ UID_N=$(id -u "$GUEST_USER")
 HOME_D="/Users/$GUEST_USER"
 au() { launchctl asuser "$UID_N" sudo -u "$GUEST_USER" "$@"; }
 step logged-in "$GUEST_USER"
-sleep 20
+for _ in $(seq 1 15); do pgrep -u "$UID_N" -x Dock >/dev/null 2>&1 && break; sleep 1; done
+sleep 3
 pkill -f KeyboardSetupAssistant 2>/dev/null
 au defaults -currentHost write com.apple.screensaver idleTime -int 0
 au defaults write com.apple.screensaver askForPassword -int 0
@@ -114,12 +124,12 @@ chown "$GUEST_USER:staff" "$PWFILE"; chmod 600 "$PWFILE"
 q() { sqlite3 "$DB" "$1"; }
 if [ ! -f "$L/.bbconfig" ]; then
   au open -g -a "$APP"
-  for _ in $(seq 1 60); do
+  for _ in $(seq 1 120); do
     [ -f "$DB" ] && [ "$(q "select count(*) from config where name='proxy_service'" 2>/dev/null)" = 1 ] && break
-    sleep 3
+    sleep 1
   done
-  sleep 5
-  osascript -e 'quit app "BlueBubbles"' >/dev/null 2>&1; sleep 3; pkill -f BlueBubbles.app; sleep 2; pkill -9 -f BlueBubbles.app
+  sleep 2
+  osascript -e 'quit app "BlueBubbles"' >/dev/null 2>&1; sleep 1; pkill -f BlueBubbles.app; sleep 1; pkill -9 -f BlueBubbles.app
   pkill -f cloudflared; pkill -f ngrok; pkill -f zrok
   [ -f "$DB" ] || { step firstboot-error "BlueBubbles did not create config.db"; exit 1; }
   set_cfg() {
@@ -250,9 +260,9 @@ fi
 # --- start BlueBubbles and check it answers
 au open -g -a "$APP"
 bb=down
-for _ in $(seq 1 60); do
+for _ in $(seq 1 90); do
   curl -fsS -m 5 -G http://127.0.0.1:1234/api/v1/ping --data-urlencode "password@$PWFILE" 2>/dev/null | grep -q pong && { bb=up; break; }
-  sleep 5
+  sleep 2
 done
 pgrep -lf 'cloudflared|ngrok|zrok' >/dev/null && step firstboot-error "a tunnel process is running"
 step bluebubbles "$bb"

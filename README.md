@@ -18,16 +18,16 @@ buying a Mac mini.
 
 ## Measured footprint
 
-Measured on a 6-core Intel i5-10400 running the `--lean` profile, signed in to a live iMessage
-account with BlueBubbles 1.9.12 and Private API helper connected:
+Measured across a 6-core Intel i5-10400 (Arch/Omarchy, live signed-in iMessage with BlueBubbles
+1.9.12 and Private API connected) and a 4-vCPU AMD EPYC box (Ubuntu 24.04, NVMe default):
 
 | Metric | Measured steady state | Notes |
 |---|---|---|
-| Host CPU (idle) | **4.5-6% of one core** | Untrimmed headless Ventura spins at ~150-200% CPU without audio hardware |
-| Host RAM (RSS) | **~2.1 GB resident** | 3 GB guest (`--lean`), plus ~1 GB in host swap/zram; default profile is 4 GB |
-| Disk on host | **~21.5 GB** | 21 GB zstd read-only `base.qcow2` + ~0.5 GB thin overlay (~45 GB install peak) |
+| Host CPU (idle) | **3-6% of one core** | Untrimmed headless Ventura spins at ~150-200% CPU without audio hardware |
+| Host RAM (RSS) | **~2.0-2.1 GB resident** | 3 GB guest (`--lean`), plus ~1 GB in host swap/zram; default profile is 4 GB |
+| Disk on host | **~11-12 GB (NVMe)** | 11 GB zstd read-only `base.qcow2` + thin overlay, native macOS `TRIM Support: Yes` (~32 GB install peak; legacy `DISK_BUS=sata` is ~21.5 GB) |
 | Open VNC port | **None** | `-vnc none` at rest; `./vm.sh vnc on` opens VNC on demand |
-| Install time | **~41 min unattended** | ~46 min including zstd base compression; resumable if interrupted |
+| Install time | **~35-42 min unattended** | Install automatically boosts vCPUs (`INSTALL_CPUS`) and runs `cache=unsafe`, then drops to lean `run` mode; zstd snapshot takes ~43 s |
 | Memory & CPU caps | **Enforced by systemd** | `MemoryHigh=3.5G`, `MemoryMax=4G`, `CPUQuota=150%`, `Nice=10`, `OOMScoreAdjust=200` |
 
 ## Quickstart
@@ -99,14 +99,21 @@ Most macOS-in-KVM setups burn two CPU cores at idle, keep VNC open permanently a
    otherwise loop at 150-200% CPU on a headless VM with no audio hardware. Core messaging daemons
    (`imagent`, `imtransferagent`, `identityservicesd`, `apsd`, `accountsd`, `akd`, `securityd`,
    `tccd`) are left intact.
-3. **Read-only zstd base plus thin overlay.** The clean post-install disk (~27 GB) is compressed
-   with zstd into a read-only `base.qcow2` (~21 GB) with a small writable overlay (`disk.qcow2`) on
-   top. `./vm.sh compact` reclaims overlay growth offline, and `./vm.sh reset` returns to the clean
-   base in seconds while keeping your Mac SMBIOS identity.
-4. **Systemd cgroup guardrails.** The installed unit enforces `MemoryHigh`, `MemoryMax`,
+3. **NVMe with native macOS TRIM + zstd base image.** The guest disk uses QEMU's emulated NVMe
+   controller (`DISK_BUS=nvme`), which enables native macOS `IONVMeFamily` TRIM (`TRIM Support:
+   Yes`) so deleted installer data and old attachments actually free host blocks. The clean
+   post-install disk (~15 GB) compresses with 16-coroutine zstd in ~43 seconds into a read-only
+   `base.qcow2` (**~11 GB**) with a small writable overlay (`disk.qcow2`) on top. `./vm.sh compact`
+   reclaims overlay growth offline, and `./vm.sh reset` returns to the clean base in seconds while
+   keeping your Mac SMBIOS identity.
+4. **Fast install, lean runtime.** During install, Recovery and first boot, QEMU automatically uses
+   extra host vCPUs (`INSTALL_CPUS`, power-of-2 up to 8), `nice 0`, and `cache=unsafe` on the
+   disposable installer disk, then drops back to steady-state `CPUS=2`, `Nice=10`, and safe disk
+   caching once installed.
+5. **Systemd cgroup guardrails.** The installed unit enforces `MemoryHigh`, `MemoryMax`,
    `MemorySwapMax`, `CPUQuota`, `IOWeight=50`, `Nice=10` and `OOMScoreAdjust=200` so the VM cannot
    starve other services on a shared box.
-5. **Self-healing BlueBubbles + native Private API.** A 60-second guest LaunchAgent pings
+6. **Self-healing BlueBubbles + native Private API.** A 60-second guest LaunchAgent pings
    BlueBubbles locally and relaunches it if two pings fail. With `SIP=off` (default), first boot
    disables macOS library validation and enables BlueBubbles' bundled `BlueBubblesHelper.dylib`
    (`process-dylib` mode, no MacForge required).
@@ -115,11 +122,11 @@ Most macOS-in-KVM setups burn two CPU cores at idle, keep VNC open permanently a
 
 | | |
 |---|---|
-| CPU | x86_64 with VT-x or AMD-V, and AVX2 (Intel Haswell 2013+ or AMD Ryzen; Raspberry Pi / ARM will not work). Intel is tested; OSX-KVM reports modern Ryzen works. |
+| CPU | x86_64 with VT-x or AMD-V, and AVX2 (Intel Haswell 2013+ or AMD Ryzen/EPYC; Raspberry Pi / ARM will not work). Tested on both Intel and AMD. |
 | Virtualization | `/dev/kvm`. On a cloud VM that means nested virtualization must be on (GCP `--enable-nested-virtualization`, Azure Dv3/Ev3+, Proxmox `cpu: host`, or bare metal). `install.sh` detects a VM without it and says so. |
 | RAM | **3.5 GB free** for `--lean` (3 GB guest; good for 6-8 GB servers) or **4.5 GB free** for the 4 GB default. |
-| Disk | ~45 GB free during install and zstd compression (44 GB peak measured, plus ~3 GB download cache); settles to a ~21 GB zstd base plus a small thin overlay. Deleted guest data keeps its clusters on the SATA bus (macOS only trims on NVMe), so the base is larger than the ~9 GB the guest reports as used. Run `./vm.sh compact` anytime to reclaim overlay space, or `DISK_BUS=nvme` to test native macOS TRIM. |
-| Distro | Arch, Debian/Ubuntu, Fedora (openSUSE best effort). Packages are installed with your package manager; `sudo` is used for that, the kvm module setting and the systemd unit. RHEL/CentOS `qemu-kvm` lacks `isa-applesmc` and will not work. |
+| Disk | ~32 GB free during install with the default NVMe bus (plus ~2 GB download cache); settles to an **~11 GB** zstd read-only base plus a thin overlay with native macOS TRIM. Legacy `DISK_BUS=sata` peaks around ~45 GB and settles at ~21 GB. |
+| Distro | Arch and Debian/Ubuntu (both tested end to end), plus Fedora (openSUSE best effort). Packages are installed with your package manager; `sudo` is used for that, the kvm module setting and the systemd unit. RHEL/CentOS `qemu-kvm` lacks `isa-applesmc` and will not work. |
 | Network | Outbound HTTPS to Apple (macOS download, iMessage) and GitHub (OSX-KVM, OpenCore, BlueBubbles). |
 
 Run `./install.sh --check` first to verify whether a host qualifies. It changes nothing.
@@ -151,11 +158,11 @@ your SSH session closes. Logs go to `state/logs/install-*.log`; guest progress t
 7. **Provisioning from Recovery** (~2-3 min): `guest/stage2.sh` creates the admin user offline with
    `dscl`, marks Setup Assistant done, writes auto-login, enables SSH, disables updates and blocks
    BlueBubbles' Cloudflare/ngrok tunnel hosts.
-8. **First boot** (~5 min): `guest/firstboot.sh` trims non-iMessage macOS bloat, installs and
+8. **First boot** (~2 min): `guest/firstboot.sh` trims non-iMessage macOS bloat, installs and
    configures BlueBubbles (password, port 1234, dynamic-DNS mode, no tunnels, Private API enabled),
    grants TCC privacy permissions, and installs the login and keepalive LaunchAgents.
-9. **Snapshot** (~5 min): compresses the clean ~27 GB disk with zstd into read-only `base.qcow2`
-   (~21 GB) and creates a thin writable overlay.
+9. **Snapshot** (~45 s on NVMe): compresses the clean ~15 GB disk with 16-coroutine zstd into
+   read-only `base.qcow2` (~11 GB) and creates a thin writable overlay.
 10. **Service**: writes `imessage-box.service` (mode 644) with cgroup limits and starts it at boot.
     `--no-service` skips systemd.
 
@@ -199,7 +206,10 @@ Key settings:
 - `SERVER_URL`: client-facing URL BlueBubbles advertises, if different from `http://BIND_ADDR:BB_PORT`.
 - `COMPRESS_BASE` (default `1`) and `TRIM_GUEST` (default `1`): zstd base compression and guest
   background-daemon trimming.
-- `DISK_BUS` (default `sata`): tested AHCI SATA controller. `nvme` is experimental (native macOS TRIM).
+- `DISK_BUS` (default `nvme`): QEMU NVMe controller with native macOS TRIM (`~11 GB` zstd base).
+  Set `sata` for legacy AHCI SATA fallback (`~21 GB` zstd base).
+- `INSTALL_CPUS` (default: auto power-of-2 up to 8): temporary vCPU count used during install,
+  Recovery and first boot before dropping back to `CPUS` in steady state.
 - `SIP` (default `off`) and `PRIVATE_API` (default `1`): see below.
 
 ### SIP, permissions and Private API

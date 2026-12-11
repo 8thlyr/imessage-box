@@ -19,12 +19,14 @@ PROV_PORT=8767        # install-time file server, 127.0.0.1 only
 # URL BlueBubbles tells its clients to use. Default: http://BIND_ADDR:BB_PORT
 #SERVER_URL=https://imessage.example.ts.net
 
-# VM size. 2 CPUs / 4096 MB is the default. With TRIM_GUEST=1, RAM_MB=3072 (--lean) runs smoothly
-# (~2.0-2.3 GB host RSS + ~1 GB swap/zram, 4-6% of one CPU core idle).
+# VM size. 2 CPUs / 4096 MB is the default for steady state (install automatically uses more
+# host CPUs via INSTALL_CPUS and drops back to CPUS when done). With TRIM_GUEST=1, RAM_MB=3072
+# (--lean) runs smoothly (~2.0-2.1 GB host RSS + ~1 GB swap/zram, 3-6% of one CPU core idle).
 CPUS=2
+#INSTALL_CPUS=4        # default: auto power-of-2 <= nproc (max 8) during install/recovery/firstboot
 RAM_MB=4096
-DISK_GB=64            # thin; ~45 GB install peak, settles to ~21 GB zstd base + small overlay
-#DISK_BUS=sata        # sata (tested default) or nvme (experimental: faster IOPS + native TRIM)
+DISK_GB=64            # thin; ~32 GB install peak, settles to ~11 GB zstd base + small overlay (NVMe)
+#DISK_BUS=nvme        # nvme (default: native macOS TRIM + faster IOPS) or sata (legacy fallback)
 
 # Systemd resource guardrails (leave empty to disable a specific cap).
 #MEM_HIGH_MB=4608     # default: RAM_MB + 512

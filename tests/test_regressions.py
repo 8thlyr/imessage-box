@@ -62,7 +62,7 @@ class TestTraceRegressions(unittest.TestCase):
             vals = dict(line.split("=", 1) for line in out.strip().splitlines())
             self.assertEqual(vals["BIND_ADDR"], "127.0.0.1")
             self.assertEqual(vals["VNC_MODE"], "ondemand")
-            self.assertEqual(vals["DISK_BUS"], "sata")
+            self.assertEqual(vals["DISK_BUS"], "nvme")
             self.assertEqual(vals["COMPRESS_BASE"], "1")
             self.assertEqual(vals["TRIM_GUEST"], "1")
             self.assertEqual(vals["SNAPSHOT"], "1")
@@ -114,6 +114,11 @@ class TestTraceRegressions(unittest.TestCase):
                 mac_hdd = [a for a in args if a.startswith("id=MacHDD,")]
                 self.assertEqual(len(mac_hdd), 1)
                 self.assertIn("discard=unmap", mac_hdd[0])
+                if mode == "run":
+                    self.assertNotIn("cache=unsafe", mac_hdd[0])
+                else:
+                    self.assertIn("cache=unsafe", mac_hdd[0])
+                self.assertIn("nvme,id=nvme0,serial=imessage-box", args)
 
                 vnc_idx = args.index("-vnc")
                 if mode == "run":
@@ -186,8 +191,8 @@ class TestTraceRegressions(unittest.TestCase):
             self.assertIn("box.conf.example", combined)
             if parent is not None and os.path.exists("/dev/kvm") and os.access("/dev/kvm", os.R_OK | os.W_OK):
                 self.assertEqual(res.returncode, 0, f"--check failed unexpectedly:\n{combined}")
-                self.assertIn("peak ~45 GB", combined)
-                self.assertIn("~21 GB final", combined)
+                self.assertIn("peak ~32 GB", combined)
+                self.assertIn("~11 GB final", combined)
 
     def test_install_check_catches_invalid_config_and_busy_port(self):
         with tempfile.TemporaryDirectory() as d, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -400,6 +405,14 @@ class TestTraceRegressions(unittest.TestCase):
             )
             combined = res.stdout + res.stderr
             self.assertIn("PRIVATE_API=1 requires SIP=off", combined)
+
+    def test_install_optimizations_present(self):
+        install_src = read_repo_file("install.sh")
+        firstboot_src = read_repo_file("guest", "firstboot.sh")
+        self.assertIn("qemu-img convert -m 16 -c -o compression_type=zstd", install_src)
+        self.assertIn("DEBIAN_FRONTEND=noninteractive", install_src)
+        self.assertNotIn("cp -n ", install_src)
+        self.assertIn("pgrep -x loginwindow", firstboot_src)
 
 
 if __name__ == "__main__":

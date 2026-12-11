@@ -1,6 +1,31 @@
 # Test report
 
-## 2026-12-10: Lean profile, live iMessage sign-in and Private API verification
+## 2026-12-10 (run B): Ubuntu 24.04 + AMD EPYC + NVMe install optimization
+
+Tested end to end on an isolated `boat.dev` cloud VM (Ubuntu 24.04.4 LTS, 4-vCPU AMD EPYC with
+nested AMD-V + AVX2, 8 GB RAM, QEMU 8.2.2) running `./install.sh --lean` with `DISK_BUS=nvme` and
+install-time boost (`INSTALL_CPUS=4`, `nice 0`, `cache=unsafe` during install/recovery/firstboot,
+fast boot-1 loginwindow reboot, 16-coroutine zstd snapshot).
+
+| Metric | Before (SATA, bare metal Intel) | After (NVMe, nested AMD EPYC Ubuntu 24.04) |
+|---|---|---|
+| Post-Setup Assistant teardown | 63 s | **19 s** (3.3x faster) |
+| First boot (incl. auto-login reboot + Private API) | 5 min 03 s | **2 min 03 s** (2.5x faster) |
+| Uncompressed post-install disk | 27 GB | **15 GB** (44% smaller) |
+| Zstd read-only `base.qcow2` | 21 GB | **11 GB** (48% smaller) |
+| Zstd snapshot compression time | 5 min 29 s | **43 s** (7.6x faster) |
+| Native macOS TRIM | No (`ich9-ahci`) | **Yes (`QEMU NVMe Ctrl`)** |
+| Private API after boot & `./vm.sh reset` | Off by default | **`private_api: true`, `helper_connected: true`** |
+| Total wall clock (nested cloud KVM) | 46 min 24 s (bare metal) | **42 min 42 s** (even under nested KVM) |
+
+Also verified:
+- `./vm.sh compact` completed in 4 s and restarted cleanly.
+- `./vm.sh reset` restored the 11 GB NVMe base and reconnected BlueBubbles + Private API helper in
+  81 s.
+- Isolated Intel i5-10400 + Arch + QEMU 11.1.4 `--smoke-test` with `DISK_BUS=nvme` and 8-vCPU
+  install boost reached `stage1-dryrun-ok` on `/dev/disk0` in **67 s**.
+
+## 2026-12-10 (run A): Lean profile, live iMessage sign-in and Private API verification
 
 Installed end to end on a 6-core Intel i5-10400 host running Arch/Omarchy Linux (QEMU 11.1.4, KVM,
 btrfs root) with the 3 GiB lean profile (`--lean`), signed in to a real iMessage account, and
@@ -69,10 +94,6 @@ from bare host to answering BlueBubbles API in **41 min 26 s** unattended, inclu
 
 ## Known gaps and untested environments
 
-- **TRIM on SATA:** macOS ignores `trimforce enable` across QEMU power cycles on `ich9-ahci` SATA,
-  so deleted clusters stay allocated in the base image (~21 GB zstd vs 8.7 GiB guest used).
-  `./vm.sh compact` reclaims overlay growth offline; `DISK_BUS=nvme` is available to test native
-  macOS TRIM.
-- **Other distros and hardware:** Debian/Ubuntu, Fedora, openSUSE, AMD Ryzen hosts, cloud nested
-  KVM, `SIP=on` manual permissions, and the `dmg2img` fallback path have not yet been run end to
-  end by the author.
+- **Other distros and paths:** Fedora, openSUSE, `SIP=on` manual permissions, and the `dmg2img`
+  fallback path have not yet been run end to end by the author (Arch/Intel and Ubuntu 24.04/AMD
+  EPYC are both verified end to end).
