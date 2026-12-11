@@ -5,9 +5,11 @@
 #   ./vm.sh restart
 #   ./vm.sh ssh [CMD...]     shell in the guest as the box user
 #   ./vm.sh shot [NAME]      screenshot to state/shots/NAME.png
-#   ./vm.sh vnc [on|off|status]  toggle or show the VNC listener (off by default in steady state)
-#   ./vm.sh compact          stop the VM, reclaim sparse/zeroed space in disk.qcow2, and restart
-#   ./vm.sh reset            go back to the clean post-install image (signs out of iMessage)
+#   ./vm.sh vnc [on|off|status]        toggle or show the VNC listener (off by default in steady state)
+#   ./vm.sh private-api [on|off|status]  toggle or check BlueBubbles Private API (tapbacks, typing, edits)
+#   ./vm.sh apply-config [--dry-run]   sync systemd unit limits/config from box.conf and restart if running
+#   ./vm.sh compact                    stop the VM, reclaim sparse/zeroed space in disk.qcow2, and restart
+#   ./vm.sh reset                      go back to the clean post-install image (signs out of iMessage)
 # BOOT_MODE=install|recovery|run (default: state/vm/boot-mode, else run) selects the OpenCore image.
 set -euo pipefail
 . "$(dirname "$0")/lib/common.sh"
@@ -210,6 +212,103 @@ cmd_reset() {
   if (( svc )); then sudo systemctl start "$VM_NAME.service"; else cmd_start; fi
 }
 
+cmd_apply_config() {
+  local dry=0 sudo_cmd=sudo unit="/etc/systemd/system/$VM_NAME.service" body cur_unit=""
+  [[ "${1:-}" == --dry-run ]] && dry=1
+  [[ $EUID -eq 0 ]] && sudo_cmd=""
+  body="$(render_systemd_unit)"
+  if (( dry )); then
+    printf '[dry-run] would write %s:\n%s\n' "$unit" "$body"
+    return 0
+  fi
+  have systemctl && [[ -d /run/systemd/system ]] || die "systemd is not running on this host"
+  if [[ -r "$unit" ]]; then cur_unit="$(cat "$unit" 2>/dev/null || true)"
+  elif [[ -e "$unit" ]]; then cur_unit="$($sudo_cmd cat "$unit" 2>/dev/null || true)"; fi
+  if [[ "$cur_unit" != "$body" || ( -e "$unit" && ! -r "$unit" ) ]]; then
+    (umask 022; $sudo_cmd tee "$unit" >/dev/null <<<"$body")
+    $sudo_cmd chmod 644 "$unit"
+    $sudo_cmd systemctl daemon-reload
+    ok "updated $unit from $BOX_CONF"
+  else
+    ok "$unit already matches $BOX_CONF"
+  fi
+  if systemctl is-active --quiet "$VM_NAME.service"; then
+    log "restarting $VM_NAME.service to apply changes"
+    $sudo_cmd systemctl restart "$VM_NAME.service"
+    ok "$VM_NAME.service restarted"
+  fi
+}
+
+cmd_private_api() {
+  local sub="${1:-status}" info
+  vm_running || die "$VM_NAME is not running"
+  bb_api ping 2>/dev/null | grep -q pong || die "BlueBubbles is not answering on $(local_addr):$BB_PORT"
+  case "$sub" in
+    status)
+      info="$(bb_api server/info 2>/dev/null)"
+      python3 - "$info" <<'EOF'
+import json, sys
+d = json.loads(sys.argv[1]).get("data", {})
+papi = bool(d.get("private_api"))
+helper = bool(d.get("helper_connected"))
+if papi:
+    print("Private API: on (helper %s)" % ("connected" if helper else "disconnected"))
+else:
+    print("Private API: off (enable with: ./vm.sh private-api on)")
+EOF
+      ;;
+    on)
+      guest_ssh 'csrutil status 2>/dev/null | grep -q disabled' || die "SIP is enabled in the guest; Private API requires SIP=off"
+      [[ -r "$SECRETS/mac-user-password" ]] || die "missing $SECRETS/mac-user-password"
+      log "disabling macOS library validation inside the guest"
+      { cat "$SECRETS/mac-user-password"; echo; } | guest_ssh 'sudo -S -p "" defaults write /Library/Preferences/com.apple.security.libraryvalidation.plist DisableLibraryValidation -bool true' >/dev/null
+      log "enabling BlueBubbles Private API (process-dylib) and restarting BlueBubbles"
+      guest_ssh bash -s <<'EOF'
+DB="$HOME/Library/Application Support/bluebubbles-server/config.db"
+osascript -e 'quit app "BlueBubbles"' >/dev/null 2>&1 || true
+sleep 3
+pkill -f BlueBubbles.app 2>/dev/null || true
+sleep 2
+sqlite3 "$DB" "update config set value='1' where name='enable_private_api'; update config set value='process-dylib' where name='private_api_mode';"
+open -g -a /Applications/BlueBubbles.app
+EOF
+      local i ok_h=0
+      for ((i = 0; i < 15; i++)); do
+        sleep 2
+        info="$(bb_api server/info 2>/dev/null || true)"
+        if [[ -n "$info" ]] && python3 - "$info" <<'EOF' 2>/dev/null
+import json, sys
+d = json.loads(sys.argv[1]).get("data", {})
+sys.exit(0 if d.get("private_api") and d.get("helper_connected") else 1)
+EOF
+        then
+          ok_h=1; break
+        fi
+      done
+      if (( ok_h )); then
+        ok "Private API enabled and helper connected"
+      else
+        warn "Private API enabled in config, but helper did not report connected yet (check ./status.sh in a moment)"
+      fi
+      ;;
+    off)
+      log "disabling BlueBubbles Private API and restarting BlueBubbles"
+      guest_ssh bash -s <<'EOF'
+DB="$HOME/Library/Application Support/bluebubbles-server/config.db"
+osascript -e 'quit app "BlueBubbles"' >/dev/null 2>&1 || true
+sleep 3
+pkill -f BlueBubbles.app 2>/dev/null || true
+sleep 2
+sqlite3 "$DB" "update config set value='0' where name='enable_private_api';"
+open -g -a /Applications/BlueBubbles.app
+EOF
+      for _ in $(seq 1 15); do bb_api ping 2>/dev/null | grep -q pong && break; sleep 2; done
+      ok "Private API disabled"
+      ;;
+    *) die "usage: ./vm.sh private-api [on|off|status]" ;;
+  esac
+}
+
 case "${1:-}" in
   start) cmd_start ;;
   stop) cmd_stop "${2:-150}" ;;
@@ -219,7 +318,9 @@ case "${1:-}" in
   ssh) shift; guest_ssh "$@" ;;
   shot) umask 077; mkdir -p "$SHOTS"; boxctl shot "$QMP_TOOL" "$SHOTS/${2:-$(date +%H%M%S)}.png" ;;
   vnc) cmd_vnc "${2:-status}" ;;
+  private-api) cmd_private_api "${2:-status}" ;;
+  apply-config) cmd_apply_config "${2:-}" ;;
   compact) cmd_compact ;;
   reset) cmd_reset ;;
-  *) sed -n '2,11p' "$0"; exit 2 ;;
+  *) sed -n '2,13p' "$0"; exit 2 ;;
 esac

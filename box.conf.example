@@ -1,5 +1,6 @@
 # Optional: ./install.sh works without this file using the defaults below.
-# Copy to box.conf (gitignored) and change what you need.
+# Or pass flags like: ./install.sh --lean --bind tailscale
+# Copy to box.conf (gitignored) to customize by hand; run ./vm.sh apply-config after editing.
 
 # Name of the VM, its qemu process and its systemd unit.
 VM_NAME=imessage-box
@@ -18,8 +19,8 @@ PROV_PORT=8767        # install-time file server, 127.0.0.1 only
 # URL BlueBubbles tells its clients to use. Default: http://BIND_ADDR:BB_PORT
 #SERVER_URL=https://imessage.example.ts.net
 
-# VM size. 2 CPUs / 4096 MB is the default. With TRIM_GUEST=1, RAM_MB=3072 also runs smoothly
-# (~3.1 GB host RSS, 7-14% of one CPU core idle).
+# VM size. 2 CPUs / 4096 MB is the default. With TRIM_GUEST=1, RAM_MB=3072 (--lean) runs smoothly
+# (~2.0-2.3 GB host RSS + ~1 GB swap/zram, 4-6% of one CPU core idle).
 CPUS=2
 RAM_MB=4096
 DISK_GB=64            # thin; ~45 GB install peak, settles to ~21 GB zstd base + small overlay
@@ -41,9 +42,11 @@ DISK_GB=64            # thin; ~45 GB install peak, settles to ~21 GB zstd base +
 GUEST_USER=imsg
 #GUEST_TZ=America/Chicago
 
-# SIP off lets the first boot grant BlueBubbles Full Disk Access, Accessibility, Contacts and
-# Automation by itself. With SIP=on you click those in System Settings over VNC.
+# SIP off lets firstboot grant BlueBubbles Full Disk Access, Accessibility, Contacts and
+# Automation by itself, and enables the BlueBubbles Private API (tapbacks, typing, replies,
+# edits, unsends). With SIP=on you click permissions in System Settings over VNC and Private API stays off.
 SIP=off
+PRIVATE_API=1
 
 # Keep the clean post-install disk as a zstd-compressed read-only base; ./vm.sh reset goes back to it.
 SNAPSHOT=1

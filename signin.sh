@@ -34,8 +34,16 @@ read -r -s -p "Apple ID password: " APPLE_PW; echo
 [[ -n "$APPLE_PW" ]] || die "no password given"
 
 log "opening Messages"
-guest_ssh 'killall Messages 2>/dev/null; sleep 2; open -a Messages' || true
-sleep 8
+# When Private API is enabled, BlueBubbles spawns Messages with DYLD_INSERT_LIBRARIES and auto-hides
+# it 5 s after launch. Bring the running instance to the front instead of killing it and racing that timer.
+papi="$(bb_api server/info 2>/dev/null | python3 -c 'import json,sys; print(1 if json.load(sys.stdin)["data"].get("private_api") else 0)' 2>/dev/null || echo 0)"
+if [[ "$papi" == 1 ]] && guest_ssh 'pgrep -x Messages >/dev/null 2>&1'; then
+  guest_ssh 'open -a Messages' || true
+  sleep 4
+else
+  guest_ssh 'killall Messages 2>/dev/null; sleep 2; open -a Messages' || true
+  sleep 8
+fi
 umask 077
 mkdir -p "$SHOTS"
 boxctl click "$QMP_TOOL" 640 354   # the Apple ID field of the sign-in sheet (1280x800 screen)

@@ -16,6 +16,18 @@ def read_repo_file(*parts):
         return f.read()
 
 
+def pick_temp_parent(min_gb=46):
+    """Pick a writable temp parent with >= min_gb free (avoids false failures on small /tmp tmpfs)."""
+    for candidate in (tempfile.gettempdir(), "/var/tmp", os.path.expanduser("~")):
+        if not os.path.isdir(candidate) or not os.access(candidate, os.W_OK):
+            continue
+        st = os.statvfs(candidate)
+        free_gb = (st.f_bavail * st.f_frsize) // (1024 ** 3)
+        if free_gb >= min_gb:
+            return candidate
+    return None
+
+
 class TestTraceRegressions(unittest.TestCase):
     def test_all_shell_scripts_pass_bash_n(self):
         scripts = sorted(
@@ -43,7 +55,8 @@ class TestTraceRegressions(unittest.TestCase):
                 '"SNAPSHOT=$SNAPSHOT" '
                 '"RAM_MB=$RAM_MB" '
                 '"CPUS=$CPUS" '
-                '"SIP=$SIP"'
+                '"SIP=$SIP" '
+                '"PRIVATE_API=$PRIVATE_API"'
             )
             out = subprocess.check_output(["bash", "-c", cmd], env=env, text=True)
             vals = dict(line.split("=", 1) for line in out.strip().splitlines())
@@ -56,6 +69,7 @@ class TestTraceRegressions(unittest.TestCase):
             self.assertEqual(vals["RAM_MB"], "4096")
             self.assertEqual(vals["CPUS"], "2")
             self.assertEqual(vals["SIP"], "off")
+            self.assertEqual(vals["PRIVATE_API"], "1")
 
     def test_vm_qemu_args_guard_ventura_boot_hangs(self):
         """Ventura hangs before Setup Assistant with qemu-xhci p2=4,p3=0 or qcow2 detect-zeroes/l2-cache."""
@@ -148,7 +162,8 @@ class TestTraceRegressions(unittest.TestCase):
         self.assertIn("mv -f disk.qcow2.new disk.qcow2", src)
 
     def test_install_check_is_read_only_and_works_without_box_conf(self):
-        with tempfile.TemporaryDirectory() as d:
+        parent = pick_temp_parent(46)
+        with tempfile.TemporaryDirectory(dir=parent) as d:
             state_dir = os.path.join(d, "fresh-state")
             env = os.environ.copy()
             env["BOX_CONF"] = os.path.join(d, "no-box.conf")
@@ -169,7 +184,7 @@ class TestTraceRegressions(unittest.TestCase):
             self.assertFalse(os.path.exists(state_dir), f"--check created {state_dir}")
             self.assertIn("config: defaults", combined)
             self.assertIn("box.conf.example", combined)
-            if os.path.exists("/dev/kvm") and os.access("/dev/kvm", os.R_OK | os.W_OK):
+            if parent is not None and os.path.exists("/dev/kvm") and os.access("/dev/kvm", os.R_OK | os.W_OK):
                 self.assertEqual(res.returncode, 0, f"--check failed unexpectedly:\n{combined}")
                 self.assertIn("peak ~45 GB", combined)
                 self.assertIn("~21 GB final", combined)
@@ -264,7 +279,8 @@ class TestTraceRegressions(unittest.TestCase):
     def test_install_dry_run_is_read_only_and_renders_unit(self):
         if not (os.path.exists("/dev/kvm") and os.access("/dev/kvm", os.R_OK | os.W_OK)):
             self.skipTest("/dev/kvm not accessible")
-        with tempfile.TemporaryDirectory() as d:
+        parent = pick_temp_parent(46)
+        with tempfile.TemporaryDirectory(dir=parent) as d:
             state_dir = os.path.join(d, "dry-state")
             env = {
                 **os.environ,
@@ -275,6 +291,8 @@ class TestTraceRegressions(unittest.TestCase):
                 "SSH_PORT": "42224",
                 "PROV_PORT": "48769",
             }
+            if parent is None:
+                env["FORCE"] = "1"
             res = subprocess.run(
                 [os.path.join(REPO, "install.sh"), "--dry-run"],
                 env=env,
@@ -288,6 +306,100 @@ class TestTraceRegressions(unittest.TestCase):
             self.assertIn("MemoryMax=", combined)
             self.assertIn("CPUQuota=", combined)
             self.assertIn("OOMScoreAdjust=", combined)
+
+    def test_install_lean_bind_and_private_api_flags_are_read_only(self):
+        if not (os.path.exists("/dev/kvm") and os.access("/dev/kvm", os.R_OK | os.W_OK)):
+            self.skipTest("/dev/kvm not accessible")
+        parent = pick_temp_parent(46)
+        with tempfile.TemporaryDirectory(dir=parent) as d:
+            box_conf = os.path.join(d, "new-box.conf")
+            state_dir = os.path.join(d, "lean-state")
+            env = {
+                **os.environ,
+                "BOX_CONF": box_conf,
+                "STATE_DIR": state_dir,
+                "BB_PORT": "41237",
+                "VNC_PORT": "5992",
+                "SSH_PORT": "42226",
+                "PROV_PORT": "48771",
+            }
+            if parent is None:
+                env["FORCE"] = "1"
+            res = subprocess.run(
+                [
+                    os.path.join(REPO, "install.sh"),
+                    "--dry-run",
+                    "--lean",
+                    "--bind",
+                    "loopback",
+                    "--no-private-api",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            combined = res.stdout + res.stderr
+            self.assertEqual(res.returncode, 0, combined)
+            self.assertFalse(os.path.exists(box_conf), "--dry-run must not write box.conf")
+            self.assertFalse(os.path.exists(state_dir), "--dry-run must not create state dir")
+            self.assertIn("RAM_MB=3072", combined)
+            self.assertIn("BIND_ADDR=127.0.0.1", combined)
+            self.assertIn("PRIVATE_API=0", combined)
+            self.assertIn("MemoryHigh=3584M", combined)
+            self.assertIn("MemoryMax=4096M", combined)
+            self.assertIn("CPUQuota=150%", combined)
+
+    def test_firstboot_wires_private_api_when_sip_off(self):
+        src = read_repo_file("guest", "firstboot.sh")
+        self.assertIn("DisableLibraryValidation -bool true", src)
+        self.assertIn("set_cfg private_api_mode process-dylib", src)
+        self.assertIn("set_cfg enable_private_api 1", src)
+        self.assertIn('if [ "${PRIVATE_API:-1}" = 1 ] && csrutil status | grep -q disabled; then', src)
+
+    def test_vm_apply_config_dry_run_renders_unit(self):
+        with tempfile.TemporaryDirectory() as d:
+            conf = os.path.join(d, "box.conf")
+            with open(conf, "w") as f:
+                f.write("RAM_MB=3072\nMEM_HIGH_MB=3584\nMEM_MAX_MB=4096\nCPU_QUOTA=150%\n")
+            res = subprocess.run(
+                [os.path.join(REPO, "vm.sh"), "apply-config", "--dry-run"],
+                env={**os.environ, "BOX_CONF": conf},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("MemoryHigh=3584M", res.stdout)
+            self.assertIn("MemoryMax=4096M", res.stdout)
+            self.assertIn("CPUQuota=150%", res.stdout)
+            self.assertIn(f"Environment=BOX_CONF={conf}", res.stdout)
+
+    def test_uninstall_help(self):
+        res = subprocess.run(
+            [os.path.join(REPO, "uninstall.sh"), "--help"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("./uninstall.sh", res.stdout)
+
+    def test_sip_on_with_private_api_warns(self):
+        with tempfile.TemporaryDirectory() as d:
+            conf = os.path.join(d, "sip.conf")
+            with open(conf, "w") as f:
+                f.write(
+                    f"STATE_DIR={os.path.join(d, 'state')}\n"
+                    "SIP=on\n"
+                    "PRIVATE_API=1\n"
+                    "BB_PORT=41238\nVNC_PORT=5993\nSSH_PORT=42227\nPROV_PORT=48772\n"
+                )
+            res = subprocess.run(
+                [os.path.join(REPO, "install.sh"), "--check"],
+                env={**os.environ, "BOX_CONF": conf},
+                capture_output=True,
+                text=True,
+            )
+            combined = res.stdout + res.stderr
+            self.assertIn("PRIVATE_API=1 requires SIP=off", combined)
 
 
 if __name__ == "__main__":

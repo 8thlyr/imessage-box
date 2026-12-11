@@ -41,6 +41,7 @@ GUEST_FULLNAME="${GUEST_FULLNAME:-iMessage}"
 GUEST_TZ="${GUEST_TZ:-}"             # default: the host's time zone
 SMBIOS_MODEL="${SMBIOS_MODEL:-iMacPro1,1}"
 SIP="${SIP:-off}"                    # off lets firstboot grant BlueBubbles its privacy permissions without clicks
+PRIVATE_API="${PRIVATE_API:-1}"      # 1 enables BlueBubbles Private API (tapbacks, typing, edits, unsends; requires SIP=off)
 SNAPSHOT="${SNAPSHOT:-1}"            # keep a clean post-install base image; `./vm.sh reset` returns to it
 COMPRESS_BASE="${COMPRESS_BASE:-1}"  # zstd-compress the read-only base.qcow2 (~27 GB -> ~21 GB)
 TRIM_GUEST="${TRIM_GUEST:-1}"        # disable Spotlight, Time Machine, animations, Siri, Photos ML, audio spin & telemetry
@@ -99,6 +100,71 @@ unmark()  { rm -f "$PROGRESS/$1"; }
 # Address the host uses to reach the forwarded ports itself.
 local_addr() { if [[ "$BIND_ADDR" == 0.0.0.0 ]]; then echo 127.0.0.1; else echo "$BIND_ADDR"; fi; }
 server_url() { echo "${SERVER_URL:-http://$(local_addr):$BB_PORT}"; }
+
+# resolve_bind_addr SPEC: map loopback|tailscale|lan or an IP to a host bind address.
+resolve_bind_addr() {
+  local spec="$1" ip=""
+  case "$spec" in
+    loopback|localhost|local) echo "127.0.0.1" ;;
+    tailscale|ts)
+      if have tailscale; then ip="$(tailscale ip -4 2>/dev/null | head -1 || true)"; fi
+      if [[ -z "$ip" ]] && have ip; then
+        ip="$(ip -4 -o addr show dev tailscale0 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4; exit}')"
+      fi
+      [[ -n "$ip" ]] || die "could not find a Tailscale IPv4 address (is tailscaled connected?)"
+      echo "$ip"
+      ;;
+    lan)
+      if have ip; then
+        ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')"
+        if [[ -z "$ip" ]]; then
+          ip="$(ip -4 -o addr show scope global 2>/dev/null | awk '$2 !~ /^(lo|tailscale|docker|br-|veth|virbr)/ {sub(/\/.*/, "", $4); print $4; exit}')"
+        fi
+      fi
+      [[ -n "$ip" ]] || die "could not detect a LAN IPv4 address (pass an explicit IP with --bind <ip>)"
+      echo "$ip"
+      ;;
+    *) echo "$spec" ;;
+  esac
+}
+
+# render_systemd_unit: print the systemd unit body for the current config.
+render_systemd_unit() {
+  local after="network-online.target" limits=""
+  systemctl cat tailscaled.service >/dev/null 2>&1 && after+=" tailscaled.service"
+  [[ -n "$NICE" ]] && limits+=$'\n'"Nice=$NICE"
+  [[ -n "$OOM_SCORE_ADJUST" ]] && limits+=$'\n'"OOMScoreAdjust=$OOM_SCORE_ADJUST"
+  [[ -n "$MEM_HIGH_MB" ]] && limits+=$'\n'"MemoryHigh=${MEM_HIGH_MB}M"
+  [[ -n "$MEM_MAX_MB" ]] && limits+=$'\n'"MemoryMax=${MEM_MAX_MB}M"
+  [[ -n "$MEM_SWAP_MAX_MB" ]] && limits+=$'\n'"MemorySwapMax=${MEM_SWAP_MAX_MB}M"
+  [[ -n "$CPU_QUOTA" ]] && limits+=$'\n'"CPUQuota=$CPU_QUOTA"
+  [[ -n "$IO_WEIGHT" ]] && limits+=$'\n'"IOWeight=$IO_WEIGHT"
+  cat <<EOF
+[Unit]
+Description=imessage-box macOS VM ($VM_NAME)
+Wants=$after
+After=$after
+
+[Service]
+Type=forking
+User=$(id -un)
+Group=$(id -gn)
+Environment=BOX_CONF=$BOX_CONF
+ExecStart=$BOX_DIR/vm.sh start
+ExecStop=$BOX_DIR/vm.sh stop 150
+PIDFile=$PIDFILE
+TimeoutStartSec=300
+TimeoutStopSec=200
+Restart=on-failure
+RestartSec=30
+MemoryAccounting=yes
+CPUAccounting=yes
+IOAccounting=yes${limits}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
 
 # port_free ADDR PORT: returns 0 if nothing is listening on ADDR:PORT (or wildcard on PORT).
 port_free() {

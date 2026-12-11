@@ -12,7 +12,8 @@ for a in "$@"; do
   case "$a" in
     --yes|-y) YES=1 ;;
     --purge-cache) PURGE=1 ;;
-    *) die "unknown option: $a" ;;
+    -h|--help) sed -n '2,6p' "$0"; exit 0 ;;
+    *) die "unknown option: $a (see --help)" ;;
   esac
 done
 SUDO=sudo; [[ $EUID -eq 0 ]] && SUDO=""

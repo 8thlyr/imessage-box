@@ -48,8 +48,12 @@ if bb_api ping 2>/dev/null | grep -q pong; then
   python3 - "$info" <<'EOF'
 import json, sys
 d = json.loads(sys.argv[1]).get("data", {})
+if d.get("private_api"):
+    papi = "on (helper connected)" if d.get("helper_connected") else "on (helper disconnected)"
+else:
+    papi = "off"
 print("BlueBubbles  up (server %s on macOS %s, proxy %s, private API %s)" % (
-    d.get("server_version"), d.get("os_version"), d.get("proxy_service"), "on" if d.get("private_api") else "off"))
+    d.get("server_version"), d.get("os_version"), d.get("proxy_service"), papi))
 acct = d.get("detected_imessage")
 print("iMessage     " + ("signed in as %s" % acct if acct else "not signed in (run ./signin.sh)"))
 sys.exit(0 if acct else 2)

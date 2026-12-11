@@ -137,7 +137,14 @@ if [ ! -f "$L/.bbconfig" ]; then
   set_cfg check_for_updates 0
   set_cfg auto_install_updates 0
   set_cfg open_findmy_on_startup 0
-  set_cfg enable_private_api 0
+  set_cfg private_api_mode process-dylib
+  if [ "${PRIVATE_API:-1}" = 1 ] && csrutil status | grep -q disabled; then
+    defaults write /Library/Preferences/com.apple.security.libraryvalidation.plist DisableLibraryValidation -bool true
+    set_cfg enable_private_api 1
+    step private-api "enabled (process-dylib, DisableLibraryValidation=true)"
+  else
+    set_cfg enable_private_api 0
+  fi
   set_cfg start_minimized 1
   set_cfg hide_dock_icon 1
   set_cfg tutorial_is_done 1

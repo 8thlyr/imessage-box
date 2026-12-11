@@ -2,28 +2,82 @@
 # imessage-box installer: Linux + KVM host -> macOS VM running BlueBubbles, ready for ./signin.sh.
 # Idempotent and resumable: re-run it after any failure and it continues where it stopped.
 #
-#   ./install.sh               full install (about 40-45 min, no clicks)
-#   ./install.sh --check       host checks only, changes nothing
-#   ./install.sh --dry-run     print what would run, change nothing
-#   ./install.sh --smoke-test  build everything, boot macOS Recovery and prove the automation
-#                              reaches its Terminal; erases and installs nothing (a few minutes)
-#   ./install.sh --no-service  do not install the systemd unit; start the VM directly
+#   ./install.sh                    full install (about 40-45 min, no clicks)
+#   ./install.sh --lean             use the 3 GiB RAM lean profile (good for 6-8 GB leftover boxes)
+#   ./install.sh --bind SPEC        bind BlueBubbles to tailscale, lan, loopback, or an explicit IP
+#   ./install.sh --no-private-api   leave BlueBubbles Private API off (default: on when SIP=off)
+#   ./install.sh --check            host checks only, changes nothing
+#   ./install.sh --dry-run          print what would run, change nothing
+#   ./install.sh --smoke-test       build everything, boot macOS Recovery and prove the automation
+#                                   reaches its Terminal; erases and installs nothing (a few minutes)
+#   ./install.sh --no-service       do not install the systemd unit; start the VM directly
 #
 # Optional settings: copy box.conf.example to box.conf. Log: state/logs/install-*.log
 set -euo pipefail
 . "$(dirname "$0")/lib/common.sh"
 
-MODE=install SERVICE=1
-for a in "$@"; do
-  case "$a" in
+MODE=install SERVICE=1 LEAN_FLAG=0 BIND_SPEC="" PAPI_FLAG=""
+while (( $# )); do
+  case "$1" in
     --check) MODE=check ;;
     --dry-run) DRY_RUN=1 ;;
     --smoke-test) MODE=smoke ;;
     --no-service) SERVICE=0 ;;
-    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
-    *) die "unknown option: $a (see --help)" ;;
+    --lean) LEAN_FLAG=1 ;;
+    --bind)
+      (( $# >= 2 )) || die "--bind requires a value (tailscale, lan, loopback, or an IP)"
+      BIND_SPEC="$2"; shift ;;
+    --bind=*) BIND_SPEC="${1#--bind=}" ;;
+    --private-api) PAPI_FLAG=1 ;;
+    --no-private-api) PAPI_FLAG=0 ;;
+    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    *) die "unknown option: $1 (see --help)" ;;
   esac
+  shift
 done
+
+CONF_UPDATES=()
+if [[ "$LEAN_FLAG" == 1 ]]; then
+  RAM_MB=3072
+  MEM_HIGH_MB=3584
+  MEM_MAX_MB=4096
+  MEM_SWAP_MAX_MB=1024
+  CPU_QUOTA=150%
+  IO_WEIGHT=50
+  OOM_SCORE_ADJUST=200
+  CONF_UPDATES+=(
+    "RAM_MB=$RAM_MB" "MEM_HIGH_MB=$MEM_HIGH_MB" "MEM_MAX_MB=$MEM_MAX_MB"
+    "MEM_SWAP_MAX_MB=$MEM_SWAP_MAX_MB" "CPU_QUOTA=$CPU_QUOTA"
+    "IO_WEIGHT=$IO_WEIGHT" "OOM_SCORE_ADJUST=$OOM_SCORE_ADJUST"
+  )
+fi
+if [[ -n "$BIND_SPEC" ]]; then
+  BIND_ADDR="$(resolve_bind_addr "$BIND_SPEC")"
+  CONF_UPDATES+=("BIND_ADDR=$BIND_ADDR")
+fi
+if [[ -n "$PAPI_FLAG" ]]; then
+  PRIVATE_API="$PAPI_FLAG"
+  CONF_UPDATES+=("PRIVATE_API=$PRIVATE_API")
+fi
+
+save_conf_updates() {
+  (( ${#CONF_UPDATES[@]} )) || return 0
+  local tmp key val
+  tmp="$(mktemp "${BOX_CONF}.XXXXXX")"
+  if [[ -f "$BOX_CONF" ]]; then cp "$BOX_CONF" "$tmp"; fi
+  for kv in "${CONF_UPDATES[@]}"; do
+    key="${kv%%=*}"
+    val="${kv#*=}"
+    if grep -qE "^[[:space:]]*${key}=" "$tmp" 2>/dev/null; then
+      sed -i "s|^[[:space:]]*${key}=.*|${key}=${val}|" "$tmp"
+    else
+      printf '%s=%s\n' "$key" "$val" >> "$tmp"
+    fi
+  done
+  chmod 644 "$tmp"
+  mv -f "$tmp" "$BOX_CONF"
+  log "saved CLI options to $BOX_CONF (${CONF_UPDATES[*]})"
+}
 
 if [[ "$MODE" != check && "$DRY_RUN" != 1 ]]; then
   ensure_state_dirs
@@ -69,9 +123,12 @@ preflight() {
   local missing=() pkgs=() c p devs need_sudo=0
   [[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]] || die "needs Linux on x86_64 (found $(uname -s) $(uname -m))"
   if [[ -f "$BOX_CONF" ]]; then
-    log "config: $BOX_CONF (BIND_ADDR=$BIND_ADDR, RAM_MB=$RAM_MB, CPUS=$CPUS, VNC_MODE=$VNC_MODE)"
+    log "config: $BOX_CONF (BIND_ADDR=$BIND_ADDR, RAM_MB=$RAM_MB, CPUS=$CPUS, VNC_MODE=$VNC_MODE, PRIVATE_API=$PRIVATE_API)"
   else
-    log "config: defaults (BIND_ADDR=$BIND_ADDR, RAM_MB=$RAM_MB, CPUS=$CPUS, VNC_MODE=$VNC_MODE; copy box.conf.example to box.conf to customize)"
+    log "config: defaults (BIND_ADDR=$BIND_ADDR, RAM_MB=$RAM_MB, CPUS=$CPUS, VNC_MODE=$VNC_MODE, PRIVATE_API=$PRIVATE_API; copy box.conf.example to box.conf to customize)"
+  fi
+  if [[ "$BIND_SPEC" == lan ]]; then
+    warn "BIND_ADDR=$BIND_ADDR (LAN): keep port $BB_PORT firewalled from the public internet"
   fi
   flags="$(grep -m1 '^flags' /proc/cpuinfo)"
   cpu="$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//')"
@@ -190,6 +247,10 @@ preflight() {
   [[ "$DISK_BUS" == sata || "$DISK_BUS" == nvme ]] || { warn "DISK_BUS must be sata or nvme (got $DISK_BUS)"; fail=1; }
   [[ "$VNC_MODE" == ondemand || "$VNC_MODE" == always ]] || { warn "VNC_MODE must be ondemand or always (got $VNC_MODE)"; fail=1; }
   [[ "$SIP" == off || "$SIP" == on ]] || { warn "SIP must be off or on (got $SIP)"; fail=1; }
+  [[ "$PRIVATE_API" == 0 || "$PRIVATE_API" == 1 ]] || { warn "PRIVATE_API must be 0 or 1 (got $PRIVATE_API)"; fail=1; }
+  if [[ "$PRIVATE_API" == 1 && "$SIP" == on ]]; then
+    warn "PRIVATE_API=1 requires SIP=off; BlueBubbles Private API will stay disabled while SIP=on"
+  fi
   [[ "$MACOS" == ventura ]] || warn "MACOS=$MACOS is untested; Ventura is the tested version"
   if (( fail )); then
     [[ "$MODE" == check ]] && die "host checks found problems (above)"
@@ -403,6 +464,7 @@ BB_PASSWORD='$(cat "$SECRETS/bluebubbles-password")'
 SERVER_URL='$(server_url)'
 REPORT_URL='$GURL'
 TRIM_GUEST=$TRIM_GUEST
+PRIVATE_API=$PRIVATE_API
 EOF
 }
 
@@ -586,39 +648,8 @@ phase_service() {
   [[ "$DRY_RUN" == 1 ]] || echo run > "$VMD/boot-mode"
   if [[ "$SERVICE" == 1 ]] && have systemctl && [[ -d /run/systemd/system ]]; then
     step "Installing systemd unit $VM_NAME.service"
-    local unit="/etc/systemd/system/$VM_NAME.service" after="network-online.target" limits=""
-    systemctl cat tailscaled.service >/dev/null 2>&1 && after+=" tailscaled.service"
-    [[ -n "$NICE" ]] && limits+=$'\n'"Nice=$NICE"
-    [[ -n "$OOM_SCORE_ADJUST" ]] && limits+=$'\n'"OOMScoreAdjust=$OOM_SCORE_ADJUST"
-    [[ -n "$MEM_HIGH_MB" ]] && limits+=$'\n'"MemoryHigh=${MEM_HIGH_MB}M"
-    [[ -n "$MEM_MAX_MB" ]] && limits+=$'\n'"MemoryMax=${MEM_MAX_MB}M"
-    [[ -n "$MEM_SWAP_MAX_MB" ]] && limits+=$'\n'"MemorySwapMax=${MEM_SWAP_MAX_MB}M"
-    [[ -n "$CPU_QUOTA" ]] && limits+=$'\n'"CPUQuota=$CPU_QUOTA"
-    [[ -n "$IO_WEIGHT" ]] && limits+=$'\n'"IOWeight=$IO_WEIGHT"
-    local body
-    body="[Unit]
-Description=imessage-box macOS VM ($VM_NAME)
-Wants=$after
-After=$after
-
-[Service]
-Type=forking
-User=$(id -un)
-Group=$(id -gn)
-Environment=BOX_CONF=$BOX_CONF
-ExecStart=$BOX_DIR/vm.sh start
-ExecStop=$BOX_DIR/vm.sh stop 150
-PIDFile=$PIDFILE
-TimeoutStartSec=300
-TimeoutStopSec=200
-Restart=on-failure
-RestartSec=30
-MemoryAccounting=yes
-CPUAccounting=yes
-IOAccounting=yes${limits}
-
-[Install]
-WantedBy=multi-user.target"
+    local unit="/etc/systemd/system/$VM_NAME.service" body
+    body="$(render_systemd_unit)"
     if [[ "$DRY_RUN" == 1 ]]; then printf '  [dry-run] would write %s:\n%s\n' "$unit" "$body"; return 0; fi
     local cur_unit=""
     if [[ -r "$unit" ]]; then cur_unit="$(cat "$unit" 2>/dev/null || true)";
@@ -666,6 +697,7 @@ smoke_test() {
 [[ -n "$GUEST_TZ" ]] || GUEST_TZ="$( (timedatectl show -p Timezone --value 2>/dev/null || readlink /etc/localtime | sed 's|.*/zoneinfo/||') | head -1)"
 preflight
 [[ "$MODE" == check ]] && exit 0
+[[ "$DRY_RUN" == 1 ]] || save_conf_updates
 deps
 kvm_tuning
 downloads
@@ -692,5 +724,5 @@ Next: sign in to iMessage (needs your Apple ID and the code Apple sends to your 
 BlueBubbles client settings: URL $(server_url), password in $SECRETS/bluebubbles-password
 EOF
 if [[ ! -f "$BOX_CONF" && "$BIND_ADDR" == 127.0.0.1 ]]; then
-  echo "Tip: bound to 127.0.0.1 by default. For phone access over Tailscale/WireGuard, copy box.conf.example to box.conf, set BIND_ADDR=<private-ip>, and restart the VM."
+  echo "Tip: bound to 127.0.0.1 by default. For phone access over Tailscale/WireGuard, re-run './install.sh --bind tailscale' (or set BIND_ADDR in box.conf and run './vm.sh apply-config')."
 fi
