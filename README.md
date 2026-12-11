@@ -41,7 +41,7 @@ changing anything.
 | CPU | x86_64 with VT-x or AMD-V, and AVX2 (Ventura needs it). Intel is tested; OSX-KVM reports modern Ryzen works. |
 | Virtualization | `/dev/kvm`. On a cloud VM that means nested virtualization must be on (GCP `--enable-nested-virtualization`, Azure Dv3/Ev3 and newer, Proxmox `cpu: host`, or a bare-metal instance). `install.sh` detects a VM without it and says so. |
 | RAM | 4 GB for the VM plus ~0.5 GB (set `RAM_MB`; 3072 MB works with `TRIM_GUEST=1`). |
-| Disk | ~45 GB free during install; ~8-9 GB zstd-compressed base image plus a small thin overlay afterwards. Run `./vm.sh compact` anytime to reclaim deleted space. Plus ~1-4 GB download cache. |
+| Disk | ~55 GB free during install; a ~21 GB zstd-compressed base image plus a small thin overlay afterwards. Deleted guest data keeps its clusters on the SATA bus (macOS only trims on NVMe), so the base is larger than the ~9 GB the guest reports as used. Run `./vm.sh compact` anytime to reclaim overlay space, or `DISK_BUS=nvme` to let macOS trim. Plus ~1-4 GB download cache. |
 | Distro | Arch, Debian/Ubuntu, Fedora (openSUSE best effort). Packages are installed with your package manager; `sudo` is used for that, the kvm module setting and the systemd unit. RHEL/CentOS `qemu-kvm` lacks the `isa-applesmc` device and will not work. |
 | Network | Outbound HTTPS to Apple (macOS download, iMessage) and GitHub (OSX-KVM, OpenCore, BlueBubbles). |
 
@@ -79,7 +79,7 @@ to `state/logs/guest-events.log`; screenshots of each phase to `state/shots/`.
    (Spotlight, Time Machine, animations, Siri, Photos ML, telemetry), installs BlueBubbles, sets
    its config (password, port 1234, manual/dynamic-DNS URL, no tunnel, no update checks), grants
    its privacy permissions, and adds login and keepalive agents.
-9. **Snapshot**: the clean disk is compressed with zstd into a read-only `base.qcow2` (~8-9 GB)
+9. **Snapshot**: the clean disk is compressed with zstd into a read-only `base.qcow2` (~21 GB)
    with a thin uncompressed overlay on top. `./vm.sh reset` goes back to it in seconds instead of
    reinstalling.
 10. **Service**: a systemd unit `imessage-box.service` starts the VM at boot with cgroup memory,
@@ -124,7 +124,8 @@ Copy `box.conf.example` to `box.conf`. The settings you are most likely to chang
   cgroup guardrails so the VM cannot starve other services on a shared host.
 - `COMPRESS_BASE` (default `1`) and `TRIM_GUEST` (default `1`): zstd-compresses the read-only
   base image and disables non-iMessage macOS background agents (Spotlight, Time Machine, Siri,
-  Photos ML, animations, telemetry).
+  Photos ML, animations, telemetry, and the audio/AirPlay routing daemons, which otherwise
+  busy-loop on a VM with no audio hardware).
 - `DISK_BUS` (default `sata`): tested AHCI SATA controller. Set `nvme` to experiment with QEMU's
   emulated NVMe controller for higher IOPS and native macOS TRIM.
 - `SIP` (default `off`; set `SIP=on` in `box.conf` to keep it on): see below.

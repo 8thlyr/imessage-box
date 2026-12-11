@@ -33,7 +33,8 @@ qemu_args() {
     -nodefaults -no-user-config
     -rtc base=utc,clock=host,driftfix=slew
     -smp "$CPUS,cores=$CPUS,sockets=1,threads=1"
-    -device qemu-xhci,id=xhci,p2=4,p3=0
+    # p2=4,p3=0 (as perf/lightweight-review had it) hangs Ventura's XHCI driver at boot; keep the defaults
+    -device qemu-xhci,id=xhci
     -device usb-kbd,bus=xhci.0 -device usb-tablet,bus=xhci.0
     -device "isa-applesmc,osk=$osk"
     -drive "if=pflash,format=raw,readonly=on,file=$VMD/OVMF_CODE_4M.fd"
@@ -42,7 +43,8 @@ qemu_args() {
     -device ich9-ahci,id=sata
     -drive "id=OpenCoreBoot,if=none,snapshot=on,format=qcow2,file=$oc"
     -device ide-hd,bus=sata.2,drive=OpenCoreBoot
-    -drive "id=MacHDD,if=none,file=$VMD/disk.qcow2,format=qcow2,discard=unmap,detect-zeroes=unmap,l2-cache-size=8M"
+    # detect-zeroes=unmap and l2-cache-size=8M (perf/lightweight-review) stall Ventura's boot; keep discard only
+    -drive "id=MacHDD,if=none,file=$VMD/disk.qcow2,format=qcow2,discard=unmap"
   )
   if [[ "$DISK_BUS" == nvme ]]; then
     # shellcheck disable=SC2054

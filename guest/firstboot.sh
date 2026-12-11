@@ -96,6 +96,7 @@ if [ "${TRIM_GUEST:-1}" = 1 ]; then
   for svc in \
     com.apple.analyticsd com.apple.osanalytics.osanalyticshelper com.apple.SubmitDiagInfo \
     com.apple.bluetoothd com.apple.locationd com.apple.backupd com.apple.backupd-helper \
+    com.apple.AirPlayXPCHelper com.apple.audio.coreaudiod \
     com.apple.triald.system com.apple.biomed; do
     launchctl disable "system/$svc" >/dev/null 2>&1 || true
     launchctl kill SIGTERM "system/$svc" >/dev/null 2>&1 || true
