@@ -87,7 +87,8 @@ if [ "${TRIM_GUEST:-1}" = 1 ]; then
     com.apple.photoanalysisd com.apple.mediaanalysisd com.apple.photolibraryd com.apple.cloudphotod \
     com.apple.assistantd com.apple.assistant_service com.apple.Siri.agent com.apple.siriknowledged \
     com.apple.suggestd com.apple.parsecd com.apple.parsec-fbf com.apple.triald \
-    com.apple.knowledge-agent com.apple.biomeagent com.apple.gamed com.apple.homed \
+    com.apple.knowledge-agent com.apple.biomeagent com.apple.ContextStoreAgent \
+    com.apple.AirPlayUIAgent com.apple.gamed com.apple.homed \
     com.apple.newsd com.apple.tipsd com.apple.FollowUpUI com.apple.proactived \
     com.apple.routined com.apple.screensharing.agent; do
     launchctl disable "gui/$UID_N/$svc" >/dev/null 2>&1 || true

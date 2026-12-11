@@ -116,6 +116,8 @@ class TestTraceRegressions(unittest.TestCase):
 
         self.assertIn("com.apple.AirPlayXPCHelper", trim_block)
         self.assertIn("com.apple.audio.coreaudiod", trim_block)
+        self.assertIn("com.apple.ContextStoreAgent", trim_block)
+        self.assertIn("com.apple.AirPlayUIAgent", trim_block)
 
         # Never disable iMessage / Apple ID / TCC core services.
         protected = [
