@@ -87,8 +87,9 @@ cmd_start() {
     port_free "$BIND_ADDR" "$VNC_PORT" || die "port $BIND_ADDR:$VNC_PORT is in use (set VNC_PORT in box.conf)"
   fi
   port_free 127.0.0.1 "$SSH_PORT" || die "port 127.0.0.1:$SSH_PORT is in use (set SSH_PORT in box.conf)"
+  umask 077
   qemu_args "$mode"
-  rm -f "$QMP_SOCK" "$QMP_TOOL"
+  rm -f "$QMP_SOCK" "$QMP_TOOL" "$PIDFILE"
   if vnc_at_start "$mode"; then
     log "starting $VM_NAME ($mode mode): BlueBubbles $BIND_ADDR:$BB_PORT, VNC $BIND_ADDR:$VNC_PORT"
   else
@@ -162,7 +163,10 @@ cmd_vnc() {
 
 cmd_compact() {
   [[ -f "$VMD/disk.qcow2" ]] || die "no disk image at $VMD/disk.qcow2"
-  local svc=0 was_running=0 before after backing
+  local svc=0 was_running=0 before after backing free_gb need_gb
+  free_gb=$(( $(df -P -k "$VMD" | awk 'NR==2{print $4}') / 1024 / 1024 ))
+  need_gb=$(( ($(du -k "$VMD/disk.qcow2" | cut -f1) + 1048575) / 1048576 + 1 ))
+  (( free_gb >= need_gb )) || die "only ${free_gb} GB free under $VMD; compact needs at least ${need_gb} GB free"
   if systemctl is-active --quiet "$VM_NAME.service" 2>/dev/null; then
     svc=1; was_running=1; sudo systemctl stop "$VM_NAME.service"
   elif vm_running; then
@@ -173,6 +177,7 @@ cmd_compact() {
   backing="$(qemu-img info --output=json "$VMD/disk.qcow2" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("backing-filename",""))')"
   log "compacting $VMD/disk.qcow2 (currently $before)..."
   (
+    trap 'rm -f "$VMD/disk.compact.qcow2"' EXIT
     cd "$VMD"
     rm -f disk.compact.qcow2
     if [[ -n "$backing" ]]; then
@@ -181,7 +186,7 @@ cmd_compact() {
       qemu-img convert -f qcow2 -O qcow2 disk.qcow2 disk.compact.qcow2
     fi
     qemu-img check -q disk.compact.qcow2
-    mv disk.compact.qcow2 disk.qcow2
+    mv -f disk.compact.qcow2 disk.qcow2
   )
   after="$(du -h "$VMD/disk.qcow2" | cut -f1)"
   ok "compacted disk.qcow2: $before -> $after"
@@ -194,7 +199,12 @@ cmd_reset() {
   local svc=0
   if systemctl is-active --quiet "$VM_NAME.service" 2>/dev/null; then svc=1; sudo systemctl stop "$VM_NAME.service"; fi
   cmd_stop
-  (cd "$VMD" && rm -f disk.qcow2 && qemu-img create -q -f qcow2 -b base.qcow2 -F qcow2 disk.qcow2)
+  (
+    trap 'rm -f "$VMD/disk.qcow2.new"' EXIT
+    cd "$VMD"
+    qemu-img create -q -f qcow2 -b base.qcow2 -F qcow2 disk.qcow2.new
+    mv -f disk.qcow2.new disk.qcow2
+  )
   cp "$VMD/OVMF_VARS.base.fd" "$VMD/OVMF_VARS.fd"
   ok "disk reset to the clean post-install image"
   if (( svc )); then sudo systemctl start "$VM_NAME.service"; else cmd_start; fi
@@ -207,7 +217,7 @@ case "${1:-}" in
     if systemctl is-enabled --quiet "$VM_NAME.service" 2>/dev/null; then sudo systemctl restart "$VM_NAME.service"
     else cmd_stop; cmd_start; fi ;;
   ssh) shift; guest_ssh "$@" ;;
-  shot) mkdir -p "$SHOTS"; boxctl shot "$QMP_TOOL" "$SHOTS/${2:-$(date +%H%M%S)}.png" ;;
+  shot) umask 077; mkdir -p "$SHOTS"; boxctl shot "$QMP_TOOL" "$SHOTS/${2:-$(date +%H%M%S)}.png" ;;
   vnc) cmd_vnc "${2:-status}" ;;
   compact) cmd_compact ;;
   reset) cmd_reset ;;

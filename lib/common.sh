@@ -42,8 +42,8 @@ GUEST_TZ="${GUEST_TZ:-}"             # default: the host's time zone
 SMBIOS_MODEL="${SMBIOS_MODEL:-iMacPro1,1}"
 SIP="${SIP:-off}"                    # off lets firstboot grant BlueBubbles its privacy permissions without clicks
 SNAPSHOT="${SNAPSHOT:-1}"            # keep a clean post-install base image; `./vm.sh reset` returns to it
-COMPRESS_BASE="${COMPRESS_BASE:-1}"  # zstd-compress the read-only base.qcow2 (~16 GB -> ~8-9 GB)
-TRIM_GUEST="${TRIM_GUEST:-1}"        # disable Spotlight, Time Machine, animations, Siri, Photos ML & telemetry in guest
+COMPRESS_BASE="${COMPRESS_BASE:-1}"  # zstd-compress the read-only base.qcow2 (~27 GB -> ~21 GB)
+TRIM_GUEST="${TRIM_GUEST:-1}"        # disable Spotlight, Time Machine, animations, Siri, Photos ML, audio spin & telemetry
 INSTALL_TIMEOUT_MIN="${INSTALL_TIMEOUT_MIN:-150}"
 
 # Pinned downloads (bump together with a test run).

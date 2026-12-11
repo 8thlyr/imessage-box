@@ -123,8 +123,12 @@ def write_png(path, w, h, px):
 
     out = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
            + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
-    with open(path, "wb") as f:
-        f.write(out)
+    old = os.umask(0o077)
+    try:
+        with open(path, "wb") as f:
+            f.write(out)
+    finally:
+        os.umask(old)
 
 
 def screen_stats(q):

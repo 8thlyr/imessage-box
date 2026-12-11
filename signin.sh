@@ -7,7 +7,12 @@ set -euo pipefail
 . "$(dirname "$0")/lib/common.sh"
 
 FORCE=0
-[[ "${1:-}" == --force ]] && FORCE=1
+case "${1:-}" in
+  --force) FORCE=1 ;;
+  -h|--help) sed -n '2,5p' "$0"; exit 0 ;;
+  "") ;;
+  *) die "unknown option: $1 (see --help)" ;;
+esac
 
 imessage_account() {
   bb_api server/info 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"].get("detected_imessage") or "")' 2>/dev/null || true
@@ -31,6 +36,7 @@ read -r -s -p "Apple ID password: " APPLE_PW; echo
 log "opening Messages"
 guest_ssh 'killall Messages 2>/dev/null; sleep 2; open -a Messages' || true
 sleep 8
+umask 077
 mkdir -p "$SHOTS"
 boxctl click "$QMP_TOOL" 640 354   # the Apple ID field of the sign-in sheet (1280x800 screen)
 sleep 0.5

@@ -2,14 +2,14 @@
 # imessage-box installer: Linux + KVM host -> macOS VM running BlueBubbles, ready for ./signin.sh.
 # Idempotent and resumable: re-run it after any failure and it continues where it stopped.
 #
-#   ./install.sh               full install (about 45 min, no clicks)
+#   ./install.sh               full install (about 40-45 min, no clicks)
 #   ./install.sh --check       host checks only, changes nothing
 #   ./install.sh --dry-run     print what would run, change nothing
 #   ./install.sh --smoke-test  build everything, boot macOS Recovery and prove the automation
 #                              reaches its Terminal; erases and installs nothing (a few minutes)
 #   ./install.sh --no-service  do not install the systemd unit; start the VM directly
 #
-# Settings: copy box.conf.example to box.conf. Log: state/logs/install-*.log
+# Optional settings: copy box.conf.example to box.conf. Log: state/logs/install-*.log
 set -euo pipefail
 . "$(dirname "$0")/lib/common.sh"
 
@@ -25,10 +25,18 @@ for a in "$@"; do
   esac
 done
 
-ensure_state_dirs
-LOG="$LOGS/install-$(date +%Y%m%d-%H%M%S).log"
-exec > >(tee -a "$LOG") 2>&1
-log "imessage-box install ($MODE$([[ "$DRY_RUN" == 1 ]] && echo ', dry run')) log: $LOG"
+if [[ "$MODE" != check && "$DRY_RUN" != 1 ]]; then
+  ensure_state_dirs
+  if have flock; then
+    exec 9>"$STATE_DIR/install.lock"
+    flock -n 9 || die "another ./install.sh is already running (lock: $STATE_DIR/install.lock)"
+  fi
+  LOG="$LOGS/install-$(date +%Y%m%d-%H%M%S).log"
+  exec > >(tee -a "$LOG") 2>&1
+  log "imessage-box install ($MODE) log: $LOG"
+else
+  log "imessage-box install ($MODE$([[ "$DRY_RUN" == 1 ]] && echo ', dry run'))"
+fi
 
 SUDO=sudo
 [[ $EUID -eq 0 ]] && SUDO=""
@@ -41,68 +49,6 @@ detect_pm() {
   elif have zypper; then echo zypper; else echo unknown; fi
 }
 
-preflight() {
-  step "Checking the host"
-  local fail=0 virt cpu flags avail_mb free_gb
-  [[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]] || die "needs Linux on x86_64 (found $(uname -s) $(uname -m))"
-  flags="$(grep -m1 '^flags' /proc/cpuinfo)"
-  cpu="$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//')"
-  virt="$(systemd-detect-virt 2>/dev/null || true)"
-  log "CPU: $cpu; distro: $(. /etc/os-release; echo "${PRETTY_NAME:-?}"); package manager: $(detect_pm)"
-  if ! grep -qwE 'vmx|svm' <<<"$flags"; then
-    if [[ -n "$virt" && "$virt" != none ]]; then
-      die "this machine is itself a VM ($virt) without nested virtualization. Turn on nested virtualization for it in your hypervisor or cloud (for example a GCP instance with --enable-nested-virtualization, an Azure Dv3/Ev3+ size, Proxmox 'cpu: host', or a bare-metal instance), then re-run."
-    fi
-    die "the CPU does not expose Intel VT-x or AMD-V; enable virtualization in the BIOS/UEFI"
-  fi
-  grep -qw avx2 <<<"$flags" || die "the CPU lacks AVX2, which macOS Ventura needs"
-  grep -qw GenuineIntel /proc/cpuinfo || warn "AMD host: OSX-KVM reports modern Ryzen works, but imessage-box is only tested on Intel"
-  if [[ ! -e /dev/kvm ]]; then
-    if [[ "$MODE" != check ]]; then
-      if grep -qw vmx <<<"$flags"; then run $SUDO modprobe kvm_intel || true; else run $SUDO modprobe kvm_amd || true; fi
-    fi
-    [[ -e /dev/kvm || "$DRY_RUN" == 1 ]] || die "/dev/kvm is missing (kvm module not loaded${virt:+; host is a $virt VM, so nested virtualization may be off})"
-  fi
-  if [[ -e /dev/kvm && ! ( -r /dev/kvm && -w /dev/kvm ) ]]; then
-    if [[ "$MODE" == check ]]; then warn "no read/write access to /dev/kvm (install adds you to the kvm group)"; fail=1
-    else
-      run $SUDO usermod -aG kvm "$(id -un)"
-      if have setfacl; then run $SUDO setfacl -m "u:$(id -un):rw" /dev/kvm; fi
-      [[ -w /dev/kvm || "$DRY_RUN" == 1 ]] || die "added you to the kvm group; log out and back in, then re-run"
-    fi
-  fi
-  avail_mb=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
-  if (( avail_mb < RAM_MB + 512 )); then
-    warn "only ${avail_mb} MB RAM available; the VM wants $RAM_MB MB (+ ~512 MB qemu overhead)"; fail=1
-  fi
-  free_gb=$(( $(df -P -k "$STATE_DIR" | awk 'NR==2{print $4}') / 1024 / 1024 ))
-  # An install peaks around 45 GB; a resumed one has already used part of that.
-  local used_gb=0 need_gb
-  [[ -f "$VMD/disk.qcow2" ]] && used_gb=$(( $(du -k "$VMD/disk.qcow2" | cut -f1) / 1024 / 1024 ))
-  need_gb=$(( 45 - used_gb )); (( need_gb < 5 )) && need_gb=5
-  if ! is_done macos-installed && (( free_gb < need_gb )); then
-    warn "${free_gb} GB free under $STATE_DIR; the install needs about $need_gb GB more (about 9-16 GB stays in use afterwards)"; fail=1
-  fi
-  if ! vm_running; then
-    local p
-    for p in "$BIND_ADDR:$BB_PORT" "$BIND_ADDR:$VNC_PORT" "127.0.0.1:$SSH_PORT" "127.0.0.1:$PROV_PORT"; do
-      if ! port_free "${p%:*}" "${p##*:}"; then
-        warn "port $p is already in use; set a different one in box.conf"; fail=1
-      fi
-    done
-  fi
-  (( VNC_PORT >= 5900 && VNC_PORT <= 5999 )) || { warn "VNC_PORT must be 5900-5999"; fail=1; }
-  [[ "$DISK_BUS" == sata || "$DISK_BUS" == nvme ]] || { warn "DISK_BUS must be sata or nvme"; fail=1; }
-  [[ "$VNC_MODE" == ondemand || "$VNC_MODE" == always ]] || { warn "VNC_MODE must be ondemand or always"; fail=1; }
-  [[ "$MACOS" == ventura ]] || warn "MACOS=$MACOS is untested; Ventura is the tested version"
-  if (( fail )); then
-    [[ "$MODE" == check ]] && die "host checks found problems (above)"
-    [[ "${FORCE:-0}" == 1 ]] || die "fix the problems above, or re-run with FORCE=1 to ignore them"
-  fi
-  ok "host looks fine: KVM, AVX2, ${avail_mb} MB RAM free, ${free_gb} GB disk free"
-}
-
-# ------------------------------------------------------------------ packages
 # pkg_for PM COMMAND: the package that provides COMMAND.
 pkg_for() {
   case "$1:$2" in
@@ -116,6 +62,143 @@ pkg_for() {
     *) echo "$2" ;;
   esac
 }
+
+preflight() {
+  step "Checking the host"
+  local fail=0 virt cpu flags avail_mb free_gb pm check_dir
+  local missing=() pkgs=() c p devs need_sudo=0
+  [[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]] || die "needs Linux on x86_64 (found $(uname -s) $(uname -m))"
+  if [[ -f "$BOX_CONF" ]]; then
+    log "config: $BOX_CONF (BIND_ADDR=$BIND_ADDR, RAM_MB=$RAM_MB, CPUS=$CPUS, VNC_MODE=$VNC_MODE)"
+  else
+    log "config: defaults (BIND_ADDR=$BIND_ADDR, RAM_MB=$RAM_MB, CPUS=$CPUS, VNC_MODE=$VNC_MODE; copy box.conf.example to box.conf to customize)"
+  fi
+  flags="$(grep -m1 '^flags' /proc/cpuinfo)"
+  cpu="$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//')"
+  virt="$(systemd-detect-virt 2>/dev/null || true)"
+  pm="$(detect_pm)"
+  log "CPU: $cpu; distro: $(. /etc/os-release; echo "${PRETTY_NAME:-?}"); package manager: $pm"
+  if ! grep -qwE 'vmx|svm' <<<"$flags"; then
+    if [[ -n "$virt" && "$virt" != none ]]; then
+      die "this machine is itself a VM ($virt) without nested virtualization. Turn on nested virtualization for it in your hypervisor or cloud (for example a GCP instance with --enable-nested-virtualization, an Azure Dv3/Ev3+ size, Proxmox 'cpu: host', or a bare-metal instance), then re-run."
+    fi
+    die "the CPU does not expose Intel VT-x or AMD-V; enable virtualization in the BIOS/UEFI"
+  fi
+  grep -qw avx2 <<<"$flags" || die "the CPU lacks AVX2, which macOS Ventura needs"
+  grep -qw GenuineIntel /proc/cpuinfo || warn "AMD host: OSX-KVM reports modern Ryzen works, but imessage-box is only tested on Intel"
+  if [[ ! -e /dev/kvm ]]; then
+    local kvm_mod=kvm_intel
+    grep -qw vmx <<<"$flags" || kvm_mod=kvm_amd
+    if [[ "$MODE" == check ]]; then
+      warn "/dev/kvm is missing; load it with 'sudo modprobe $kvm_mod'${virt:+ (host is a $virt VM, so nested virtualization may be off)}"; fail=1
+    else
+      run $SUDO modprobe "$kvm_mod" || true
+      [[ -e /dev/kvm || "$DRY_RUN" == 1 ]] || die "/dev/kvm is missing (kvm module not loaded${virt:+; host is a $virt VM, so nested virtualization may be off})"
+    fi
+  fi
+  if [[ -e /dev/kvm && ! ( -r /dev/kvm && -w /dev/kvm ) ]]; then
+    need_sudo=1
+    if [[ "$MODE" == check ]]; then
+      warn "no read/write access to /dev/kvm; fix with 'sudo usermod -aG kvm $(id -un)' (then re-login) or 'sudo setfacl -m u:$(id -un):rw /dev/kvm'"; fail=1
+    else
+      run $SUDO usermod -aG kvm "$(id -un)"
+      if have setfacl; then run $SUDO setfacl -m "u:$(id -un):rw" /dev/kvm; fi
+      [[ -w /dev/kvm || "$DRY_RUN" == 1 ]] || die "added you to the kvm group; log out and back in, then re-run"
+    fi
+  fi
+  for c in qemu-system-x86_64 qemu-img mcopy python3 curl git ssh ssh-keygen ss; do
+    have "$c" && continue
+    missing+=("$c")
+    p="$(pkg_for "$pm" "$c")"
+    [[ " ${pkgs[*]} " == *" $p "* ]] || pkgs+=("$p")
+  done
+  if (( ${#missing[@]} )); then
+    need_sudo=1
+    if [[ "$pm" == unknown ]]; then
+      warn "missing host tools (${missing[*]}) and package manager is unknown; install qemu (system-x86_64 + qemu-img), mtools, python3, curl, git, openssh client, and iproute2"; fail=1
+    else
+      log "missing host tools (${missing[*]}): ./install.sh will install ${pkgs[*]} via $pm"
+    fi
+  fi
+  if have qemu-system-x86_64; then
+    devs="$(qemu-system-x86_64 -device help 2>/dev/null)"
+    if ! grep -q '"isa-applesmc"' <<<"$devs"; then
+      warn "installed qemu has no isa-applesmc device (RHEL/CentOS qemu-kvm strips it; use upstream or Fedora/Debian/Arch qemu)"; fail=1
+    fi
+    if ! grep -q '"vmware-svga"' <<<"$devs"; then
+      warn "installed qemu has no vmware-svga device"; fail=1
+    fi
+  fi
+  avail_mb=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
+  if (( avail_mb < RAM_MB + 512 )); then
+    warn "only ${avail_mb} MB RAM available; the VM wants $RAM_MB MB (+ ~512 MB qemu overhead). Free RAM or set RAM_MB=3072 in box.conf (works with TRIM_GUEST=1)"; fail=1
+  fi
+  check_dir="$STATE_DIR"
+  while [[ ! -d "$check_dir" && "$check_dir" != / ]]; do check_dir="$(dirname "$check_dir")"; done
+  free_gb=$(( $(df -P -k "$check_dir" | awk 'NR==2{print $4}') / 1024 / 1024 ))
+  # Measured on Ventura: ~44 GB peak during install + zstd base compression, ~21 GB final (~27 GB uncompressed).
+  local used_gb=0 peak_gb=45 final_gb="~21 GB" need_gb
+  if [[ "$SNAPSHOT" != 1 || "$COMPRESS_BASE" != 1 ]]; then peak_gb=40; final_gb="~27 GB"; fi
+  [[ -f "$VMD/disk.qcow2" ]] && used_gb=$(( used_gb + $(du -k "$VMD/disk.qcow2" | cut -f1) / 1024 / 1024 ))
+  [[ -f "$VMD/base.qcow2" ]] && used_gb=$(( used_gb + $(du -k "$VMD/base.qcow2" | cut -f1) / 1024 / 1024 ))
+  need_gb=$(( peak_gb - used_gb )); (( need_gb < 5 )) && need_gb=5
+  if ! is_done macos-installed && (( free_gb < need_gb )); then
+    warn "${free_gb} GB free under $check_dir; the install peaks at ~${peak_gb} GB (needs about ${need_gb} GB more; ${final_gb} stays in use afterwards). Free disk space or set STATE_DIR in box.conf"; fail=1
+  fi
+  if [[ "$BIND_ADDR" != 127.0.0.1 && "$BIND_ADDR" != 0.0.0.0 ]] && have ip; then
+    local esc_bind="${BIND_ADDR//./\\.}"
+    if ! ip -o addr show | grep -qE "inet6? ${esc_bind}/"; then
+      warn "BIND_ADDR $BIND_ADDR is not on any local interface (check 'ip -br addr' or update BIND_ADDR in box.conf)"; fail=1
+    fi
+  fi
+  if ! vm_running && have ss; then
+    local entry var addr port
+    local port_checks=("BB_PORT:$BIND_ADDR:$BB_PORT" "SSH_PORT:127.0.0.1:$SSH_PORT")
+    if ! is_done firstboot || [[ "$VNC_MODE" == always ]]; then
+      port_checks+=("VNC_PORT:$BIND_ADDR:$VNC_PORT")
+    fi
+    if ! is_done firstboot; then
+      port_checks+=("PROV_PORT:127.0.0.1:$PROV_PORT")
+    fi
+    for entry in "${port_checks[@]}"; do
+      var="${entry%%:*}"
+      p="${entry#*:}"
+      addr="${p%:*}"
+      port="${p##*:}"
+      if ! port_free "$addr" "$port"; then
+        warn "port $addr:$port is already in use (check 'ss -ltnp \"sport = :$port\"' or set $var in box.conf)"; fail=1
+      fi
+    done
+  fi
+  if [[ "$EUID" -ne 0 ]]; then
+    local ig rep
+    ig="$(cat /sys/module/kvm/parameters/ignore_msrs 2>/dev/null || true)"
+    rep="$(cat /sys/module/kvm/parameters/report_ignored_msrs 2>/dev/null || true)"
+    if [[ "$ig" != Y || "$rep" == Y || ( "$SERVICE" == 1 && -d /run/systemd/system ) ]]; then need_sudo=1; fi
+    if (( need_sudo )); then
+      if grep -q '^NoNewPrivs:[[:space:]]*1$' /proc/self/status 2>/dev/null; then
+        warn "this shell has NoNewPrivs set, so sudo cannot run (run from a normal shell, or pass --no-service if host setup is already done)"
+        [[ "$MODE" == check ]] && fail=1
+      elif ! have sudo; then
+        warn "sudo is not installed; run as root, install sudo, or pass --no-service if packages and kvm are already set up"; fail=1
+      fi
+    fi
+  fi
+  (( VNC_PORT >= 5900 && VNC_PORT <= 5999 )) || { warn "VNC_PORT must be 5900-5999 (got $VNC_PORT)"; fail=1; }
+  (( CPUS >= 1 )) || { warn "CPUS must be >= 1 (got $CPUS)"; fail=1; }
+  (( RAM_MB >= 2048 )) || { warn "RAM_MB must be >= 2048 (got $RAM_MB)"; fail=1; }
+  [[ "$DISK_BUS" == sata || "$DISK_BUS" == nvme ]] || { warn "DISK_BUS must be sata or nvme (got $DISK_BUS)"; fail=1; }
+  [[ "$VNC_MODE" == ondemand || "$VNC_MODE" == always ]] || { warn "VNC_MODE must be ondemand or always (got $VNC_MODE)"; fail=1; }
+  [[ "$SIP" == off || "$SIP" == on ]] || { warn "SIP must be off or on (got $SIP)"; fail=1; }
+  [[ "$MACOS" == ventura ]] || warn "MACOS=$MACOS is untested; Ventura is the tested version"
+  if (( fail )); then
+    [[ "$MODE" == check ]] && die "host checks found problems (above)"
+    [[ "${FORCE:-0}" == 1 ]] || die "fix the problems above, or re-run with FORCE=1 to ignore them"
+  fi
+  ok "host looks fine: KVM, AVX2, ${avail_mb} MB RAM free, ${free_gb} GB disk free (peak ~${peak_gb} GB, ${final_gb} final)"
+}
+
+# ------------------------------------------------------------------ packages
 
 deps() {
   step "Installing host packages"
@@ -154,7 +237,8 @@ kvm_tuning() {
   if [[ "$ig" == Y && "$rep" != Y ]]; then return 0; fi
   step "Setting kvm ignore_msrs=1 report_ignored_msrs=0"
   if ! grep -qs 'ignore_msrs=1' /etc/modprobe.d/*.conf; then
-    run $SUDO tee /etc/modprobe.d/imessage-box-kvm.conf >/dev/null <<<"options kvm ignore_msrs=1 report_ignored_msrs=0"
+    (umask 022; run $SUDO tee /etc/modprobe.d/imessage-box-kvm.conf >/dev/null <<<"options kvm ignore_msrs=1 report_ignored_msrs=0")
+    run $SUDO chmod 644 /etc/modprobe.d/imessage-box-kvm.conf
   fi
   if [[ "$DRY_RUN" == 1 ]]; then
     run "echo 1 > /sys/module/kvm/parameters/ignore_msrs"
@@ -271,6 +355,7 @@ build_vm() {
   grep -o 'osk="[^"]*"' "$OSXKVM/OpenCore-Boot.sh" | head -1 | cut -d'"' -f2 > "$VMD/osk"
   [[ -s "$VMD/osk" ]] || die "could not read the applesmc key from OSX-KVM/OpenCore-Boot.sh"
   local raw m plist
+  rm -f "$VMD"/oc.*.raw
   raw="$(mktemp -p "$VMD" oc.XXXXXX.raw)"
   qemu-img convert -O raw "$OSXKVM/OpenCore/OpenCore.qcow2" "$raw"
   export MTOOLS_SKIP_CHECK=1
@@ -330,16 +415,26 @@ start_server() {
   kill -0 "$SERVER_PID" 2>/dev/null || die "install server could not start on 127.0.0.1:$PROV_PORT; see $LOGS/provision-server.log"
 }
 stop_server() { if [[ -n "$SERVER_PID" ]]; then kill "$SERVER_PID" 2>/dev/null || true; fi; }
-trap stop_server EXIT
+cleanup() {
+  stop_server
+  if [[ "$MODE" != check && "$DRY_RUN" != 1 ]]; then
+    rm -f "$VMD"/oc.*.raw "$VMD/base.qcow2.tmp" "$VMD/disk.qcow2.new" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
 
 vm_start() { echo "$1" > "$VMD/boot-mode"; BOOT_MODE="$1" "$BOX_DIR/vm.sh" start; }
 vm_kill() { # stop without guest cooperation (installer phases have no ssh)
   local pid i
-  pid="$(vm_pid)" || return 0
+  pid="$(vm_pid)" || { rm -f "$QMP_SOCK" "$QMP_TOOL" "$PIDFILE"; return 0; }
   boxctl powerdown "$QMP_SOCK" 2>/dev/null || true
-  for ((i = 0; i < ${1:-60}; i++)); do kill -0 "$pid" 2>/dev/null || return 0; sleep 1; done
+  for ((i = 0; i < ${1:-60}; i++)); do kill -0 "$pid" 2>/dev/null || { rm -f "$QMP_SOCK" "$QMP_TOOL" "$PIDFILE"; return 0; }; sleep 1; done
   boxctl quit "$QMP_SOCK" 2>/dev/null || true
-  sleep 3; kill "$pid" 2>/dev/null || true
+  sleep 3
+  kill -0 "$pid" 2>/dev/null && kill "$pid" 2>/dev/null || true
+  sleep 1
+  kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+  rm -f "$QMP_SOCK" "$QMP_TOOL" "$PIDFILE"
 }
 shot() { boxctl shot "$QMP_TOOL" "$SHOTS/$1.png" >/dev/null 2>&1 || true; }
 vnc_hint() { echo "Watch it over VNC at $BIND_ADDR:$VNC_PORT (password in $SECRETS/vnc-password; ./vm.sh vnc)"; }
@@ -363,7 +458,8 @@ recovery_run() { # SCRIPT START_EVENT
     shot "recovery-$attempt-after"
     warn "no answer from $script yet (attempt $attempt); retrying"
   done
-  die "could not drive Recovery Terminal. Screenshots: $SHOTS/recovery-*.png. $(vnc_hint)"
+  vm_kill 15
+  die "could not drive Recovery Terminal (stopped stuck VM). Screenshots: $SHOTS/recovery-*.png; serial log: $VMD/serial.log. Re-run ./install.sh to retry."
 }
 
 # ------------------------------------------------------------------ install phases
@@ -448,30 +544,41 @@ phase_snapshot() {
   step "Saving the clean install as the base image"
   [[ "$DRY_RUN" == 1 ]] && { log "[dry-run] would stop the VM and turn disk.qcow2 into base.qcow2 + overlay"; return 0; }
   "$BOX_DIR/vm.sh" stop
-  local free_gb before
-  free_gb=$(( $(df -P -k "$VMD" | awk 'NR==2{print $4}') / 1024 / 1024 ))
-  before="$(du -h "$VMD/disk.qcow2" | cut -f1)"
-  if [[ "$COMPRESS_BASE" == 1 ]] && (( free_gb >= 12 )); then
-    log "compressing read-only base image ($before, zstd)..."
-    (
-      cd "$VMD"
-      rm -f base.qcow2.tmp
-      if ! qemu-img convert -c -o compression_type=zstd -O qcow2 disk.qcow2 base.qcow2.tmp 2>/dev/null; then
-        qemu-img convert -c -O qcow2 disk.qcow2 base.qcow2.tmp
-      fi
-      qemu-img check -q base.qcow2.tmp
-      mv base.qcow2.tmp base.qcow2
-      chmod 444 base.qcow2
-      rm -f disk.qcow2
-      qemu-img create -q -f qcow2 -b base.qcow2 -F qcow2 disk.qcow2
-    )
+  rm -f "$VMD/base.qcow2.tmp" "$VMD/disk.qcow2.new"
+  if [[ -f "$VMD/base.qcow2" && ! -f "$VMD/disk.qcow2" ]]; then
+    log "resuming interrupted snapshot: recreating thin overlay from existing base.qcow2"
+    (cd "$VMD" && chmod 444 base.qcow2 && qemu-img create -q -f qcow2 -b base.qcow2 -F qcow2 disk.qcow2)
   else
-    [[ "$COMPRESS_BASE" == 1 ]] && warn "only ${free_gb} GB free; skipping base image compression"
-    (cd "$VMD" && mv disk.qcow2 base.qcow2 && chmod 444 base.qcow2 \
-      && qemu-img create -q -f qcow2 -b base.qcow2 -F qcow2 disk.qcow2)
+    local free_gb disk_gb need_compress_gb before
+    free_gb=$(( $(df -P -k "$VMD" | awk 'NR==2{print $4}') / 1024 / 1024 ))
+    disk_gb=$(( ($(du -k "$VMD/disk.qcow2" | cut -f1) + 1048575) / 1048576 ))
+    need_compress_gb=$(( disk_gb + 2 ))
+    before="$(du -h "$VMD/disk.qcow2" | cut -f1)"
+    if [[ "$COMPRESS_BASE" == 1 ]] && (( free_gb >= need_compress_gb )); then
+      log "compressing read-only base image ($before, zstd; takes ~5 min)..."
+      (
+        cd "$VMD"
+        if ! qemu-img convert -c -o compression_type=zstd -O qcow2 disk.qcow2 base.qcow2.tmp 2>/dev/null; then
+          qemu-img convert -c -O qcow2 disk.qcow2 base.qcow2.tmp
+        fi
+        qemu-img check -q base.qcow2.tmp
+        mv base.qcow2.tmp base.qcow2
+        chmod 444 base.qcow2
+        qemu-img create -q -f qcow2 -b base.qcow2 -F qcow2 disk.qcow2.new
+        mv -f disk.qcow2.new disk.qcow2
+      )
+    else
+      [[ "$COMPRESS_BASE" == 1 ]] && warn "only ${free_gb} GB free (need ~${need_compress_gb} GB to compress a ${before} disk); skipping base image compression"
+      (
+        cd "$VMD"
+        mv disk.qcow2 base.qcow2
+        chmod 444 base.qcow2
+        qemu-img create -q -f qcow2 -b base.qcow2 -F qcow2 disk.qcow2
+      )
+    fi
+    ok "base image saved ($before -> $(du -h "$VMD/base.qcow2" | cut -f1)); ./vm.sh reset returns here"
   fi
   cp "$VMD/OVMF_VARS.fd" "$VMD/OVMF_VARS.base.fd"
-  ok "base image saved ($before -> $(du -h "$VMD/base.qcow2" | cut -f1)); ./vm.sh reset returns here"
   mark snapshot
 }
 
@@ -513,13 +620,19 @@ IOAccounting=yes${limits}
 [Install]
 WantedBy=multi-user.target"
     if [[ "$DRY_RUN" == 1 ]]; then printf '  [dry-run] would write %s:\n%s\n' "$unit" "$body"; return 0; fi
-    if [[ "$(cat "$unit" 2>/dev/null)" != "$body" ]]; then
-      $SUDO tee "$unit" >/dev/null <<<"$body"
+    local cur_unit=""
+    if [[ -r "$unit" ]]; then cur_unit="$(cat "$unit" 2>/dev/null || true)";
+    elif [[ -e "$unit" ]]; then cur_unit="$($SUDO cat "$unit" 2>/dev/null || true)"; fi
+    if [[ "$cur_unit" != "$body" || ( -e "$unit" && ! -r "$unit" ) ]]; then
+      (umask 022; $SUDO tee "$unit" >/dev/null <<<"$body") \
+        || die "could not write $unit via sudo (re-run from a shell with sudo access, or pass --no-service)"
+      $SUDO chmod 644 "$unit"
       $SUDO systemctl daemon-reload
     fi
     if ! systemctl is-active --quiet "$VM_NAME.service"; then
       "$BOX_DIR/vm.sh" stop >/dev/null 2>&1 || true   # a VM started outside systemd
-      $SUDO systemctl enable --now "$VM_NAME.service"
+      $SUDO systemctl enable --now "$VM_NAME.service" \
+        || die "could not start $VM_NAME.service via sudo (re-run from a shell with sudo access, or pass --no-service)"
     else
       $SUDO systemctl enable --quiet "$VM_NAME.service"
     fi
@@ -578,3 +691,6 @@ Next: sign in to iMessage (needs your Apple ID and the code Apple sends to your 
 
 BlueBubbles client settings: URL $(server_url), password in $SECRETS/bluebubbles-password
 EOF
+if [[ ! -f "$BOX_CONF" && "$BIND_ADDR" == 127.0.0.1 ]]; then
+  echo "Tip: bound to 127.0.0.1 by default. For phone access over Tailscale/WireGuard, copy box.conf.example to box.conf, set BIND_ADDR=<private-ip>, and restart the VM."
+fi

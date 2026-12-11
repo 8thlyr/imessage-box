@@ -16,18 +16,19 @@ read iMessages through a simple HTTP API. You don't need a Mac.
 
 ```sh
 git clone https://github.com/8thlyr/imessage-box.git && cd imessage-box
-./install.sh      # about 45 minutes, and you don't touch anything
-./signin.sh       # type your Apple ID, then the 6-digit code from your iPhone
-./status.sh       # check that it works
+./install.sh      # ~40-45 minutes unattended; works out of the box with no box.conf needed
+./signin.sh       # enter your Apple ID and the 6-digit code from your iPhone
+./status.sh       # check the VM, BlueBubbles API and iMessage account
 ```
 
-That's the whole setup. `install.sh` downloads macOS straight from Apple, installs it, skips the
-setup screens, installs BlueBubbles and makes the VM start on boot. The only thing you do yourself
-is sign in to Apple, because Apple sends the code to your phone.
+That is the whole setup. `install.sh` downloads macOS straight from Apple, installs it, skips the
+setup screens, installs BlueBubbles and makes the VM start on boot. The only step you do by hand
+is signing in to Apple, because Apple sends the 6-digit code to your phone.
 
-You need a Linux box with KVM, 4 GB of RAM to spare and about 45 GB of free disk. Run
-`./install.sh --check` first and it will tell you whether your machine qualifies, without
-changing anything.
+You need an x86_64 Linux box with KVM, 4 GB of RAM to spare and about 45 GB of free disk during
+install. Once running, the box settles to ~21 GB of disk, ~3.1 GB host RAM on the 3 GB lean
+profile (~3.5-4.1 GB on the 4 GB default), 7-14% of one CPU core at idle, and VNC off until you
+turn it on. Run `./install.sh --check` first to verify your host without changing anything.
 
 > **Unofficial.** This project is not affiliated with, endorsed by or supported by Apple Inc. or
 > BlueBubbles. macOS and iMessage belong to Apple. You must follow Apple's macOS licence, which
@@ -40,8 +41,8 @@ changing anything.
 |---|---|
 | CPU | x86_64 with VT-x or AMD-V, and AVX2 (Ventura needs it). Intel is tested; OSX-KVM reports modern Ryzen works. |
 | Virtualization | `/dev/kvm`. On a cloud VM that means nested virtualization must be on (GCP `--enable-nested-virtualization`, Azure Dv3/Ev3 and newer, Proxmox `cpu: host`, or a bare-metal instance). `install.sh` detects a VM without it and says so. |
-| RAM | 4 GB for the VM plus ~0.5 GB (set `RAM_MB`; 3072 MB works with `TRIM_GUEST=1`). |
-| Disk | ~55 GB free during install; a ~21 GB zstd-compressed base image plus a small thin overlay afterwards. Deleted guest data keeps its clusters on the SATA bus (macOS only trims on NVMe), so the base is larger than the ~9 GB the guest reports as used. Run `./vm.sh compact` anytime to reclaim overlay space, or `DISK_BUS=nvme` to let macOS trim. Plus ~1-4 GB download cache. |
+| RAM | 4 GB for the VM plus ~0.5 GB overhead by default. Set `RAM_MB=3072` (with `TRIM_GUEST=1`) for ~3.1 GB steady-state host RSS. |
+| Disk | ~45 GB free during install and zstd compression (44 GB peak measured, plus ~3 GB download cache); settles to a ~21 GB zstd-compressed base image plus a small thin overlay. Deleted guest data keeps its clusters on the SATA bus (macOS only trims on NVMe), so the base is larger than the ~9 GB the guest reports as used. Run `./vm.sh compact` anytime to reclaim overlay space, or `DISK_BUS=nvme` to test native macOS trim. |
 | Distro | Arch, Debian/Ubuntu, Fedora (openSUSE best effort). Packages are installed with your package manager; `sudo` is used for that, the kvm module setting and the systemd unit. RHEL/CentOS `qemu-kvm` lacks the `isa-applesmc` device and will not work. |
 | Network | Outbound HTTPS to Apple (macOS download, iMessage) and GitHub (OSX-KVM, OpenCore, BlueBubbles). |
 
@@ -50,11 +51,12 @@ Run `./install.sh --check` first to see whether a host qualifies. It changes not
 ## What install.sh does
 
 Every step is idempotent and the run is resumable: if it stops (network, reboot, Ctrl-C),
-run `./install.sh` again and it continues. The VM runs as a daemonized qemu, so it keeps
-installing even if the terminal closes. Logs go to `state/logs/install-*.log`; guest progress
-to `state/logs/guest-events.log`; screenshots of each phase to `state/shots/`.
+run `./install.sh` again and it cleans up any half-written temp files and continues where it
+stopped. A lockfile prevents accidental overlapping runs. The VM runs as a daemonized qemu, so it
+keeps installing even if the terminal closes. Logs go to `state/logs/install-*.log`; guest
+progress to `state/logs/guest-events.log`; screenshots of each phase to `state/shots/`.
 
-1. **Host checks**: KVM, nested virt, AVX2, RAM, disk, free ports.
+1. **Host checks**: KVM, nested virt, AVX2, host tools, qemu device support, RAM, disk, `BIND_ADDR` and free ports.
 2. **Packages**: qemu, mtools, python3, curl, git, openssh; sets `kvm ignore_msrs=1`
    (`/etc/modprobe.d/imessage-box-kvm.conf`), without which macOS crashes at boot.
 3. **Downloads**, cached in `~/.cache/imessage-box` and checksummed: OSX-KVM at a pinned commit,
@@ -68,7 +70,7 @@ to `state/logs/guest-events.log`; screenshots of each phase to `state/shots/`.
    (`install`: installer + new disk, `recovery`: only the installer, `run`: only macOS), so
    no keypress in the picker is ever needed. Also fixes the MCE reporter kext path that
    otherwise panics iMacPro1,1 under KVM, and sets SIP (see below).
-6. **macOS install** (45-75 min): boots Recovery, opens its Terminal with Shift-Cmd-T, types a
+6. **macOS install** (about 30-40 min): boots Recovery, opens its Terminal with Shift-Cmd-T, types a
    one-line `curl ... | bash` that fetches `guest/stage1.sh` from a token-protected server on
    the host's loopback. Stage 1 erases the disk and runs `startosinstall`, which downloads
    macOS from Apple. The host waits for Setup Assistant to appear on screen.
@@ -76,15 +78,20 @@ to `state/logs/guest-events.log`; screenshots of each phase to `state/shots/`.
    directly on the installed disk, marks Setup Assistant done, writes auto-login, enables ssh,
    turns off updates and blocks BlueBubbles' Cloudflare/ngrok tunnel hosts.
 8. **First boot**: `guest/firstboot.sh` (a one-shot LaunchDaemon) trims non-iMessage macOS bloat
-   (Spotlight, Time Machine, animations, Siri, Photos ML, telemetry), installs BlueBubbles, sets
-   its config (password, port 1234, manual/dynamic-DNS URL, no tunnel, no update checks), grants
-   its privacy permissions, and adds login and keepalive agents.
-9. **Snapshot**: the clean disk is compressed with zstd into a read-only `base.qcow2` (~21 GB)
-   with a thin uncompressed overlay on top. `./vm.sh reset` goes back to it in seconds instead of
-   reinstalling.
+   (Spotlight, Time Machine, animations, Siri, Photos ML, telemetry, and the AirPlay/audio routing
+   daemons that otherwise spin on a headless VM), installs BlueBubbles, sets its config (password,
+   port 1234, manual/dynamic-DNS URL, no tunnel, no update checks), grants its privacy permissions,
+   and adds login and keepalive agents.
+9. **Snapshot**: the clean ~27 GB disk is compressed with zstd into a read-only `base.qcow2`
+   (~21 GB) with a thin uncompressed overlay on top. `./vm.sh reset` goes back to it in seconds
+   instead of reinstalling.
 10. **Service**: a systemd unit `imessage-box.service` starts the VM at boot with cgroup memory,
     CPU and I/O guardrails, and shuts it down cleanly. `--no-service` skips it. VNC stays off in
     steady state until you run `./vm.sh vnc on`.
+
+On a 6-core Intel i5-10400 host, a fresh unattended install took 41 minutes to a working
+BlueBubbles API (46 minutes including the zstd base image), and idled at ~3.1 GB host RAM (with
+`RAM_MB=3072`), 7-14% of one CPU core, and ~21 GB of disk.
 
 `./install.sh --smoke-test` stops after step 5 plus a Recovery boot: it proves the host can
 boot macOS and that the Terminal automation works, and erases nothing. It took 2 minutes on
@@ -110,7 +117,8 @@ password in `state/secrets/bluebubbles-password`. The REST API is documented at
 
 ## Configuration
 
-Copy `box.conf.example` to `box.conf`. The settings you are most likely to change:
+`./install.sh` works without a config file. To customize anything, copy `box.conf.example` to
+`box.conf` (gitignored). The settings you are most likely to change:
 
 - `BIND_ADDR` (default `127.0.0.1`): where BlueBubbles and VNC listen on the host. For a phone
   to reach the box, use a private address such as the host's Tailscale IP. Do not expose these
@@ -184,6 +192,7 @@ lib/boxctl.py    QMP, screen/keyboard automation, install server, OpenCore/SMBIO
 guest/stage1.sh  Recovery: erase + startosinstall
 guest/stage2.sh  Recovery: user, auto-login, ssh, first-boot payload
 guest/firstboot.sh  first boot: guest trimming, BlueBubbles, keepalive, permissions
-tests/test_boxctl.py  stdlib unit and QMP tests for boxctl.py
-state/           per-box disks, secrets, logs (gitignored)
+tests/test_boxctl.py       stdlib unit and QMP tests for boxctl.py
+tests/test_regressions.py  regression tests for install preflight, QEMU flags and guest trim
+state/                     per-box disks, secrets, logs (gitignored)
 ```

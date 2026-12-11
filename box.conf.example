@@ -1,4 +1,5 @@
-# Copy to box.conf (gitignored) and change what you need. Every value here is the default.
+# Optional: ./install.sh works without this file using the defaults below.
+# Copy to box.conf (gitignored) and change what you need.
 
 # Name of the VM, its qemu process and its systemd unit.
 VM_NAME=imessage-box
@@ -17,10 +18,11 @@ PROV_PORT=8767        # install-time file server, 127.0.0.1 only
 # URL BlueBubbles tells its clients to use. Default: http://BIND_ADDR:BB_PORT
 #SERVER_URL=https://imessage.example.ts.net
 
-# VM size. 2 CPUs / 4 GB is comfortable for Messages + BlueBubbles (3072 MB works with TRIM_GUEST=1).
+# VM size. 2 CPUs / 4096 MB is the default. With TRIM_GUEST=1, RAM_MB=3072 also runs smoothly
+# (~3.1 GB host RSS, 7-14% of one CPU core idle).
 CPUS=2
 RAM_MB=4096
-DISK_GB=64            # thin; ~8-9 GB compressed base + small overlay
+DISK_GB=64            # thin; ~45 GB install peak, settles to ~21 GB zstd base + small overlay
 #DISK_BUS=sata        # sata (tested default) or nvme (experimental: faster IOPS + native TRIM)
 
 # Systemd resource guardrails (leave empty to disable a specific cap).
@@ -47,5 +49,6 @@ SIP=off
 SNAPSHOT=1
 COMPRESS_BASE=1
 
-# Disable non-iMessage macOS background bloat (Spotlight, Time Machine, Siri, Photos ML, animations).
+# Disable non-iMessage macOS background bloat (Spotlight, Time Machine, Siri, Photos ML,
+# animations, telemetry, and AirPlay/audio daemons that spin on headless VMs).
 TRIM_GUEST=1

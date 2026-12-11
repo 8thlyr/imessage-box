@@ -7,6 +7,21 @@ set -uo pipefail
 rc=0
 if pid="$(vm_pid)"; then
   read -r etime rss_kb pcpu < <(ps -o etime=,rss=,%cpu= -p "$pid")
+  live_cpu="$(python3 - "$pid" "${STATUS_CPU_SAMPLE_S:-0.5}" <<'EOF' 2>/dev/null || true
+import os, sys, time
+pid, dt = sys.argv[1], float(sys.argv[2])
+def ticks():
+    with open(f"/proc/{pid}/stat") as f:
+        rest = f.read().rsplit(")", 1)[1].split()
+    return int(rest[11]) + int(rest[12])
+clk = os.sysconf("SC_CLK_TCK")
+t0, c0 = time.monotonic(), ticks()
+time.sleep(dt)
+t1, c1 = time.monotonic(), ticks()
+print(f"{max(0.0, (c1 - c0) / clk / max(t1 - t0, 1e-6) * 100.0):.1f}")
+EOF
+)"
+  [[ -n "$live_cpu" ]] && pcpu="$live_cpu"
   printf 'VM           running (%s, pid %s, up %s, RSS %s MB, CPU %s%%)\n' \
     "$VM_NAME" "$pid" "$etime" "$((rss_kb / 1024))" "$pcpu"
 else
