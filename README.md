@@ -74,6 +74,16 @@ cat state/secrets/bluebubbles-password
 - **Android, desktop or web:** Install any [BlueBubbles client](https://bluebubbles.app/downloads),
   point it at the `client URL` above, paste the password, and toggle on **Private API Features** in
   the client settings.
+- **Omarchy desktop bar widget:** [8thlyr/omarchy-imessage](https://github.com/8thlyr/omarchy-imessage)
+  adds a bar icon, dropdown inbox, inline images, desktop notifications, and quick replies straight
+  to `omarchy-shell`. Pair it with a local checkout in one command:
+
+```sh
+git clone https://github.com/8thlyr/omarchy-imessage.git && cd omarchy-imessage
+./install.sh --from-imessage-box /path/to/imessage-box --put --restart
+./install.sh --check
+```
+
 - **Bash, cron or AI agents:**
 
 ```sh
