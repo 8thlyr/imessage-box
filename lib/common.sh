@@ -103,6 +103,17 @@ ensure_state_dirs() {
   chmod 700 "$STATE_DIR" "$SECRETS" "$SERVE"
 }
 
+# Refuse running host-state/unit creation as root unless ALLOW_ROOT=1:
+# umask 077 + User=$(id -un) would leave state/, secrets/, QMP sockets and the service root-owned.
+refuse_root() {
+  local prog="${1:-./install.sh}"
+  [[ $EUID -eq 0 && "${ALLOW_ROOT:-0}" != 1 ]] || return 0
+  if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != root ]]; then
+    die "do not run $prog with sudo; run it as your normal user ($SUDO_USER) — it invokes sudo only where needed, and running as root leaves $STATE_DIR and $VM_NAME.service root-owned (set ALLOW_ROOT=1 to override)"
+  fi
+  die "do not run $prog as root; run it as your normal user — it invokes sudo only where needed, and running as root leaves $STATE_DIR and $VM_NAME.service root-owned (set ALLOW_ROOT=1 to override)"
+}
+
 # Progress markers make install.sh resumable.
 is_done() { [[ -f "$PROGRESS/$1" ]]; }
 mark()    { [[ "$DRY_RUN" == 1 ]] || date -Is > "$PROGRESS/$1"; }

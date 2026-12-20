@@ -44,10 +44,19 @@ if [[ ! -f "$SECRETS/bluebubbles-password" ]]; then
   printf 'BlueBubbles  not installed yet (run ./install.sh)\n'; exit 1
 fi
 if bb_api ping 2>/dev/null | grep -q pong; then
-  info="$(bb_api server/info 2>/dev/null)"
+  info="$(bb_api server/info 2>/dev/null || true)"
   python3 - "$info" <<'EOF'
 import json, sys
-d = json.loads(sys.argv[1]).get("data", {})
+raw = sys.argv[1]
+try:
+    payload = json.loads(raw) if raw.strip() else None
+except json.JSONDecodeError:
+    payload = None
+d = payload.get("data") if isinstance(payload, dict) else None
+if not isinstance(d, dict):
+    print("BlueBubbles  up (server/info unavailable)")
+    print("iMessage     unknown (server/info unavailable)")
+    sys.exit(1)
 if d.get("private_api"):
     papi = "on (helper connected)" if d.get("helper_connected") else "on (helper disconnected)"
 else:
