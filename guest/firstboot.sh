@@ -2,16 +2,28 @@
 # First boot of the installed macOS, as root from a one-shot LaunchDaemon (written by stage2.sh).
 # Applies system settings, installs and configures BlueBubbles and grants its privacy
 # permissions. Reports progress to the host install server when it is up.
-L=/Library/imessage-box
-[ -f "$L/.done" ] && exit 0
+L="${IMESSAGE_BOX_DIR:-/Library/imessage-box}"
+FIRSTBOOT_PLIST="${FIRSTBOOT_PLIST:-/Library/LaunchDaemons/com.imessagebox.firstboot.plist}"
 # shellcheck source=/dev/null
-. "$L/box.env"
-B="$REPORT_URL"
-r() { curl -fsS -m 10 -G "$B/report" --data-urlencode "s=$1" --data-urlencode "m=${2:-}" >/dev/null 2>&1 || true; }
+[ -r "$L/box.env" ] && . "$L/box.env"
+B="${REPORT_URL:-}"
+r() { [ -n "$B" ] || return 0; curl -fsS -m 10 -G "$B/report" --data-urlencode "s=$1" --data-urlencode "m=${2:-}" >/dev/null 2>&1 || true; }
 log() { echo "$(date '+%F %T') $*"; }
 step() { log "$1 ${2:-}"; r "$1" "${2:-}"; }
 
-for _ in $(seq 1 60); do curl -fsS -m 5 -o /dev/null "$B/report?s=net-up" && break; sleep 5; done
+if [ -f "$L/.done" ]; then
+  if [ -n "$B" ]; then
+    for _ in $(seq 1 "${FIRSTBOOT_NET_TRIES:-12}"); do
+      curl -fsS -m 5 -o /dev/null "$B/report?s=net-up" && break
+      sleep "${FIRSTBOOT_NET_SLEEP:-5}"
+    done
+  fi
+  rm -f "$FIRSTBOOT_PLIST" "$L/bluebubbles.zip"
+  step firstboot-done "already-done"
+  exit 0
+fi
+
+for _ in $(seq 1 "${FIRSTBOOT_NET_TRIES:-60}"); do curl -fsS -m 5 -o /dev/null "$B/report?s=net-up" && break; sleep "${FIRSTBOOT_NET_SLEEP:-5}"; done
 step firstboot-start "macOS $(sw_vers -productVersion) $(csrutil status 2>/dev/null | head -1)"
 
 # --- system settings
@@ -264,9 +276,16 @@ for _ in $(seq 1 90); do
   curl -fsS -m 5 -G http://127.0.0.1:1234/api/v1/ping --data-urlencode "password@$PWFILE" 2>/dev/null | grep -q pong && { bb=up; break; }
   sleep 2
 done
-pgrep -lf 'cloudflared|ngrok|zrok' >/dev/null && step firstboot-error "a tunnel process is running"
+if pgrep -lf 'cloudflared|ngrok|zrok' >/dev/null; then
+  step firstboot-error "a tunnel process is running"
+  exit 1
+fi
 step bluebubbles "$bb"
+if [ "$bb" != up ]; then
+  step firstboot-error "BlueBubbles did not answer on 127.0.0.1:1234"
+  exit 1
+fi
 
 touch "$L/.done"
-rm -f /Library/LaunchDaemons/com.imessagebox.firstboot.plist "$L/bluebubbles.zip"
+rm -f "$FIRSTBOOT_PLIST" "$L/bluebubbles.zip"
 step firstboot-done "bluebubbles=$bb"

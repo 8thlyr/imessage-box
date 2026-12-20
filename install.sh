@@ -36,6 +36,8 @@ while (( $# )); do
   shift
 done
 
+refuse_root "./install.sh"
+
 CONF_UPDATES=()
 if [[ "$LEAN_FLAG" == 1 ]]; then
   RAM_MB=3072
@@ -245,7 +247,7 @@ preflight() {
         warn "this shell has NoNewPrivs set, so sudo cannot run (run from a normal shell, or pass --no-service if host setup is already done)"
         [[ "$MODE" == check ]] && fail=1
       elif ! have sudo; then
-        warn "sudo is not installed; run as root, install sudo, or pass --no-service if packages and kvm are already set up"; fail=1
+        warn "sudo is not installed; install sudo or pass --no-service if packages and kvm are already set up"; fail=1
       fi
     fi
   fi
@@ -367,14 +369,18 @@ EOF
   for p in "${pids[@]}"; do wait "$p" || fail=1; done
   (( fail == 0 )) || die "one or more downloads failed"
   if [[ ! -f "$INSTALLER_IMG" ]]; then
-    mkdir -p "$MACOS_DIR"
+    run mkdir -p "$MACOS_DIR"
     if [[ ! -f "$MACOS_DIR/BaseSystem.dmg.ok" ]]; then
       log "macOS $MACOS recovery image from Apple (~700 MB, verified against Apple's chunklist)"
       run rm -f "$MACOS_DIR/BaseSystem.dmg" "$MACOS_DIR/BaseSystem.chunklist"
-      run boxctl fetch-macos "$OSXKVM/fetch-macOS-v2.py" "$MACOS" "$MACOS_DIR" > "$LOGS/fetch-macos.log" 2>&1 \
-        || die "macOS download failed; see $LOGS/fetch-macos.log"
-      grep -q 'Image verification complete' "$LOGS/fetch-macos.log" || [[ "$DRY_RUN" == 1 ]] \
-        || die "macOS recovery image failed verification; see $LOGS/fetch-macos.log"
+      if [[ "$DRY_RUN" == 1 ]]; then
+        run boxctl fetch-macos "$OSXKVM/fetch-macOS-v2.py" "$MACOS" "$MACOS_DIR"
+      else
+        boxctl fetch-macos "$OSXKVM/fetch-macOS-v2.py" "$MACOS" "$MACOS_DIR" > "$LOGS/fetch-macos.log" 2>&1 \
+          || die "macOS download failed; see $LOGS/fetch-macos.log"
+        grep -q 'Image verification complete' "$LOGS/fetch-macos.log" \
+          || die "macOS recovery image failed verification; see $LOGS/fetch-macos.log"
+      fi
       run touch "$MACOS_DIR/BaseSystem.dmg.ok"
     fi
     convert_installer
@@ -608,10 +614,28 @@ phase_firstboot() {
   [[ "$DRY_RUN" == 1 ]] && { log "[dry-run] would boot macOS and wait for firstboot.sh + BlueBubbles"; return 0; }
   write_serve 0
   start_server
+  local last_stage2="" already_reported=0 last_fb_event=""
+  if [[ -f "$EVENTS" ]]; then
+    last_stage2="$(grep -nE '^[^ ]+ stage2-done( |$)' "$EVENTS" | tail -1 | cut -d: -f1 || true)"
+    if [[ -n "$last_stage2" ]]; then
+      if tail -n +"$((last_stage2 + 1))" "$EVENTS" | grep -qE '^[^ ]+ firstboot-done( |$)'; then
+        already_reported=1
+      fi
+      last_fb_event="$(tail -n +"$((last_stage2 + 1))" "$EVENTS" | grep -oE '^[^ ]+ (firstboot-start|firstboot-done|firstboot-error)( |$)' | tail -1 | awk '{print $2}' || true)"
+    fi
+  fi
   local from; from="$(event_lines)"
+  if (( ! already_reported )) && vm_running && [[ "$last_fb_event" == firstboot-error ]]; then
+    log "restarting VM to retry failed firstboot"
+    "$BOX_DIR/vm.sh" stop
+  fi
   vm_running || vm_start run
-  wait_event firstboot-done 2400 "$from" "firstboot-error" || die "first boot did not finish; see $EVENTS and, in the guest, /Library/imessage-box/firstboot.log (./vm.sh ssh). $(vnc_hint)"
-  tail -n +"$((from + 1))" "$EVENTS" | grep -qE '^[^ ]+ permissions-manual' && warn "BlueBubbles still needs Full Disk Access: grant it over VNC (README, 'SIP and permissions')"
+  if (( ! already_reported )); then
+    wait_event firstboot-done 2400 "$from" "firstboot-error" || die "first boot did not finish; see $EVENTS and, in the guest, /Library/imessage-box/firstboot.log (./vm.sh ssh). $(vnc_hint)"
+    tail -n +"$((from + 1))" "$EVENTS" | grep -qE '^[^ ]+ permissions-manual' && warn "BlueBubbles still needs Full Disk Access: grant it over VNC (README, 'SIP and permissions')"
+  else
+    log "firstboot already completed; verifying BlueBubbles and ssh"
+  fi
   local i
   for ((i = 0; i < 150; i++)); do bb_api ping 2>/dev/null | grep -q pong && break; sleep 2; done
   bb_api ping 2>/dev/null | grep -q pong || die "BlueBubbles does not answer on $(local_addr):$BB_PORT. $(vnc_hint)"

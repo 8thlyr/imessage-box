@@ -179,16 +179,48 @@ cmd_vnc() {
   esac
 }
 
+_COMPACT_SVC=0
+_COMPACT_WAS_RUNNING=0
+_COMPACT_STOPPED=0
+_COMPACT_SUDO=sudo
+
+_compact_cleanup() {
+  local rc=$?
+  rm -f "$VMD/disk.compact.qcow2"
+  if (( _COMPACT_STOPPED )); then
+    _COMPACT_STOPPED=0
+    if (( rc != 0 )); then
+      warn "compact aborted (exit $rc); restarting $VM_NAME"
+    fi
+    if (( _COMPACT_SVC )); then
+      $_COMPACT_SUDO systemctl start "$VM_NAME.service" || warn "failed to restart $VM_NAME.service"
+    elif (( _COMPACT_WAS_RUNNING )); then
+      cmd_start || warn "failed to restart $VM_NAME"
+    fi
+  fi
+}
+
 cmd_compact() {
   [[ -f "$VMD/disk.qcow2" ]] || die "no disk image at $VMD/disk.qcow2"
-  local svc=0 was_running=0 before after backing free_gb need_gb
+  local before after backing free_gb need_gb
+  _COMPACT_SVC=0
+  _COMPACT_WAS_RUNNING=0
+  _COMPACT_STOPPED=0
+  _COMPACT_SUDO=sudo
+  [[ $EUID -eq 0 ]] && _COMPACT_SUDO=""
   free_gb=$(( $(df -P -k "$VMD" | awk 'NR==2{print $4}') / 1024 / 1024 ))
   need_gb=$(( ($(du -k "$VMD/disk.qcow2" | cut -f1) + 1048575) / 1048576 + 1 ))
   (( free_gb >= need_gb )) || die "only ${free_gb} GB free under $VMD; compact needs at least ${need_gb} GB free"
+  trap _compact_cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   if systemctl is-active --quiet "$VM_NAME.service" 2>/dev/null; then
-    svc=1; was_running=1; sudo systemctl stop "$VM_NAME.service"
+    _COMPACT_SVC=1; _COMPACT_WAS_RUNNING=1
+    $_COMPACT_SUDO systemctl stop "$VM_NAME.service"
+    _COMPACT_STOPPED=1
   elif vm_running; then
-    was_running=1
+    _COMPACT_WAS_RUNNING=1
+    _COMPACT_STOPPED=1
   fi
   cmd_stop
   before="$(du -h "$VMD/disk.qcow2" | cut -f1)"
@@ -208,8 +240,10 @@ cmd_compact() {
   )
   after="$(du -h "$VMD/disk.qcow2" | cut -f1)"
   ok "compacted disk.qcow2: $before -> $after"
-  if (( svc )); then sudo systemctl start "$VM_NAME.service"
-  elif (( was_running )); then cmd_start; fi
+  _COMPACT_STOPPED=0
+  trap - EXIT INT TERM
+  if (( _COMPACT_SVC )); then $_COMPACT_SUDO systemctl start "$VM_NAME.service"
+  elif (( _COMPACT_WAS_RUNNING )); then cmd_start; fi
 }
 
 cmd_reset() {
@@ -229,6 +263,7 @@ cmd_reset() {
 }
 
 cmd_apply_config() {
+  refuse_root "./vm.sh apply-config"
   local dry=0 sudo_cmd=sudo unit="/etc/systemd/system/$VM_NAME.service" body cur_unit=""
   [[ "${1:-}" == --dry-run ]] && dry=1
   [[ $EUID -eq 0 ]] && sudo_cmd=""
@@ -261,10 +296,18 @@ cmd_private_api() {
   bb_api ping 2>/dev/null | grep -q pong || die "BlueBubbles is not answering on $(local_addr):$BB_PORT"
   case "$sub" in
     status)
-      info="$(bb_api server/info 2>/dev/null)"
+      info="$(bb_api server/info 2>/dev/null || true)"
       python3 - "$info" <<'EOF'
 import json, sys
-d = json.loads(sys.argv[1]).get("data", {})
+raw = sys.argv[1]
+try:
+    payload = json.loads(raw) if raw.strip() else None
+except json.JSONDecodeError:
+    payload = None
+d = payload.get("data") if isinstance(payload, dict) else None
+if not isinstance(d, dict):
+    print("Private API: unknown (server/info unavailable)")
+    sys.exit(1)
 papi = bool(d.get("private_api"))
 helper = bool(d.get("helper_connected"))
 if papi:
@@ -294,8 +337,12 @@ EOF
         info="$(bb_api server/info 2>/dev/null || true)"
         if [[ -n "$info" ]] && python3 - "$info" <<'EOF' 2>/dev/null
 import json, sys
-d = json.loads(sys.argv[1]).get("data", {})
-sys.exit(0 if d.get("private_api") and d.get("helper_connected") else 1)
+try:
+    payload = json.loads(sys.argv[1])
+except json.JSONDecodeError:
+    sys.exit(1)
+d = payload.get("data") if isinstance(payload, dict) else None
+sys.exit(0 if isinstance(d, dict) and d.get("private_api") and d.get("helper_connected") else 1)
 EOF
         then
           ok_h=1; break
