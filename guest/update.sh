@@ -1,0 +1,422 @@
+#!/bin/bash
+# Guest-side BlueBubbles updater for macOS Ventura (Bash 3.2 compatible).
+# Driven over SSH by host ./update.sh. Replaces only BlueBubbles.app; never upgrades macOS
+# and never touches Apple ID / iMessage data or VM identity.
+#
+#   guest/update.sh probe
+#   guest/update.sh init-stage
+#   guest/update.sh apply STAGE_DIR EXPECTED_VERSION EXPECTED_SHA256
+#   guest/update.sh rollback
+#   guest/update.sh cleanup-stage STAGE_DIR
+#   guest/update.sh check-tunnels
+#   guest/update.sh --help
+set -euo pipefail
+umask 077
+
+APP="${GUEST_APP_PATH:-/Applications/BlueBubbles.app}"
+APP_PARENT="$(dirname "$APP")"
+HOME_DIR="${HOME:-/Users/$(id -un)}"
+SUPPORT_DIR="$HOME_DIR/Library/Application Support"
+BB_DATA_DIR="${GUEST_BB_DATA_DIR:-$SUPPORT_DIR/bluebubbles-server}"
+BB_DB="$BB_DATA_DIR/config.db"
+UPDATE_BASE="${GUEST_UPDATE_BASE:-$SUPPORT_DIR/imessage-box-update}"
+LOCK_DIR="$UPDATE_BASE/lock"
+BACKUP_DIR="$UPDATE_BASE/backup"
+KEEPALIVE_LABEL="local.imessagebox.keepalive"
+KEEPALIVE_PLIST="${GUEST_KEEPALIVE_PLIST:-$HOME_DIR/Library/LaunchAgents/${KEEPALIVE_LABEL}.plist}"
+KEEPALIVE_MISS="${GUEST_KEEPALIVE_MISS:-/tmp/imessage-box-bb-miss}"
+STOP_WAIT_S="${GUEST_STOP_WAIT_S:-1}"
+EXPECTED_BUNDLE_ID="com.BlueBubbles.BlueBubbles-Server"
+
+LOCK_HELD=0
+KEEPALIVE_PAUSED=0
+ACTIVE_STAGE=""
+
+die() { printf 'guest-update ERROR: %s\n' "$*" >&2; exit 1; }
+warn() { printf 'guest-update WARN: %s\n' "$*" >&2; }
+
+sha256_file() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print tolower($1)}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print tolower($1)}'
+  else
+    die "neither shasum nor sha256sum is available in guest"
+  fi
+}
+
+plist_read() {
+  defaults read "$1" "$2" 2>/dev/null || true
+}
+
+ver_ge() {
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    na = split(a, xa, ".")
+    nb = split(b, xb, ".")
+    n = (na > nb ? na : nb)
+    for (i = 1; i <= n; i++) {
+      va = (i <= na ? xa[i] + 0 : 0)
+      vb = (i <= nb ? xb[i] + 0 : 0)
+      if (va > vb) exit 0
+      if (va < vb) exit 1
+    }
+    exit 0
+  }'
+}
+
+ensure_update_base() {
+  mkdir -p "$UPDATE_BASE"
+  chmod 700 "$UPDATE_BASE"
+}
+
+validate_stage_dir() {
+  local d="$1"
+  case "$d" in
+    "$UPDATE_BASE"/stage.*) ;;
+    *) die "refusing stage path outside $UPDATE_BASE" ;;
+  esac
+  case "$d" in
+    *..* ) die "refusing unsafe stage path" ;;
+  esac
+  [ -d "$d" ] || die "stage directory does not exist: $d"
+}
+
+acquire_lock() {
+  ensure_update_base
+  if mkdir "$LOCK_DIR" 2>/dev/null; then
+    printf '%s\n' "$$" > "$LOCK_DIR/pid"
+    LOCK_HELD=1
+    return 0
+  fi
+  if [ -f "$LOCK_DIR/pid" ]; then
+    local old_pid
+    old_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+    case "$old_pid" in
+      ''|*[!0-9]*) ;;
+      *)
+        if ! kill -0 "$old_pid" 2>/dev/null; then
+          rm -rf "$LOCK_DIR"
+          if mkdir "$LOCK_DIR" 2>/dev/null; then
+            printf '%s\n' "$$" > "$LOCK_DIR/pid"
+            LOCK_HELD=1
+            return 0
+          fi
+        fi
+        ;;
+    esac
+  fi
+  die "another guest BlueBubbles update is already running (lock: $LOCK_DIR)"
+}
+
+resume_keepalive() {
+  if [ "$KEEPALIVE_PAUSED" -eq 1 ]; then
+    KEEPALIVE_PAUSED=0
+    local uid_n
+    uid_n="$(id -u)"
+    if [ -f "$KEEPALIVE_PLIST" ]; then
+      launchctl bootstrap "gui/$uid_n" "$KEEPALIVE_PLIST" >/dev/null 2>&1 \
+        || launchctl load "$KEEPALIVE_PLIST" >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
+pause_keepalive() {
+  [ -f "$KEEPALIVE_PLIST" ] || return 0
+  local uid_n
+  uid_n="$(id -u)"
+  if launchctl print "gui/$uid_n/$KEEPALIVE_LABEL" >/dev/null 2>&1; then
+    launchctl bootout "gui/$uid_n" "$KEEPALIVE_PLIST" >/dev/null 2>&1 \
+      || launchctl unload "$KEEPALIVE_PLIST" >/dev/null 2>&1 || die "could not pause guest keepalive"
+    KEEPALIVE_PAUSED=1
+  fi
+}
+
+cleanup() {
+  resume_keepalive
+  if [ -n "$ACTIVE_STAGE" ] && [ -d "$ACTIVE_STAGE" ]; then
+    rm -rf "$ACTIVE_STAGE"
+  fi
+  if [ "$LOCK_HELD" -eq 1 ]; then
+    rm -rf "$LOCK_DIR"
+    LOCK_HELD=0
+  fi
+}
+trap cleanup EXIT
+
+move_bundle() {
+  local src="$1" dst="$2"
+  rm -rf "$dst"
+  if mv "$src" "$dst" 2>/dev/null; then
+    return 0
+  fi
+  ditto "$src" "$dst" || return 1
+  rm -rf "$src"
+}
+
+app_running() {
+  pgrep -f "$APP/Contents/MacOS/" >/dev/null 2>&1
+}
+
+stop_app() {
+  if ! app_running; then
+    return 0
+  fi
+  osascript -e 'quit app "BlueBubbles"' >/dev/null 2>&1 || true
+  local i=0
+  while [ "$i" -lt 10 ]; do
+    app_running || return 0
+    sleep "$STOP_WAIT_S"
+    i=$((i + 1))
+  done
+  pkill -f "$APP/Contents/MacOS/" 2>/dev/null || true
+  i=0
+  while [ "$i" -lt 5 ]; do
+    app_running || return 0
+    sleep "$STOP_WAIT_S"
+    i=$((i + 1))
+  done
+  pkill -9 -f "$APP/Contents/MacOS/" 2>/dev/null || true
+  if app_running; then
+    sleep "$STOP_WAIT_S"
+    if app_running; then die "BlueBubbles is still running; will not replace it"; fi
+  fi
+}
+
+start_app() {
+  rm -f "$KEEPALIVE_MISS"
+  open -g -a "$APP"
+}
+
+csreq_of() {
+  if command -v codesign >/dev/null 2>&1; then
+    codesign -d -r- "$1" 2>&1 | sed -n 's/^designated => //p' || true
+  fi
+}
+
+cmd_probe() {
+  local os_ver arch app_exists=0 app_ver="" app_id="" sip_st="unknown"
+  local backup_exists=0 backup_ver="" free_kb=0 tunnel=0
+  os_ver="$(sw_vers -productVersion 2>/dev/null || true)"
+  arch="$(uname -m 2>/dev/null || true)"
+  if [ -d "$APP" ] && [ -f "$APP/Contents/Info.plist" ]; then
+    app_exists=1
+    app_ver="$(plist_read "$APP/Contents/Info.plist" CFBundleShortVersionString)"
+    app_id="$(plist_read "$APP/Contents/Info.plist" CFBundleIdentifier)"
+  fi
+  if command -v csrutil >/dev/null 2>&1; then
+    if csrutil status 2>/dev/null | grep -qi disabled; then
+      sip_st="disabled"
+    elif csrutil status 2>/dev/null | grep -qi enabled; then
+      sip_st="enabled"
+    fi
+  fi
+  if [ -d "$BACKUP_DIR/BlueBubbles.app" ] && [ -f "$BACKUP_DIR/BlueBubbles.app/Contents/Info.plist" ]; then
+    backup_exists=1
+    backup_ver="$(plist_read "$BACKUP_DIR/BlueBubbles.app/Contents/Info.plist" CFBundleShortVersionString)"
+  fi
+  if [ -d "$APP_PARENT" ]; then
+    free_kb="$(df -P -k "$APP_PARENT" 2>/dev/null | awk 'NR==2{print $4}')"
+  fi
+  if pgrep -lf 'cloudflared|ngrok|zrok' >/dev/null 2>&1; then
+    tunnel=1
+  fi
+  printf 'OS_VERSION=%s\n' "$os_ver"
+  printf 'ARCH=%s\n' "$arch"
+  printf 'APP_EXISTS=%s\n' "$app_exists"
+  printf 'APP_VERSION=%s\n' "$app_ver"
+  printf 'APP_BUNDLE_ID=%s\n' "$app_id"
+  printf 'SIP_STATUS=%s\n' "$sip_st"
+  printf 'BACKUP_EXISTS=%s\n' "$backup_exists"
+  printf 'BACKUP_VERSION=%s\n' "$backup_ver"
+  printf 'FREE_KB=%s\n' "${free_kb:-0}"
+  printf 'TUNNEL_RUNNING=%s\n' "$tunnel"
+}
+
+cmd_init_stage() {
+  ensure_update_base
+  local d
+  d="$(mktemp -d "$UPDATE_BASE/stage.XXXXXX")"
+  chmod 700 "$d"
+  printf '%s\n' "$d"
+}
+
+cmd_cleanup_stage() {
+  [ $# -ge 1 ] || die "cleanup-stage requires STAGE_DIR"
+  validate_stage_dir "$1"
+  rm -rf "$1"
+}
+
+cmd_check_tunnels() {
+  if pgrep -lf 'cloudflared|ngrok|zrok' >/dev/null 2>&1; then
+    die "unexpected tunnel process (cloudflared/ngrok/zrok) is running in guest"
+  fi
+}
+
+cmd_apply() {
+  [ $# -eq 3 ] || die "apply requires STAGE_DIR EXPECTED_VERSION EXPECTED_SHA256"
+  local stage_dir="$1" expected_ver="$2" expected_sha="$3"
+  validate_stage_dir "$stage_dir"
+  ACTIVE_STAGE="$stage_dir"
+  acquire_lock
+
+  local zip_path="$stage_dir/bluebubbles.zip"
+  [ -f "$zip_path" ] || die "staged archive missing: $zip_path"
+  chmod 600 "$zip_path"
+
+  local actual_sha expected_sha_lc
+  actual_sha="$(sha256_file "$zip_path")"
+  expected_sha_lc="$(printf '%s' "$expected_sha" | tr 'A-F' 'a-f')"
+  [ "$actual_sha" = "$expected_sha_lc" ] || die "guest checksum mismatch for staged BlueBubbles archive"
+
+  local zip_kb free_kb min_kb
+  zip_kb="$(du -k "$zip_path" | awk '{print $1}')"
+  free_kb="$(df -P -k "$APP_PARENT" | awk 'NR==2{print $4}')"
+  min_kb="${GUEST_MIN_FREE_KB:-$((zip_kb * 4 + 65536))}"
+  if [ "${free_kb:-0}" -lt "$min_kb" ]; then
+    die "insufficient disk space on $APP_PARENT (${free_kb:-0} KB free, need at least $min_kb KB)"
+  fi
+
+  local extract_dir="$stage_dir/extract"
+  mkdir -p "$extract_dir"
+  chmod 700 "$extract_dir"
+  ditto -x -k "$zip_path" "$extract_dir" || die "failed to extract BlueBubbles archive with ditto"
+
+  local staged_app="$extract_dir/BlueBubbles.app"
+  [ -d "$staged_app" ] && [ -f "$staged_app/Contents/Info.plist" ] \
+    || die "extracted archive does not contain BlueBubbles.app/Contents/Info.plist"
+
+  local new_ver new_id new_exec min_os os_ver
+  new_ver="$(plist_read "$staged_app/Contents/Info.plist" CFBundleShortVersionString)"
+  new_id="$(plist_read "$staged_app/Contents/Info.plist" CFBundleIdentifier)"
+  new_exec="$(plist_read "$staged_app/Contents/Info.plist" CFBundleExecutable)"
+  min_os="$(plist_read "$staged_app/Contents/Info.plist" LSMinimumSystemVersion)"
+  os_ver="$(sw_vers -productVersion 2>/dev/null || true)"
+
+  [ "$new_ver" = "$expected_ver" ] || die "staged BlueBubbles version ($new_ver) does not match expected ($expected_ver)"
+  [ "$new_id" = "$EXPECTED_BUNDLE_ID" ] || die "unexpected bundle identifier: $new_id (expected $EXPECTED_BUNDLE_ID)"
+  [ -n "$new_exec" ] && [ -x "$staged_app/Contents/MacOS/$new_exec" ] \
+    || die "staged app executable missing or not executable: Contents/MacOS/${new_exec:-?}"
+  if [ -n "$min_os" ] && [ -n "$os_ver" ]; then
+    if ! ver_ge "$os_ver" "$min_os"; then
+      die "BlueBubbles $new_ver requires macOS $min_os, but guest is running macOS $os_ver (imessage-box does not upgrade macOS)"
+    fi
+  fi
+
+  if command -v xattr >/dev/null 2>&1; then
+    xattr -dr com.apple.quarantine "$staged_app" 2>/dev/null || true
+  fi
+
+  local old_req="" new_req="" old_ver=""
+  if [ -d "$APP" ] && [ -f "$APP/Contents/Info.plist" ]; then
+    old_ver="$(plist_read "$APP/Contents/Info.plist" CFBundleShortVersionString)"
+    old_req="$(csreq_of "$APP")"
+    new_req="$(csreq_of "$staged_app")"
+  fi
+  [ -w "$APP_PARENT" ] || die "$APP_PARENT is not writable by $(id -un)"
+  if [ -e "$APP" ] && [ ! -w "$APP" ]; then
+    die "$APP is not writable by $(id -un)"
+  fi
+
+  pause_keepalive
+  stop_app
+
+  local backup_new="$UPDATE_BASE/backup.new"
+  local backup_prev="$UPDATE_BASE/backup.prev"
+  rm -rf "$backup_new" "$backup_prev"
+  mkdir -p "$backup_new"
+  chmod 700 "$backup_new"
+
+  # Include committed pages still in the WAL. Finish the backup before replacing the app.
+  if [ -f "$BB_DB" ]; then
+    (cd "$backup_new" && sqlite3 "$BB_DB" '.backup config.db') || die "could not back up config.db"
+    chmod 600 "$backup_new/config.db"
+  fi
+  ditto "$APP" "$backup_new/BlueBubbles.app" || die "could not back up $APP"
+  printf 'BACKUP_VERSION=%s\n' "$old_ver" > "$backup_new/meta.env"
+  chmod 600 "$backup_new/meta.env"
+
+  if [ -d "$BACKUP_DIR" ]; then
+    mv "$BACKUP_DIR" "$backup_prev"
+  fi
+  mv "$backup_new" "$BACKUP_DIR"
+
+  if ! move_bundle "$staged_app" "$APP"; then
+    warn "failed to place new BlueBubbles.app; restoring previous version"
+    if [ -d "$BACKUP_DIR/BlueBubbles.app" ]; then
+      move_bundle "$BACKUP_DIR/BlueBubbles.app" "$APP" || true
+    fi
+    start_app || true
+    die "failed to move staged BlueBubbles.app into $APP"
+  fi
+
+  rm -rf "$backup_prev"
+  if [ -n "$old_req" ] && [ -n "$new_req" ] && [ "$old_req" != "$new_req" ]; then
+    warn "BlueBubbles code signature requirement changed; verify macOS privacy permissions if needed"
+  fi
+
+  if ! start_app; then
+    warn "failed to launch updated BlueBubbles.app; restoring previous version"
+    if [ -d "$BACKUP_DIR/BlueBubbles.app" ]; then
+      rm -rf "$APP"
+      move_bundle "$BACKUP_DIR/BlueBubbles.app" "$APP" || true
+    fi
+    if [ -f "$BACKUP_DIR/config.db" ] && [ -d "$BB_DATA_DIR" ]; then
+      rm -f "$BB_DB-wal" "$BB_DB-shm"
+      cp -p "$BACKUP_DIR/config.db" "$BB_DB" || true
+      chmod 600 "$BB_DB" || true
+    fi
+    start_app || true
+    die "failed to launch updated BlueBubbles.app"
+  fi
+  resume_keepalive
+  printf 'APPLIED_VERSION=%s\n' "$new_ver"
+}
+
+cmd_rollback() {
+  acquire_lock
+  [ -d "$BACKUP_DIR/BlueBubbles.app" ] && [ -f "$BACKUP_DIR/BlueBubbles.app/Contents/Info.plist" ] \
+    || die "no guest BlueBubbles backup available at $BACKUP_DIR"
+
+  local restored_ver rollback_tmp
+  restored_ver="$(plist_read "$BACKUP_DIR/BlueBubbles.app/Contents/Info.plist" CFBundleShortVersionString)"
+  rollback_tmp="$UPDATE_BASE/rollback-prev.app"
+  rm -rf "$rollback_tmp"
+
+  pause_keepalive
+  stop_app
+
+  if [ -d "$APP" ]; then
+    move_bundle "$APP" "$rollback_tmp" || die "failed to move current $APP aside during rollback"
+  fi
+
+  if ! move_bundle "$BACKUP_DIR/BlueBubbles.app" "$APP"; then
+    warn "failed to restore backup BlueBubbles.app; putting previous bundle back"
+    if [ -d "$rollback_tmp" ]; then
+      move_bundle "$rollback_tmp" "$APP" || true
+    fi
+    start_app || true
+    die "failed to restore backup into $APP"
+  fi
+
+  if [ -f "$BACKUP_DIR/config.db" ] && [ -d "$BB_DATA_DIR" ]; then
+    rm -f "$BB_DB-wal" "$BB_DB-shm"
+    cp -p "$BACKUP_DIR/config.db" "$BB_DB"
+    chmod 600 "$BB_DB"
+  fi
+
+  rm -rf "$rollback_tmp" "$BACKUP_DIR"
+  start_app || die "failed to launch restored BlueBubbles.app"
+  resume_keepalive
+  printf 'RESTORED_VERSION=%s\n' "$restored_ver"
+}
+
+case "${1:-}" in
+  probe) shift; cmd_probe "$@" ;;
+  init-stage) shift; cmd_init_stage "$@" ;;
+  apply) shift; cmd_apply "$@" ;;
+  rollback) shift; cmd_rollback "$@" ;;
+  cleanup-stage) shift; cmd_cleanup_stage "$@" ;;
+  check-tunnels) shift; cmd_check_tunnels "$@" ;;
+  -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+  *) sed -n '2,12p' "$0" >&2; exit 2 ;;
+esac

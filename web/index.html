@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>iMessage Box</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-title">
+        <h1 class="brand">iMessage Box</h1>
+        <span id="last-updated" class="meta">Not loaded</span>
+      </div>
+      <div class="topbar-actions">
+        <button id="btn-refresh" type="button" class="btn" hidden>Refresh</button>
+        <button id="btn-poll-toggle" type="button" class="btn" aria-pressed="true" hidden>Auto-refresh: on</button>
+        <button id="btn-restart" type="button" class="btn btn-primary" hidden>Restart VM</button>
+        <button id="btn-theme" type="button" class="btn">Theme: auto</button>
+        <button id="btn-lock" type="button" class="btn" hidden>Lock</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content" class="container">
+    <div id="action-feedback" class="notice" role="status" aria-live="polite" hidden></div>
+    <div id="error-banner" class="notice notice-strong" role="alert" aria-live="assertive" hidden></div>
+
+    <section id="auth-section" class="auth-section" aria-labelledby="auth-heading" hidden>
+      <h2 id="auth-heading">Sign in to console</h2>
+      <p class="lead">Paste the session token printed by <code>./web.sh</code> at startup. The token stays in this browser tab only.</p>
+      <form id="auth-form" class="stack" novalidate>
+        <div class="field">
+          <label for="token-input">Session token</label>
+          <input id="token-input" name="token" type="password" autocomplete="off" spellcheck="false" required aria-describedby="auth-error">
+          <p id="auth-error" class="field-error" role="alert" hidden></p>
+        </div>
+        <div class="button-row">
+          <button id="btn-auth-submit" type="submit" class="btn btn-primary">Unlock console</button>
+        </div>
+      </form>
+    </section>
+
+    <div id="console-workspace" class="workspace" hidden>
+      <section class="section" aria-labelledby="status-heading">
+        <h2 id="status-heading">System status</h2>
+
+        <div id="status-summary" class="status-summary" data-state="loading">
+          <p id="status-headline" class="status-headline">Loading status...</p>
+          <p id="status-detail" class="status-detail">Fetching VM and BlueBubbles state.</p>
+          <p id="status-action" class="status-action" hidden></p>
+        </div>
+
+        <div id="secondary-diagnostics" class="notice" role="status" aria-live="polite" hidden></div>
+
+        <div class="tables-grid">
+          <div class="table-wrap">
+            <table class="data-table">
+              <caption>VM and host</caption>
+              <tbody>
+                <tr>
+                  <th scope="row">VM state</th>
+                  <td id="val-vm-state">Loading</td>
+                </tr>
+                <tr>
+                  <th scope="row">Process ID</th>
+                  <td id="val-vm-pid" class="mono">-</td>
+                </tr>
+                <tr>
+                  <th scope="row">Uptime</th>
+                  <td id="val-vm-uptime" class="mono">-</td>
+                </tr>
+                <tr>
+                  <th scope="row">Host memory</th>
+                  <td id="val-vm-rss" class="mono">-</td>
+                </tr>
+                <tr>
+                  <th scope="row">CPU usage</th>
+                  <td id="val-vm-cpu" class="mono">-</td>
+                </tr>
+                <tr>
+                  <th scope="row">Disk usage</th>
+                  <td id="val-disk" class="mono">-</td>
+                </tr>
+                <tr>
+                  <th scope="row">Systemd service</th>
+                  <td id="val-service">-</td>
+                </tr>
+                <tr>
+                  <th scope="row">VNC</th>
+                  <td id="val-vnc">-</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <caption>BlueBubbles</caption>
+              <tbody>
+                <tr>
+                  <th scope="row">Installed</th>
+                  <td id="val-bb-installed">Loading</td>
+                </tr>
+                <tr>
+                  <th scope="row">API reachable</th>
+                  <td id="val-bb-reachable">-</td>
+                </tr>
+                <tr>
+                  <th scope="row">iMessage account</th>
+                  <td id="val-bb-signed-in">-</td>
+                </tr>
+                <tr>
+                  <th scope="row">Server version</th>
+                  <td id="val-bb-version" class="mono">-</td>
+                </tr>
+                <tr>
+                  <th scope="row">macOS version</th>
+                  <td id="val-bb-os" class="mono">-</td>
+                </tr>
+                <tr>
+                  <th scope="row">Private API</th>
+                  <td id="val-bb-private-api">-</td>
+                </tr>
+                <tr>
+                  <th scope="row">Helper</th>
+                  <td id="val-bb-helper">-</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <div class="split-grid">
+        <section class="section" aria-labelledby="config-heading">
+          <div class="section-head">
+            <h2 id="config-heading">Configuration</h2>
+            <span id="config-dirty-note" class="meta" hidden>Unsaved changes</span>
+          </div>
+          <p class="lead">Saving writes to <code>box.conf</code>. Run <code>./vm.sh apply-config</code> in a terminal to activate changes.</p>
+
+          <form id="config-form" class="stack" novalidate>
+            <div class="field">
+              <label for="cfg-ram">RAM (MB)</label>
+              <input id="cfg-ram" name="RAM_MB" class="mono" type="number" inputmode="numeric" min="2048" max="65536" step="1" required aria-describedby="cfg-ram-hint cfg-ram-error">
+              <p id="cfg-ram-hint" class="field-hint">Whole number from 2048 to 65536.</p>
+              <p id="cfg-ram-error" class="field-error" role="alert" hidden></p>
+            </div>
+
+            <div class="field">
+              <label for="cfg-cpus">CPUs</label>
+              <input id="cfg-cpus" name="CPUS" class="mono" type="number" inputmode="numeric" min="1" max="32" step="1" required aria-describedby="cfg-cpus-hint cfg-cpus-error">
+              <p id="cfg-cpus-hint" class="field-hint">Whole number from 1 to 32.</p>
+              <p id="cfg-cpus-error" class="field-error" role="alert" hidden></p>
+            </div>
+
+            <div class="field">
+              <label for="cfg-nice">Nice priority</label>
+              <input id="cfg-nice" name="NICE" class="mono" type="number" inputmode="numeric" min="0" max="19" step="1" required aria-describedby="cfg-nice-hint cfg-nice-error">
+              <p id="cfg-nice-hint" class="field-hint">Whole number from 0 to 19.</p>
+              <p id="cfg-nice-error" class="field-error" role="alert" hidden></p>
+            </div>
+
+            <div class="button-row">
+              <button id="btn-config-save" type="submit" class="btn btn-primary" disabled>Save configuration</button>
+              <button id="btn-config-reset" type="button" class="btn" disabled>Reset</button>
+              <button id="btn-config-reload" type="button" class="btn">Reload</button>
+            </div>
+          </form>
+
+          <div id="config-feedback" class="notice" role="status" aria-live="polite" hidden></div>
+        </section>
+
+        <section class="section" aria-labelledby="shot-heading">
+          <div class="section-head">
+            <h2 id="shot-heading">Guest screenshot</h2>
+            <span id="shot-meta" class="meta">No capture yet</span>
+          </div>
+          <p class="lead">Captured on demand only. Select Capture screenshot to fetch one PNG frame from the guest display.</p>
+
+          <div class="button-row">
+            <button id="btn-shot-capture" type="button" class="btn btn-primary">Capture screenshot</button>
+            <button id="btn-shot-download" type="button" class="btn" hidden>Download PNG</button>
+            <button id="btn-shot-clear" type="button" class="btn" hidden>Clear</button>
+          </div>
+
+          <p id="shot-error" class="field-error" role="alert" hidden></p>
+
+          <div id="shot-frame" class="shot-frame" hidden>
+            <canvas id="shot-canvas" class="shot-media" role="img" aria-label="Guest VM screenshot" hidden></canvas>
+            <img id="shot-img" class="shot-media" alt="Guest VM screenshot" hidden>
+          </div>
+        </section>
+      </div>
+
+      <section class="section" aria-labelledby="logs-heading">
+        <div class="section-head">
+          <h2 id="logs-heading">Recent guest events</h2>
+          <span id="logs-meta" class="meta">Not loaded</span>
+        </div>
+
+        <div class="logs-toolbar">
+          <label for="logs-filter" class="sr-only">Filter guest events</label>
+          <input id="logs-filter" type="search" placeholder="Filter events..." autocomplete="off" spellcheck="false">
+          <button id="btn-logs-refresh" type="button" class="btn">Refresh logs</button>
+          <button id="btn-logs-clear-filter" type="button" class="btn" hidden>Clear filter</button>
+        </div>
+
+        <p id="logs-error" class="field-error" role="alert" hidden></p>
+
+        <div id="logs-viewport" class="logs-viewport" tabindex="0" role="region" aria-label="Recent guest events output">
+          <pre id="logs-output" class="logs-output">Loading events...</pre>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <dialog id="confirm-dialog" class="dialog" aria-labelledby="confirm-title" aria-describedby="confirm-body">
+    <div class="dialog-inner">
+      <h2 id="confirm-title">Confirm action</h2>
+      <p id="confirm-body" class="lead"></p>
+      <pre id="confirm-details" class="confirm-details" hidden></pre>
+      <div class="dialog-actions">
+        <button id="btn-confirm-cancel" type="button" class="btn">Cancel</button>
+        <button id="btn-confirm-ok" type="button" class="btn btn-primary">Confirm</button>
+      </div>
+    </div>
+  </dialog>
+</body>
+</html>

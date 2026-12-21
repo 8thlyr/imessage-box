@@ -1,4 +1,7 @@
 # Everything per-box: disks, passwords, Mac identity, logs, screenshots
 /state/
 /box.conf
+# Local exports contain secrets, even when encrypted.
+*.tar.age
+/pairing.png
 __pycache__/
