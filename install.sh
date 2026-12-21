@@ -25,9 +25,11 @@ while (( $# )); do
     --no-service) SERVICE=0 ;;
     --lean) LEAN_FLAG=1 ;;
     --bind)
-      (( $# >= 2 )) || die "--bind requires a value (tailscale, lan, loopback, or an IP)"
+      (( $# >= 2 )) && [[ -n "$2" ]] || die "--bind requires a value (tailscale, lan, loopback, or an IP)"
       BIND_SPEC="$2"; shift ;;
-    --bind=*) BIND_SPEC="${1#--bind=}" ;;
+    --bind=*)
+      BIND_SPEC="${1#--bind=}"
+      [[ -n "$BIND_SPEC" ]] || die "--bind requires a value (tailscale, lan, loopback, or an IP)" ;;
     --private-api) PAPI_FLAG=1 ;;
     --no-private-api) PAPI_FLAG=0 ;;
     -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
@@ -64,19 +66,25 @@ fi
 
 save_conf_updates() {
   (( ${#CONF_UPDATES[@]} )) || return 0
-  local tmp key val
+  local tmp kv key line
+  local -A updates=()
+  mkdir -p "$(dirname "$BOX_CONF")"
   tmp="$(mktemp "${BOX_CONF}.XXXXXX")"
-  if [[ -f "$BOX_CONF" ]]; then cp "$BOX_CONF" "$tmp"; fi
-  for kv in "${CONF_UPDATES[@]}"; do
-    key="${kv%%=*}"
-    val="${kv#*=}"
-    if grep -qE "^[[:space:]]*${key}=" "$tmp" 2>/dev/null; then
-      sed -i "s|^[[:space:]]*${key}=.*|${key}=${val}|" "$tmp"
-    else
-      printf '%s=%s\n' "$key" "$val" >> "$tmp"
+  for kv in "${CONF_UPDATES[@]}"; do updates["${kv%%=*}"]="${kv#*=}"; done
+  # Preserve unrelated lines (including a final unterminated one). Write
+  # updated values as shell literals, once, after removing old assignments.
+  {
+    if [[ -f "$BOX_CONF" ]]; then
+      while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([a-zA-Z_][a-zA-Z_0-9]*)= ]]; then
+          key="${BASH_REMATCH[2]}"
+          [[ ! -v "updates[$key]" ]] || continue
+        fi
+        printf '%s\n' "$line"
+      done < "$BOX_CONF"
     fi
-  done
-  chmod 644 "$tmp"
+    for kv in "${CONF_UPDATES[@]}"; do printf '%s=%q\n' "${kv%%=*}" "${kv#*=}"; done
+  } > "$tmp"
   mv -f "$tmp" "$BOX_CONF"
   log "saved CLI options to $BOX_CONF (${CONF_UPDATES[*]})"
 }
@@ -97,7 +105,7 @@ fi
 SUDO=sudo
 [[ $EUID -eq 0 ]] && SUDO=""
 GB=$((1024 * 1024 * 1024))
-DISK_BYTES=$((DISK_GB * GB))
+DISK_BYTES=0
 
 # ------------------------------------------------------------------ host checks
 detect_pm() {
@@ -134,8 +142,9 @@ preflight() {
   if [[ "$BIND_SPEC" == lan ]]; then
     warn "BIND_ADDR=$BIND_ADDR (LAN): keep port $BB_PORT firewalled from the public internet"
   fi
-  flags="$(grep -m1 '^flags' "${sysroot}/proc/cpuinfo")"
-  cpu="$(grep -m1 'model name' "${sysroot}/proc/cpuinfo" | cut -d: -f2- | sed 's/^ *//')"
+  flags="$(grep -m1 '^flags' "${sysroot}/proc/cpuinfo" 2>/dev/null || true)"
+  cpu="$(awk -F: '/^model name/{sub(/^[[:space:]]+/, "", $2); print $2; exit}' "${sysroot}/proc/cpuinfo" 2>/dev/null || true)"
+  [[ -n "$cpu" ]] || cpu="unknown"
   virt="$(systemd-detect-virt 2>/dev/null || true)"
   [[ "$virt" == none ]] && virt=""
   virt_container="$(systemd-detect-virt --container 2>/dev/null || true)"
@@ -146,7 +155,15 @@ preflight() {
     esac
   fi
   pm="$(detect_pm)"
-  log "CPU: $cpu; distro: $(. /etc/os-release; echo "${PRETTY_NAME:-?}"); package manager: $pm"
+  local distro="?"
+  if [[ -r "${sysroot}/etc/os-release" ]]; then
+    # shellcheck source=/dev/null
+    distro="$(. "${sysroot}/etc/os-release"; echo "${PRETTY_NAME:-?}")"
+  elif [[ -r /etc/os-release ]]; then
+    # shellcheck source=/dev/null
+    distro="$(. /etc/os-release; echo "${PRETTY_NAME:-?}")"
+  fi
+  log "CPU: $cpu; distro: $distro; package manager: $pm"
   if [[ -n "$virt_container" ]]; then
     if [[ "$virt_container" == lxc || "$virt_container" == lxc-libvirt ]]; then
       die "this machine is an LXC container ($virt_container), not a full VM. imessage-box needs a Linux QEMU/KVM VM (for example a Debian VM on Proxmox VE with 'cpu: host' and nested KVM enabled; see ./proxmox.sh guide and docs/proxmox.md)."
@@ -211,19 +228,24 @@ preflight() {
     fi
   fi
   if have qemu-system-x86_64; then
-    devs="$(qemu-system-x86_64 -device help 2>/dev/null)"
-    if ! grep -q '"isa-applesmc"' <<<"$devs"; then
-      warn "installed qemu has no isa-applesmc device (RHEL/CentOS qemu-kvm strips it; use upstream or Fedora/Debian/Arch qemu)"; fail=1
-    fi
-    if ! grep -q '"vmware-svga"' <<<"$devs"; then
-      warn "installed qemu has no vmware-svga device"; fail=1
-    fi
-    if [[ "$DISK_BUS" == nvme ]] && ! grep -q '"nvme"' <<<"$devs"; then
-      warn "installed qemu has no nvme device (set DISK_BUS=sata in box.conf)"; fail=1
+    if ! devs="$(qemu-system-x86_64 -device help 2>/dev/null)"; then
+      warn "qemu-system-x86_64 failed to run ('qemu-system-x86_64 -device help')"; fail=1
+    else
+      if ! grep -q '"isa-applesmc"' <<<"$devs"; then
+        warn "installed qemu has no isa-applesmc device (RHEL/CentOS qemu-kvm strips it; use upstream or Fedora/Debian/Arch qemu)"; fail=1
+      fi
+      if ! grep -q '"vmware-svga"' <<<"$devs"; then
+        warn "installed qemu has no vmware-svga device"; fail=1
+      fi
+      if [[ "$DISK_BUS" == nvme ]] && ! grep -q '"nvme"' <<<"$devs"; then
+        warn "installed qemu has no nvme device (set DISK_BUS=sata in box.conf)"; fail=1
+      fi
     fi
   fi
-  avail_mb=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
-  if (( avail_mb < RAM_MB + 512 )); then
+  local meminfo="/proc/meminfo"
+  [[ -r "${sysroot}/proc/meminfo" ]] && meminfo="${sysroot}/proc/meminfo"
+  avail_mb="$(awk '/MemAvailable/{print int($2/1024)}' "$meminfo" 2>/dev/null || true)"
+  if [[ -n "$avail_mb" ]] && (( avail_mb < RAM_MB + 512 )); then
     warn "only ${avail_mb} MB RAM available; the VM wants $RAM_MB MB (+ ~512 MB qemu overhead). Free RAM or set RAM_MB=3072 in box.conf (works with TRIM_GUEST=1)"; fail=1
   fi
   check_dir="$STATE_DIR"
@@ -261,6 +283,7 @@ preflight() {
       p="${entry#*:}"
       addr="${p%:*}"
       port="${p##*:}"
+      [[ "$port" =~ ^[0-9]+$ ]] || continue
       if ! port_free "$addr" "$port"; then
         warn "port $addr:$port is already in use (check 'ss -ltnp \"sport = :$port\"' or set $var in box.conf)"; fail=1
       fi
@@ -280,9 +303,24 @@ preflight() {
       fi
     fi
   fi
-  (( VNC_PORT >= 5900 && VNC_PORT <= 5999 )) || { warn "VNC_PORT must be 5900-5999 (got $VNC_PORT)"; fail=1; }
-  (( CPUS >= 1 )) || { warn "CPUS must be >= 1 (got $CPUS)"; fail=1; }
-  (( RAM_MB >= 2048 )) || { warn "RAM_MB must be >= 2048 (got $RAM_MB)"; fail=1; }
+  if [[ ! "$VNC_PORT" =~ ^59[0-9]{2}$ ]]; then
+    warn "VNC_PORT must be 5900-5999 (got $VNC_PORT)"; fail=1
+  fi
+  for p in "BB_PORT:$BB_PORT" "SSH_PORT:$SSH_PORT" "PROV_PORT:$PROV_PORT"; do
+    local pvar="${p%%:*}" pval="${p#*:}"
+    if [[ ! "$pval" =~ ^[1-9][0-9]{0,4}$ ]] || (( pval > 65535 )); then
+      warn "$pvar must be 1-65535 (got $pval)"; fail=1
+    fi
+  done
+  if (( CPUS < 1 )); then
+    warn "CPUS must be >= 1 (got $CPUS)"; fail=1
+  fi
+  if (( RAM_MB < 2048 )); then
+    warn "RAM_MB must be >= 2048 (got $RAM_MB)"; fail=1
+  fi
+  if [[ ! "$DISK_GB" =~ ^[1-9][0-9]*$ ]]; then
+    warn "DISK_GB must be a positive integer in GiB (got $DISK_GB)"; fail=1
+  fi
   [[ "$DISK_BUS" == sata || "$DISK_BUS" == nvme ]] || { warn "DISK_BUS must be sata or nvme (got $DISK_BUS)"; fail=1; }
   [[ "$VNC_MODE" == ondemand || "$VNC_MODE" == always ]] || { warn "VNC_MODE must be ondemand or always (got $VNC_MODE)"; fail=1; }
   [[ "$SIP" == off || "$SIP" == on ]] || { warn "SIP must be off or on (got $SIP)"; fail=1; }
@@ -801,9 +839,19 @@ smoke_test() {
 }
 
 # ------------------------------------------------------------------ main
-[[ -n "$GUEST_TZ" ]] || GUEST_TZ="$( (timedatectl show -p Timezone --value 2>/dev/null || readlink /etc/localtime | sed 's|.*/zoneinfo/||') | head -1)"
+if [[ -z "$GUEST_TZ" ]]; then
+  GUEST_TZ="$(timedatectl show -p Timezone --value 2>/dev/null || true)"
+  if [[ -z "$GUEST_TZ" && -L /etc/localtime ]]; then
+    GUEST_TZ="$(readlink /etc/localtime 2>/dev/null | sed 's|.*/zoneinfo/||' || true)"
+  fi
+  if [[ -z "$GUEST_TZ" && -r /etc/timezone ]]; then
+    GUEST_TZ="$(head -1 /etc/timezone 2>/dev/null | tr -d '[:space:]' || true)"
+  fi
+  GUEST_TZ="${GUEST_TZ%%$'\n'*}"
+fi
 preflight
 [[ "$MODE" == check ]] && exit 0
+[[ "$DISK_GB" =~ ^[1-9][0-9]*$ ]] && DISK_BYTES=$((DISK_GB * GB))
 [[ "$DRY_RUN" == 1 ]] || save_conf_updates
 deps
 kvm_tuning

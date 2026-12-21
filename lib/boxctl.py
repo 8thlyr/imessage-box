@@ -40,17 +40,25 @@ import zlib
 class QMP:
     def __init__(self, path, timeout=30):
         self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.s.settimeout(timeout)
-        self.s.connect(path)
-        self.f = self.s.makefile("rwb")
-        self._read()  # greeting
-        self.cmd({"execute": "qmp_capabilities"})
+        self.f = None
+        try:
+            self.s.settimeout(timeout)
+            self.s.connect(path)
+            self.f = self.s.makefile("rwb")
+            self._read()  # greeting
+            self.run("qmp_capabilities")
+        except BaseException:
+            self.close()
+            raise
 
     def _read(self):
         line = self.f.readline()
         if not line:
             raise EOFError("qmp closed")
-        return json.loads(line)
+        response = json.loads(line)
+        if not isinstance(response, dict):
+            raise ValueError("invalid QMP response")
+        return response
 
     def __enter__(self):
         return self
@@ -62,6 +70,8 @@ class QMP:
         # makefile() keeps the fd open after socket.close(); QEMU serves one client per socket,
         # so a half-closed connection blocks every later one.
         for x in (self.f, self.s):
+            if x is None:
+                continue
             try:
                 x.close()
             except OSError:

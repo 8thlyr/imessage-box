@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Regression tests guarding against failures seen in real imessage-box installs."""
 import glob
+import fcntl
 import http.server
 import json
 import os
@@ -455,7 +456,7 @@ if bind_addr_assigned 10.1.1.1; then exit 1; fi
 
     def test_vm_apply_config_dry_run_renders_unit(self):
         with tempfile.TemporaryDirectory() as d:
-            conf = os.path.join(d, "box.conf")
+            conf = os.path.join(d, "box 100%.conf")
             with open(conf, "w") as f:
                 f.write("RAM_MB=3072\nMEM_HIGH_MB=3584\nMEM_MAX_MB=4096\nCPU_QUOTA=150%\n")
             res = subprocess.run(
@@ -468,7 +469,21 @@ if bind_addr_assigned 10.1.1.1; then exit 1; fi
             self.assertIn("MemoryHigh=3584M", res.stdout)
             self.assertIn("MemoryMax=4096M", res.stdout)
             self.assertIn("CPUQuota=150%", res.stdout)
-            self.assertIn(f"Environment=BOX_CONF={conf}", res.stdout)
+            self.assertIn(f'Environment="BOX_CONF={conf.replace("%", "%%")}"', res.stdout)
+
+    def test_many_listeners_and_scoped_address(self):
+        script = r"""
+set -euo pipefail
+. ./lib/common.sh
+ss() {
+    echo 'LISTEN 0 128 100.64.0.1%tailscale0:1234 0.0.0.0:*'
+    awk 'BEGIN {for (i=1;i<=5000;i++) print "LISTEN 0 128 192.0.2.42:1234 0.0.0.0:*"}'
+}
+if port_free 100.64.0.1 1234 || port_free 0.0.0.0 1234; then exit 1; fi
+port_free 100.64.0.2 1234
+"""
+        subprocess.run(["bash", "-c", script], cwd=REPO, check=True,
+                       env={**os.environ, "BOX_CONF": os.devnull})
 
     def test_uninstall_help(self):
         res = subprocess.run(
@@ -807,6 +822,17 @@ if bind_addr_assigned 10.1.1.1; then exit 1; fi
                 "STATE_DIR": state_dir,
                 "VM_NAME": "imessage-box-compact-test",
             }
+
+            # Offline disk operations cannot overlap a backup or another startup.
+            with open(disk, "w") as f:
+                f.write("original-disk")
+            with open(os.path.join(state_dir, "install.lock"), "w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                res = subprocess.run([os.path.join(REPO, "vm.sh"), "compact"],
+                                     env=base_env, capture_output=True, text=True)
+                self.assertNotEqual(res.returncode, 0)
+                with open(disk) as f:
+                    self.assertEqual(f.read(), "original-disk")
 
             # 1 & 2: Failure during convert or check restarts the previously active service and deletes temp file.
             for fail_stage in ("convert", "check"):

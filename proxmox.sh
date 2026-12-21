@@ -21,8 +21,8 @@ usage() { sed -n '2,14p' "$0"; }
 
 validate_vmid() {
   local id="$1"
-  if [[ ! "$id" =~ ^[1-9][0-9]*$ ]] || (( id < 100 )); then
-    die "invalid VMID '$id' (expected integer >= 100)"
+  if [[ ! "$id" =~ ^[1-9][0-9]{2,8}$ ]]; then
+    die "invalid VMID '$id' (expected integer 100-999999999)"
   fi
 }
 
@@ -124,6 +124,7 @@ min_mem = int(sys.argv[2])
 
 kv = {}
 has_pending = False
+in_section = False
 for raw in cfg_text.splitlines():
     line = raw.strip()
     if not line or line.startswith("#"):
@@ -131,8 +132,9 @@ for raw in cfg_text.splitlines():
     if line.startswith("[") and line.endswith("]"):
         if line.upper() == "[PENDING]":
             has_pending = True
-        break
-    if ":" not in line:
+        in_section = True
+        continue
+    if in_section or ":" not in line:
         continue
     k, v = line.split(":", 1)
     kv[k.strip()] = v.strip()
@@ -144,6 +146,7 @@ def is_falsy(val):
     return val.lower() in ("0", "no", "false", "off")
 
 is_template = is_truthy(kv.get("template", ""))
+vm_lock = kv.get("lock", "")
 current_cpu = kv.get("cpu", "")
 current_kvm = kv.get("kvm", "")
 
@@ -219,6 +222,7 @@ if ("cores" in kv or "sockets" in kv) and (cores * sockets) < 2:
     advisories.append(f"VM has {cores * sockets} vCPU (recommend 2-4 vCPUs)")
 
 print(f"IS_TEMPLATE={1 if is_template else 0}")
+print(f"VM_LOCK={vm_lock}")
 print(f"CURRENT_CPU={current_cpu}")
 print(f"DESIRED_CPU={desired_cpu}")
 print(f"CPU_CHANGED={1 if cpu_changed else 0}")
@@ -246,6 +250,7 @@ inspect_vm_state() {
   [[ -n "$VM_STATUS" ]] || VM_STATUS="unknown"
 
   IS_TEMPLATE=0
+  VM_LOCK=""
   CURRENT_CPU=""
   DESIRED_CPU="host"
   CPU_CHANGED=0
@@ -258,6 +263,7 @@ inspect_vm_state() {
   while IFS= read -r line; do
     case "$line" in
       IS_TEMPLATE=*) IS_TEMPLATE="${line#*=}" ;;
+      VM_LOCK=*)     VM_LOCK="${line#*=}" ;;
       CURRENT_CPU=*) CURRENT_CPU="${line#*=}" ;;
       DESIRED_CPU=*) DESIRED_CPU="${line#*=}" ;;
       CPU_CHANGED=*) CPU_CHANGED="${line#*=}" ;;
@@ -278,6 +284,9 @@ format_qm_cmd() {
 print_vm_summary() {
   local vmid="$1" adv
   log "VM $vmid: status=$VM_STATUS, cpu=${CURRENT_CPU:-<default>}, kvm=${CURRENT_KVM:-<default:1>}"
+  if [[ -n "$VM_LOCK" ]]; then
+    warn "VM $vmid is currently locked (lock: $VM_LOCK); wait for the Proxmox task to finish before running apply"
+  fi
   for adv in "${VM_ADVISORIES[@]}"; do
     warn "VM $vmid: $adv"
   done
@@ -466,6 +475,9 @@ cmd_apply() {
   if [[ "$IS_TEMPLATE" == 1 ]]; then
     die "VM $vmid is a template (template: 1); clone it to a regular Linux VM first"
   fi
+  if [[ -n "$VM_LOCK" ]]; then
+    die "refusing to modify VM $vmid while locked (lock: $VM_LOCK). Wait for the Proxmox task to finish (or verify with 'qm config $vmid'), then re-run './proxmox.sh apply $vmid'."
+  fi
   if [[ "$VM_STATUS" != stopped ]]; then
     die "refusing to modify VM $vmid while status is '$VM_STATUS' (must be stopped). Stop it cleanly first (e.g. 'qm shutdown $vmid'), then re-run './proxmox.sh apply $vmid'. No automatic shutdown/reboot is performed."
   fi
@@ -480,6 +492,7 @@ cmd_apply() {
   # Re-verify status and config under lock.
   inspect_vm_state "$vmid"
   [[ "$IS_TEMPLATE" == 0 ]] || die "VM $vmid is now a template; aborting"
+  [[ -z "$VM_LOCK" ]] || die "VM $vmid is now locked (lock: $VM_LOCK); aborting"
   [[ "$VM_STATUS" == stopped ]] || die "VM $vmid status changed to '$VM_STATUS' before apply; aborting"
   if [[ "$CPU_CHANGED" == 0 && "$KVM_CHANGED" == 0 ]]; then
     ok "VM $vmid already has supported CPU passthrough/KVM settings; no changes needed"
@@ -519,9 +532,11 @@ while (( $# )); do
     -h|--help) usage; exit 0 ;;
     --dry-run) APPLY_DRY=1 ;;
     --vmid)
-      (( $# >= 2 )) || die "--vmid requires a numeric VM ID"
+      (( $# >= 2 )) && [[ -n "$2" ]] || die "--vmid requires a numeric VM ID"
       VMID="$2"; shift ;;
-    --vmid=*) VMID="${1#--vmid=}" ;;
+    --vmid=*)
+      VMID="${1#--vmid=}"
+      [[ -n "$VMID" ]] || die "--vmid requires a numeric VM ID" ;;
     --mode)
       (( $# >= 2 )) || die "--mode requires auto, host, or guest"
       MODE="$2"; shift ;;

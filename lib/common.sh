@@ -16,6 +16,15 @@ CACHE_DIR="${CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/imessage-box}"
 MACOS="${MACOS:-ventura}"            # recovery shortname for fetch-macOS-v2.py; only ventura is tested
 RAM_MB="${RAM_MB:-4096}"
 CPUS="${CPUS:-2}"
+# Check before deriving cgroup limits: malformed numbers otherwise abort Bash
+# arithmetic before preflight can tell the user which setting is wrong.
+for setting in CPUS RAM_MB; do
+  if [[ ! "${!setting}" =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
+    printf 'Invalid %s in %s: expected a decimal integer\n' "$setting" "$BOX_CONF" >&2
+    return 1
+  fi
+done
+unset setting
 # During install/recovery/firstboot, use more host CPUs (power of 2, capped at 8) and >= 4096 MB RAM
 # when the host has headroom, then drop back to CPUS/RAM_MB for steady-state run mode.
 _auto_install_cpus() {
@@ -121,7 +130,13 @@ unmark()  { rm -f "$PROGRESS/$1"; }
 
 # Address the host uses to reach the forwarded ports itself.
 local_addr() { if [[ "$BIND_ADDR" == 0.0.0.0 ]]; then echo 127.0.0.1; else echo "$BIND_ADDR"; fi; }
-server_url() { echo "${SERVER_URL:-http://$(local_addr):$BB_PORT}"; }
+local_url() {
+  local addr
+  addr="$(local_addr)"
+  [[ "$addr" != *:* ]] || addr="[$addr]"
+  printf 'http://%s:%s\n' "$addr" "$BB_PORT"
+}
+server_url() { echo "${SERVER_URL:-$(local_url)}"; }
 
 # resolve_bind_addr SPEC: map loopback|tailscale|lan or an IP to a host bind address.
 resolve_bind_addr() {
@@ -162,9 +177,31 @@ bind_addr_assigned() {
   '
 }
 
+abs_path() {
+  if [[ "$1" == /* ]]; then printf '%s\n' "$1"; else printf '%s\n' "$PWD/${1#./}"; fi
+}
+
+systemd_quote_env() {
+  local s="$1"
+  [[ "$s" != *$'\n'* ]] || die "systemd paths cannot contain newlines"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  printf '"%s"' "${s//%/%%}"
+}
+
+systemd_quote_exec() {
+  systemd_quote_env "${1//\$/\$\$}"
+}
+
 # render_systemd_unit: print the systemd unit body for the current config.
 render_systemd_unit() {
   local after="network-online.target" limits=""
+  # Systemd splits Exec* and Environment on whitespace and expands % specifiers.
+  local conf script state
+  conf="$(abs_path "$BOX_CONF")"
+  state="$(abs_path "$STATE_DIR")"
+  [[ "$conf$BOX_DIR$state" != *$'\n'* ]] || die "systemd paths cannot contain newlines"
+  script="$(systemd_quote_exec "$BOX_DIR/vm.sh")"
   systemctl cat tailscaled.service >/dev/null 2>&1 && after+=" tailscaled.service"
   [[ -n "$NICE" ]] && limits+=$'\n'"Nice=$NICE"
   [[ -n "$OOM_SCORE_ADJUST" ]] && limits+=$'\n'"OOMScoreAdjust=$OOM_SCORE_ADJUST"
@@ -183,10 +220,12 @@ After=$after
 Type=forking
 User=$(id -un)
 Group=$(id -gn)
-Environment=BOX_CONF=$BOX_CONF
-ExecStart=$BOX_DIR/vm.sh start
-ExecStop=$BOX_DIR/vm.sh stop 150
-PIDFile=$PIDFILE
+Environment=$(systemd_quote_env "BOX_CONF=$conf")
+Environment=$(systemd_quote_env "STATE_DIR=$state")
+Environment=$(systemd_quote_env "VM_NAME=$VM_NAME")
+ExecStart=$script start
+ExecStop=$script stop 150
+PIDFile=${state//%/%%}/vm/qemu.pid
 TimeoutStartSec=300
 TimeoutStopSec=200
 Restart=on-failure
@@ -202,8 +241,20 @@ EOF
 
 # port_free ADDR PORT: returns 0 if nothing is listening on ADDR:PORT (or wildcard on PORT).
 port_free() {
-  local esc="${1//./\\.}"
-  ! ss -Hltn "sport = :$2" 2>/dev/null | awk '{print $4}' | grep -qE "^(\[?${esc}\]?|0\.0\.0\.0|\*|\[::\]):$2$"
+  # Consume the entire listing under pipefail. Scoped listeners can have
+  # an interface suffix (e.g. 100.64.0.1%tailscale0:1234).
+  have ss || return 0
+  ss -Hltn "sport = :$2" 2>/dev/null | awk -v addr="$1" -v port="$2" '
+    {
+      host = $4
+      if (!sub(":" port "$", "", host)) next
+      gsub(/[][]/, "", host)
+      sub(/%.*/, "", host)
+      if (host == addr || host == "*" || host == "0.0.0.0" || host == "::" ||
+          addr == "0.0.0.0" || addr == "::") busy = 1
+    }
+    END { exit busy }
+  '
 }
 
 vm_pid() {
@@ -212,19 +263,25 @@ vm_pid() {
   pid="$(cat "$PIDFILE" 2>/dev/null)" || return 1
   [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null || return 1
   # Only ever treat our own qemu as "the VM".
-  tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q -- "-name $VM_NAME " || return 1
+  tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -F -- "-name $VM_NAME " >/dev/null || return 1
   echo "$pid"
 }
 vm_running() { vm_pid >/dev/null; }
 
 # bb_api PATH: call the BlueBubbles REST API with the stored password (never on the command line).
 bb_api() {
-  curl -fsS -m 10 -G "http://$(local_addr):$BB_PORT/api/v1/${1:-ping}" \
+  curl -fsS -m 10 -G "$(local_url)/api/v1/${1:-ping}" \
     --data-urlencode "password@$SECRETS/bluebubbles-password"
 }
 
+# OpenSSH parses -o arguments a second time, including % expansions in file names.
+guest_known_hosts="${SECRETS//%/%%}/guest_known_hosts"
+if [[ "$guest_known_hosts" == *[[:space:]\"\\]* ]]; then
+  guest_known_hosts="${guest_known_hosts//\\/\\\\}"
+  guest_known_hosts="\"${guest_known_hosts//\"/\\\"}\""
+fi
 GSSH=(ssh -i "$SECRETS/guest_ssh_ed25519" -p "$SSH_PORT" -o IdentitiesOnly=yes
-  -o UserKnownHostsFile="$SECRETS/guest_known_hosts" -o StrictHostKeyChecking=accept-new
+  -o UserKnownHostsFile="$guest_known_hosts" -o StrictHostKeyChecking=accept-new
   -o ConnectTimeout=10 -o BatchMode=yes -o LogLevel=ERROR "$GUEST_USER@127.0.0.1")
 guest_ssh() { "${GSSH[@]}" "$@"; }
 

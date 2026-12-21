@@ -18,9 +18,10 @@ import urllib.parse
 from boxctl import QMP
 
 MAX_BB_BODY = 65536
-_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_ANSI_RE = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~])")
 _VERSION_RE = re.compile(r"^v?\d[0-9A-Za-z._+() -]{0,63}$")
 _UPTIME_RE = re.compile(r"^\d+(?:-\d{1,2})?(?::\d{2}){1,2}$")
+_INFO_KEYS = ("detected_imessage", "server_version", "os_version", "private_api", "helper_connected", "proxy_service")
 
 
 def sanitize_text(val):
@@ -60,6 +61,8 @@ def sample_live_cpu(pid, dt):
     def read_ticks():
         with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as f:
             rest = f.read().rsplit(")", 1)[1].split()
+        if rest[0] in ("Z", "X", "x"):
+            raise ProcessLookupError("process exited")
         return int(rest[11]) + int(rest[12])
 
     clk = os.sysconf("SC_CLK_TCK")
@@ -70,19 +73,23 @@ def sample_live_cpu(pid, dt):
     return round(val, 1), f"{val:.1f}"
 
 
+def stopped_vm():
+    return {
+        "running": False,
+        "pid": None,
+        "uptime": None,
+        "rss_mb": None,
+        "cpu_percent": None,
+        "cpu_sample": None,
+        "_cpu_display": None,
+        "_cpu_note": "",
+    }
+
+
 def probe_vm(pidfile, vm_name, fast, sample_s):
     pid = find_vm_pid(pidfile, vm_name)
     if pid is None:
-        return {
-            "running": False,
-            "pid": None,
-            "uptime": None,
-            "rss_mb": None,
-            "cpu_percent": None,
-            "cpu_sample": None,
-            "_cpu_display": None,
-            "_cpu_note": "",
-        }
+        return stopped_vm()
     try:
         ps = subprocess.run(
             ["ps", "-o", "etime=,rss=,%cpu=", "-p", str(pid)],
@@ -101,16 +108,7 @@ def probe_vm(pidfile, vm_name, fast, sample_s):
         if not math.isfinite(ps_cpu_val) or ps_cpu_val < 0.0:
             ps_cpu_val = None
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        return {
-            "running": False,
-            "pid": None,
-            "uptime": None,
-            "rss_mb": None,
-            "cpu_percent": None,
-            "cpu_sample": None,
-            "_cpu_display": None,
-            "_cpu_note": "",
-        }
+        return stopped_vm()
 
     cpu_val = ps_cpu_val
     cpu_display = ps_cpu_str
@@ -126,6 +124,8 @@ def probe_vm(pidfile, vm_name, fast, sample_s):
                 cpu_note = ""
         except (OSError, ValueError, IndexError):
             pass
+        if find_vm_pid(pidfile, vm_name) != pid:
+            return stopped_vm()
 
     safe_uptime = etime if _UPTIME_RE.match(etime) else None
     return {
@@ -199,17 +199,63 @@ def probe_service(vm_name):
     }
 
 
-def bb_get(host, port, endpoint, password, timeout=10):
+def _reject_json_constant(val):
+    raise ValueError(f"invalid JSON constant: {val}")
+
+
+def parse_bb_json(raw):
+    if not raw or not raw.strip():
+        return None
+    try:
+        payload = json.loads(raw.decode("utf-8", errors="strict"), parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    status = payload.get("status")
+    if status is not None:
+        if isinstance(status, bool) or not isinstance(status, int) or not (200 <= status < 300):
+            return None
+    return payload
+
+
+def bb_get(host, port, endpoint, password, deadline):
     conn = None
     try:
-        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        conn = http.client.HTTPConnection(host, port, timeout=remaining)
         query = urllib.parse.urlencode({"password": password})
         conn.request("GET", f"/api/v1/{endpoint}?{query}")
-        resp = conn.getresponse()
-        body = resp.read(MAX_BB_BODY + 1)
-        if not (200 <= resp.status < 300) or len(body) > MAX_BB_BODY:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             return None
-        return body
+        if conn.sock is not None:
+            conn.sock.settimeout(remaining)
+        resp = conn.getresponse()
+        if not (200 <= resp.status < 300):
+            return None
+        if resp.length is not None and resp.length > MAX_BB_BODY:
+            return None
+        chunks = []
+        total = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            if conn.sock is not None:
+                conn.sock.settimeout(remaining)
+            chunk = resp.read1(min(4096, MAX_BB_BODY + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > MAX_BB_BODY:
+                return None
+        if resp.length is not None and resp.length > 0:
+            return None
+        return b"".join(chunks)
     except (OSError, http.client.HTTPException, ValueError):
         return None
     finally:
@@ -220,7 +266,7 @@ def bb_get(host, port, endpoint, password, timeout=10):
                 pass
 
 
-def probe_bluebubbles(pw_path, host, port_str):
+def probe_bluebubbles(pw_path, host, port_str, timeout=5.0):
     base = {
         "installed": False,
         "reachable": False,
@@ -247,20 +293,17 @@ def probe_bluebubbles(pw_path, host, port_str):
     except (OSError, ValueError):
         return base
 
-    ping = bb_get(host, port, "ping", password)
-    if ping is None or b"pong" not in ping:
+    deadline = time.monotonic() + timeout
+    ping_raw = bb_get(host, port, "ping", password, deadline)
+    ping_payload = parse_bb_json(ping_raw)
+    if ping_payload is None or (ping_payload.get("message") != "pong" and ping_payload.get("data") != "pong"):
         return base
     base["reachable"] = True
 
-    info_raw = bb_get(host, port, "server/info", password)
-    if info_raw is None:
-        return base
-    try:
-        payload = json.loads(info_raw.decode("utf-8", errors="strict")) if info_raw.strip() else None
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        payload = None
+    info_raw = bb_get(host, port, "server/info", password, deadline)
+    payload = parse_bb_json(info_raw)
     d = payload.get("data") if isinstance(payload, dict) else None
-    if not isinstance(d, dict):
+    if not isinstance(d, dict) or not any(k in d for k in _INFO_KEYS):
         return base
 
     acct_raw = d.get("detected_imessage")
@@ -296,7 +339,7 @@ def probe_vnc(vm_running, qmp_sock):
                 "_service": sanitize_text(info.get("service", "?")),
             }
         return {"enabled": False, "_host": None, "_service": None}
-    except (OSError, EOFError, RuntimeError, ValueError):
+    except (OSError, EOFError, RuntimeError, ValueError, TypeError, KeyError):
         return {"enabled": None, "_host": None, "_service": None}
 
 
@@ -310,7 +353,7 @@ def compute_exit_code(vm, bb):
 
 def du_human(paths):
     try:
-        res = subprocess.run(["du", "-h", *paths], capture_output=True, text=True, timeout=5)
+        res = subprocess.run(["du", "-h", "--", *paths], capture_output=True, text=True, timeout=5)
         if res.returncode == 0:
             sizes = [line.split("\t", 1)[0].strip() for line in res.stdout.splitlines() if line.strip()]
             if len(sizes) == len(paths):
@@ -427,8 +470,17 @@ def main(argv):
         sample_s = max(0.0, float(env.get("STATUS_CPU_SAMPLE_S", "0.5")))
         if not math.isfinite(sample_s):
             sample_s = 0.5
+        sample_s = min(sample_s, 10.0)
     except ValueError:
         sample_s = 0.5
+
+    try:
+        bb_timeout_s = float(env.get("STATUS_BB_TIMEOUT_S", "5"))
+        if not math.isfinite(bb_timeout_s) or bb_timeout_s <= 0.0:
+            bb_timeout_s = 5.0
+        bb_timeout_s = min(bb_timeout_s, 30.0)
+    except ValueError:
+        bb_timeout_s = 5.0
 
     secrets = env["SECRETS"]
     cfg = {
@@ -450,7 +502,7 @@ def main(argv):
     vm = probe_vm(cfg["pidfile"], cfg["vm_name"], opts.fast, sample_s)
     disk = probe_disk(cfg["vmd"])
     svc = probe_service(cfg["vm_name"])
-    bb = probe_bluebubbles(cfg["bb_pw_path"], cfg["local_addr"], cfg["bb_port"])
+    bb = probe_bluebubbles(cfg["bb_pw_path"], cfg["local_addr"], cfg["bb_port"], timeout=bb_timeout_s)
     vnc = probe_vnc(vm["running"], cfg["qmp_sock"]) if (opts.as_json or bb["installed"]) else {"enabled": None}
     exit_code = compute_exit_code(vm, bb)
 

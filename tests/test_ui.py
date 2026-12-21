@@ -45,7 +45,8 @@ const mkEnv = (hash, fetchFn) => {
   const app = appMod.createConsoleApp({
     window: { setTimeout: (f) => f() }, document: doc, fetch: fetchFn, sessionStorage: ss, localStorage: mkStore(),
     location: { hash, pathname: "/", search: "" }, history: { replaceState: (_s, _t, u) => replaced.push(u) },
-    setInterval: () => 1, clearInterval() {}, createImageBitmap: async () => ({ width: 800, height: 600, close() {} }),
+    setInterval: () => 1, clearInterval() {}, AbortController,
+    createImageBitmap: async () => ({ width: 800, height: 600, close() {} }),
     URL: { createObjectURL: () => "blob:t", revokeObjectURL() {} }
   });
   return { app, els, ss, replaced };
@@ -106,6 +107,127 @@ const flush = () => new Promise((r) => setImmediate(r));
   assert.strictEqual(e2.ss.getItem("imessage_box_token"), null);
   assert.strictEqual(e2.els["auth-section"].hidden, false);
   e1.app.stopPolling();
+
+  // Regression 1: typing while POST /api/config is in flight does not lose the newer edit.
+  let resSave;
+  const e3 = mkEnv("#tok-3", (url, opts) => {
+    if (url === "/api/status") return Promise.resolve(jRes(ready));
+    if (url === "/api/logs") return Promise.resolve(jRes({ lines: [] }));
+    if (url === "/api/config" && opts.method === "GET") return Promise.resolve(jRes({ RAM_MB: 4096, CPUS: 2, NICE: 10 }));
+    if (url === "/api/config" && opts.method === "POST") return new Promise((r) => { resSave = r; });
+    return Promise.resolve(jRes({}, 404));
+  });
+  e3.app.init(); await flush();
+  e3.els["cfg-ram"].value = "6144"; e3.els["cfg-ram"].emit("input");
+  e3.app.requestSaveConfig(); e3.els["btn-confirm-ok"].emit("click");
+  e3.els["cfg-cpus"].value = "6"; e3.els["cfg-cpus"].emit("input");
+  resSave(jRes({ message: "Saved." })); await flush();
+  assert.strictEqual(e3.els["cfg-cpus"].value, "6");
+  assert.strictEqual(e3.app.state.configDirty, true);
+  assert.strictEqual(e3.els["btn-config-save"].disabled, false);
+  e3.app.stopPolling();
+
+  // Regression 2: stale slow GET /api/config resolving after POST /api/config does not overwrite saved config.
+  let resSlowReload, cfgGets = 0;
+  const e4 = mkEnv("#tok-4", (url, opts) => {
+    if (url === "/api/status") return Promise.resolve(jRes(ready));
+    if (url === "/api/logs") return Promise.resolve(jRes({ lines: [] }));
+    if (url === "/api/config" && opts.method === "GET") {
+      cfgGets += 1;
+      if (cfgGets === 1) return Promise.resolve(jRes({ RAM_MB: 4096, CPUS: 2, NICE: 10 }));
+      return new Promise((r) => { resSlowReload = r; });
+    }
+    if (url === "/api/config" && opts.method === "POST") return Promise.resolve(jRes({ message: "Saved." }));
+    return Promise.resolve(jRes({}, 404));
+  });
+  e4.app.init(); await flush();
+  const slowReloadP = e4.app.refreshConfig({ manual: true });
+  e4.els["cfg-ram"].value = "6144"; e4.els["cfg-ram"].emit("input");
+  e4.app.requestSaveConfig(); e4.els["btn-confirm-ok"].emit("click"); await flush();
+  resSlowReload(jRes({ RAM_MB: 4096, CPUS: 2, NICE: 10 }));
+  await slowReloadP; await flush();
+  assert.strictEqual(e4.els["cfg-ram"].value, "6144");
+  assert.strictEqual(e4.app.state.savedConfig.RAM_MB, 6144);
+  e4.app.stopPolling();
+
+  // Regression 3: reload when server matches edited input clears dirty state and gives accurate feedback.
+  let r3Gets = 0;
+  const e5 = mkEnv("#tok-5", (url, opts) => {
+    if (url === "/api/status") return Promise.resolve(jRes(ready));
+    if (url === "/api/logs") return Promise.resolve(jRes({ lines: [] }));
+    if (url === "/api/config" && opts.method === "GET") {
+      r3Gets += 1;
+      return Promise.resolve(jRes(r3Gets === 1 ? { RAM_MB: 4096, CPUS: 2, NICE: 10 } : { RAM_MB: 8192, CPUS: 2, NICE: 10 }));
+    }
+    return Promise.resolve(jRes({}, 404));
+  });
+  e5.app.init(); await flush();
+  e5.els["cfg-ram"].value = "8192"; e5.els["cfg-ram"].emit("input");
+  await e5.app.refreshConfig({ manual: true });
+  assert.strictEqual(e5.app.state.configDirty, false);
+  assert.strictEqual(e5.els["btn-config-reset"].disabled, true);
+  assert.ok(e5.els["config-feedback"].textContent.includes("match"));
+  e5.app.stopPolling();
+
+  // Regression 4: lock closes open confirm dialog, resets controls/DOM, and isolates re-unlocked session from stale ops & 401s.
+  let resOldRestart, resOldShot, resOld401, e6StatusCalls = 0;
+  const e6 = mkEnv("#tok-6a", (url, opts) => {
+    if (url === "/api/status") {
+      e6StatusCalls += 1;
+      if (e6StatusCalls === 1) return Promise.resolve(jRes(ready));
+      if (e6StatusCalls === 2) return new Promise((r) => { resOld401 = r; });
+      return Promise.resolve(jRes(ready));
+    }
+    if (url === "/api/logs") return Promise.resolve(jRes({ lines: ["boot ok"] }));
+    if (url === "/api/config" && opts.method === "GET") return Promise.resolve(jRes({ RAM_MB: 4096, CPUS: 2, NICE: 10 }));
+    if (url === "/api/restart") return new Promise((r) => { resOldRestart = r; });
+    if (url === "/api/shot") return new Promise((r) => { resOldShot = r; });
+    return Promise.resolve(jRes({}, 404));
+  });
+  e6.app.init(); await flush();
+  e6.els["logs-filter"].value = "boot";
+  e6.app.refreshStatus({ manual: true });
+  e6.app.requestRestartVm(); e6.els["btn-confirm-ok"].emit("click");
+  const oldShotP = e6.app.captureScreenshot();
+  e6.els["cfg-ram"].value = "6144"; e6.els["cfg-ram"].emit("input");
+  e6.app.requestSaveConfig();
+  assert.strictEqual(e6.els["confirm-dialog"].open, true);
+  e6.app.showAuthGate("");
+  assert.strictEqual(e6.els["confirm-dialog"].open, false);
+  assert.strictEqual(e6.els["logs-filter"].value, "");
+  assert.strictEqual(e6.els["val-vm-pid"].textContent, "-");
+  assert.strictEqual(e6.app.state.restarting, false);
+  assert.strictEqual(e6.app.state.capturingShot, false);
+  e6.els["token-input"].value = "tok-6b";
+  e6.els["auth-form"].emit("submit"); await flush();
+  assert.strictEqual(e6.els["btn-restart"].disabled, false);
+  assert.strictEqual(e6.els["btn-shot-capture"].disabled, false);
+  resOldRestart(jRes({ message: "Old restart leaked" }));
+  resOldShot({ ok: true, status: 200, headers: { get: () => "image/png" }, blob: async () => ({ size: 12 }) });
+  resOld401(jRes({ error: "unauthorized" }, 401));
+  await oldShotP; await flush();
+  assert.strictEqual(e6.els["auth-section"].hidden, true);
+  assert.strictEqual(e6.els["action-feedback"].textContent, "");
+  assert.strictEqual(e6.els["shot-canvas"].drawn, false);
+  e6.app.stopPolling();
+
+  // Regression 5: clearing screenshot while capture is in flight prevents stale capture from rendering.
+  let resCanceledShot;
+  const e7 = mkEnv("#tok-7", (url, opts) => {
+    if (url === "/api/status") return Promise.resolve(jRes(ready));
+    if (url === "/api/logs") return Promise.resolve(jRes({ lines: [] }));
+    if (url === "/api/config") return Promise.resolve(jRes({ RAM_MB: 4096, CPUS: 2, NICE: 10 }));
+    if (url === "/api/shot") return new Promise((r) => { resCanceledShot = r; });
+    return Promise.resolve(jRes({}, 404));
+  });
+  e7.app.init(); await flush();
+  const cShotP = e7.app.captureScreenshot();
+  e7.els["btn-shot-clear"].emit("click");
+  resCanceledShot({ ok: true, status: 200, headers: { get: () => "image/png" }, blob: async () => ({ size: 12 }) });
+  await cShotP; await flush();
+  assert.strictEqual(e7.els["shot-canvas"].drawn, false);
+  assert.strictEqual(e7.els["shot-frame"].hidden, true);
+  e7.app.stopPolling();
 })().catch((e) => { console.error(e); process.exit(1); });
 """
 class TestWebUI(unittest.TestCase):

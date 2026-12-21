@@ -15,7 +15,6 @@ FIX_VM = (
     '#!/usr/bin/env bash\n[ "$1" = "restart" ] || exit 2\n'
     '[ "${VM_FAIL_SUDO:-0}" = "1" ] && { echo "sudo: a terminal is required" >&2; exit 1; }\n'
     '[ -z "${SUDO_ASKPASS:-}" ] && [ -z "${DISPLAY:-}" ] || exit 3\n'
-    'for fd in /proc/$$/fd/*; do [ "$(readlink "$fd" 2>/dev/null)" = "$STATE_DIR/install.lock" ] && exit 4; done\n'
     'printf "restarted %s\\n" "$VM_NAME" > "$STATE_DIR/restart.marker"\n'
 )
 FIX_BOXCTL = '#!/usr/bin/env python3\nimport sys\nif sys.argv[1] == "shot": open(sys.argv[3], "wb").write(b"\\x89PNG\\r\\n\\x1a\\n\\x00\\x00\\x00\\rIHDR")\n'
@@ -119,11 +118,96 @@ class TestWebServer(unittest.TestCase):
             self.assertIn(kept, conf)
         self.assertEqual(self._req("POST", "/api/restart", body="{}")[0], 200)
         self.assertIn("test-imbox", pathlib.Path(self.state, "restart.marker").read_text())
+        with open(os.path.join(self.state, "install.lock"), "a") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_restart_sudo_failure_noninteractive(self):
         self._start({"VM_FAIL_SUDO": "1"})
         st, _, body = self._req("POST", "/api/restart", body="{}")
         self.assertEqual((st, "./vm.sh restart" in json.loads(body)["error"]), (503, True))
+
+    def test_timeout_kills_grandchild_process_group(self):
+        import importlib.util, signal, time
+        spec = importlib.util.spec_from_file_location("imbox_web_mod", os.path.join(REPO, "lib", "web.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        gpid_file = os.path.join(self.tmp.name, "grandchild.pid")
+        script = os.path.join(self.tmp.name, "hang.sh")
+        pathlib.Path(script).write_text(f"#!/usr/bin/env bash\nsleep 30 &\necho $! > {gpid_file}\nwait\n")
+        os.chmod(script, stat.S_IRWXU)
+        t0 = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            mod._run_process_group([script], dict(os.environ), timeout=0.5, text=True)
+        self.assertLess(time.monotonic() - t0, 4.0)
+        gpid = int(pathlib.Path(gpid_file).read_text().strip())
+        alive = True
+        for _ in range(20):
+            try:
+                os.kill(gpid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.05)
+        if alive:
+            os.kill(gpid, signal.SIGKILL)
+        self.assertFalse(alive, "grandchild process survived timeout")
+
+    def test_connection_cap_returns_503_json(self):
+        import concurrent.futures, importlib.util, threading, time
+        spec = importlib.util.spec_from_file_location("imbox_web_cap", os.path.join(REPO, "lib", "web.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        pathlib.Path(self.repo, "status.sh").write_text("#!/usr/bin/env bash\nsleep 0.6\n" + FIX_STATUS.split("\n", 1)[1])
+        os.chmod(os.path.join(self.repo, "status.sh"), stat.S_IRWXU)
+        orig_cap = mod.MAX_CONCURRENT_REQUESTS
+        mod.MAX_CONCURRENT_REQUESTS = 2
+        srv = mod.WebServer(0, self.repo, self.conf, self.state, "cap-vm", "tok_" + "a" * 32)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        try:
+            self.port, self.token = srv.server_port, srv.auth_token
+            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+                futs = [ex.submit(self._req, "GET", "/api/status") for _ in range(5)]
+                res = [f.result() for f in futs]
+            codes = [r[0] for r in res]
+            self.assertIn(200, codes)
+            self.assertIn(503, codes)
+            for st, hdrs, body in res:
+                self.assertIn(st, (200, 503))
+                if st == 503:
+                    self.assertEqual(hdrs.get("Retry-After"), "1")
+                    self.assertEqual(hdrs.get("Cache-Control"), "no-store")
+                    self.assertIn("busy", json.loads(body)["error"].lower())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=3)
+            mod.MAX_CONCURRENT_REQUESTS = orig_cap
+
+    def test_concurrent_polling_and_config_saves(self):
+        import concurrent.futures
+        self._start()
+        ops = [
+            ("GET", "/api/status", None),
+            ("GET", "/api/logs", None),
+            ("GET", "/api/config", None),
+            ("POST", "/api/shot", "{}"),
+            ("POST", "/api/config", json.dumps({"RAM_MB": 4096, "CPUS": 2, "NICE": 8})),
+            ("POST", "/api/config", json.dumps({"RAM_MB": 6144, "CPUS": 4, "NICE": 6})),
+        ] * 4
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            futs = [ex.submit(self._req, m, p, b) for m, p, b in ops]
+            results = [(ops[i][1], *futs[i].result()) for i in range(len(ops))]
+        for path, st, _, body in results:
+            if path == "/api/config":
+                self.assertIn(st, (200, 409))
+            else:
+                self.assertEqual(st, 200)
+            self.assertNotIn(self.token.encode(), body)
+        conf_text = pathlib.Path(self.conf).read_text()
+        self.assertIn("BIND_ADDR=100.64.0.1", conf_text)
+        final_cfg = json.loads(self._req("GET", "/api/config")[2])
+        self.assertIn(final_cfg["RAM_MB"], (4096, 6144))
 
 
 if __name__ == "__main__":

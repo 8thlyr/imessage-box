@@ -197,6 +197,10 @@ cat > "$KA" <<'EOF'
 #!/bin/bash
 PW="$HOME/Library/Application Support/imessage-box-bb.pw"
 MISS="/tmp/imessage-box-bb-miss"
+LOCK="$HOME/Library/Application Support/imessage-box-update/lock"
+updating() {
+  [ -f "$LOCK/pid" ] && kill -0 "$(cat "$LOCK/pid")" 2>/dev/null
+}
 [ -r "$PW" ] || exit 0
 if curl -fsS -m 5 -G http://127.0.0.1:1234/api/v1/ping --data-urlencode "password@$PW" 2>/dev/null | grep -q pong; then
   rm -f "$MISS"
@@ -207,8 +211,10 @@ n=$((n + 1))
 echo "$n" > "$MISS"
 if [ "$n" -ge 2 ]; then
   rm -f "$MISS"
+  updating && exit 0
   pkill -f BlueBubbles.app 2>/dev/null || true
   sleep 2
+  updating && exit 0
   /usr/bin/open -g -a /Applications/BlueBubbles.app
 fi
 EOF

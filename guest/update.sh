@@ -25,10 +25,13 @@ BACKUP_DIR="$UPDATE_BASE/backup"
 KEEPALIVE_LABEL="local.imessagebox.keepalive"
 KEEPALIVE_PLIST="${GUEST_KEEPALIVE_PLIST:-$HOME_DIR/Library/LaunchAgents/${KEEPALIVE_LABEL}.plist}"
 KEEPALIVE_MISS="${GUEST_KEEPALIVE_MISS:-/tmp/imessage-box-bb-miss}"
+KEEPALIVE_PAUSED_FILE="$UPDATE_BASE/keepalive.paused"
+RECLAIM_LOCK_DIR="$UPDATE_BASE/lock.reclaim"
 STOP_WAIT_S="${GUEST_STOP_WAIT_S:-1}"
 EXPECTED_BUNDLE_ID="com.BlueBubbles.BlueBubbles-Server"
 
 LOCK_HELD=0
+RECLAIM_HELD=0
 KEEPALIVE_PAUSED=0
 ACTIVE_STAGE=""
 
@@ -81,41 +84,86 @@ validate_stage_dir() {
   [ -d "$d" ] || die "stage directory does not exist: $d"
 }
 
-acquire_lock() {
-  ensure_update_base
+dir_is_stale() {
+  [ -d "$1" ] && find "$1" -maxdepth 0 -mmin +1 2>/dev/null | grep -q .
+}
+
+write_lock_pid() {
+  printf '%s\n' "$$" > "$1/pid.tmp"
+  mv -f "$1/pid.tmp" "$1/pid"
+}
+
+try_acquire_lock() {
   if mkdir "$LOCK_DIR" 2>/dev/null; then
-    printf '%s\n' "$$" > "$LOCK_DIR/pid"
+    write_lock_pid "$LOCK_DIR"
     LOCK_HELD=1
     return 0
   fi
-  if [ -f "$LOCK_DIR/pid" ]; then
-    local old_pid
-    old_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+  return 1
+}
+
+lock_is_stale() {
+  local d="$1" old_pid=""
+  [ -d "$d" ] || return 1
+  if [ -f "$d/pid" ]; then
+    old_pid="$(cat "$d/pid" 2>/dev/null || true)"
     case "$old_pid" in
-      ''|*[!0-9]*) ;;
+      ''|*[!0-9]*)
+        dir_is_stale "$d"
+        return $?
+        ;;
       *)
-        if ! kill -0 "$old_pid" 2>/dev/null; then
-          rm -rf "$LOCK_DIR"
-          if mkdir "$LOCK_DIR" 2>/dev/null; then
-            printf '%s\n' "$$" > "$LOCK_DIR/pid"
-            LOCK_HELD=1
-            return 0
-          fi
-        fi
+        ! kill -0 "$old_pid" 2>/dev/null
+        return $?
         ;;
     esac
   fi
+  dir_is_stale "$d"
+}
+
+acquire_lock() {
+  ensure_update_base
+  if try_acquire_lock; then
+    return 0
+  fi
+  # Serialize stale-lock reclamation so concurrent workers cannot delete a live lock.
+  if ! mkdir "$RECLAIM_LOCK_DIR" 2>/dev/null; then
+    if lock_is_stale "$RECLAIM_LOCK_DIR"; then
+      rm -rf "$RECLAIM_LOCK_DIR"
+      mkdir "$RECLAIM_LOCK_DIR" 2>/dev/null \
+        || die "another guest BlueBubbles update is already running (lock: $LOCK_DIR)"
+    else
+      die "another guest BlueBubbles update is already running (lock: $LOCK_DIR)"
+    fi
+  fi
+  RECLAIM_HELD=1
+  write_lock_pid "$RECLAIM_LOCK_DIR"
+
+  local got=0
+  if lock_is_stale "$LOCK_DIR"; then
+    rm -rf "$LOCK_DIR"
+    if try_acquire_lock; then
+      got=1
+    fi
+  fi
+  rm -rf "$RECLAIM_LOCK_DIR"
+  RECLAIM_HELD=0
+  [ "$got" -eq 1 ] && return 0
   die "another guest BlueBubbles update is already running (lock: $LOCK_DIR)"
 }
 
 resume_keepalive() {
-  if [ "$KEEPALIVE_PAUSED" -eq 1 ]; then
+  if [ "$KEEPALIVE_PAUSED" -eq 1 ] || { [ "$LOCK_HELD" -eq 1 ] && [ -f "$KEEPALIVE_PAUSED_FILE" ]; }; then
     KEEPALIVE_PAUSED=0
     local uid_n
     uid_n="$(id -u)"
     if [ -f "$KEEPALIVE_PLIST" ]; then
-      launchctl bootstrap "gui/$uid_n" "$KEEPALIVE_PLIST" >/dev/null 2>&1 \
-        || launchctl load "$KEEPALIVE_PLIST" >/dev/null 2>&1 || true
+      if launchctl bootstrap "gui/$uid_n" "$KEEPALIVE_PLIST" >/dev/null 2>&1 \
+        || launchctl load "$KEEPALIVE_PLIST" >/dev/null 2>&1; then
+        rm -f "$KEEPALIVE_PAUSED_FILE"
+      fi
+    else
+      rm -f "$KEEPALIVE_PAUSED_FILE"
     fi
   fi
 }
@@ -127,6 +175,10 @@ pause_keepalive() {
   if launchctl print "gui/$uid_n/$KEEPALIVE_LABEL" >/dev/null 2>&1; then
     launchctl bootout "gui/$uid_n" "$KEEPALIVE_PLIST" >/dev/null 2>&1 \
       || launchctl unload "$KEEPALIVE_PLIST" >/dev/null 2>&1 || die "could not pause guest keepalive"
+    : > "$KEEPALIVE_PAUSED_FILE"
+    chmod 600 "$KEEPALIVE_PAUSED_FILE" 2>/dev/null || true
+    KEEPALIVE_PAUSED=1
+  elif [ -f "$KEEPALIVE_PAUSED_FILE" ]; then
     KEEPALIVE_PAUSED=1
   fi
 }
@@ -136,21 +188,51 @@ cleanup() {
   if [ -n "$ACTIVE_STAGE" ] && [ -d "$ACTIVE_STAGE" ]; then
     rm -rf "$ACTIVE_STAGE"
   fi
+  if [ "$RECLAIM_HELD" -eq 1 ]; then
+    rm -rf "$RECLAIM_LOCK_DIR"
+    RECLAIM_HELD=0
+  fi
   if [ "$LOCK_HELD" -eq 1 ]; then
     rm -rf "$LOCK_DIR"
     LOCK_HELD=0
   fi
 }
+on_signal() {
+  exit "$((128 + $1))"
+}
 trap cleanup EXIT
+trap 'on_signal 2' INT
+trap 'on_signal 15' TERM
+trap 'on_signal 1' HUP
 
 move_bundle() {
-  local src="$1" dst="$2"
-  rm -rf "$dst"
-  if mv "$src" "$dst" 2>/dev/null; then
+  local src="$1" dst="$2" dst_tmp
+  if [ ! -e "$dst" ] && mv "$src" "$dst" 2>/dev/null; then
     return 0
   fi
-  ditto "$src" "$dst" || return 1
-  rm -rf "$src"
+  dst_tmp="${dst}.tmp.$$"
+  rm -rf "$dst_tmp"
+  if mv "$src" "$dst_tmp" 2>/dev/null; then
+    :
+  elif ditto "$src" "$dst_tmp"; then
+    rm -rf "$src"
+  else
+    rm -rf "$dst_tmp"
+    return 1
+  fi
+  rm -rf "$dst"
+  mv "$dst_tmp" "$dst"
+}
+
+restore_db_from_file() {
+  local src="$1" db_tmp="${BB_DB}.restore.$$"
+  [ -f "$src" ] && [ -d "$BB_DATA_DIR" ] || return 0
+  rm -f "$db_tmp"
+  if ! cp -p "$src" "$db_tmp" || ! chmod 600 "$db_tmp" || ! mv -f "$db_tmp" "$BB_DB"; then
+    rm -f "$db_tmp"
+    return 1
+  fi
+  rm -f "$BB_DB-wal" "$BB_DB-shm"
 }
 
 app_running() {
@@ -322,52 +404,72 @@ cmd_apply() {
 
   local backup_new="$UPDATE_BASE/backup.new"
   local backup_prev="$UPDATE_BASE/backup.prev"
-  rm -rf "$backup_new" "$backup_prev"
+  local app_prev="${APP}.prev.$$"
+  rm -rf "$backup_new" "$backup_prev" "$app_prev"
   mkdir -p "$backup_new"
   chmod 700 "$backup_new"
 
   # Include committed pages still in the WAL. Finish the backup before replacing the app.
   if [ -f "$BB_DB" ]; then
-    (cd "$backup_new" && sqlite3 "$BB_DB" '.backup config.db') || die "could not back up config.db"
+    if ! (cd "$backup_new" && sqlite3 "$BB_DB" '.backup config.db'); then
+      rm -rf "$backup_new"
+      start_app || true
+      die "could not back up config.db"
+    fi
     chmod 600 "$backup_new/config.db"
   fi
-  ditto "$APP" "$backup_new/BlueBubbles.app" || die "could not back up $APP"
+  if ! ditto "$APP" "$backup_new/BlueBubbles.app"; then
+    rm -rf "$backup_new"
+    start_app || true
+    die "could not back up $APP"
+  fi
   printf 'BACKUP_VERSION=%s\n' "$old_ver" > "$backup_new/meta.env"
   chmod 600 "$backup_new/meta.env"
 
-  if [ -d "$BACKUP_DIR" ]; then
-    mv "$BACKUP_DIR" "$backup_prev"
+  if [ -d "$APP" ]; then
+    if ! mv "$APP" "$app_prev"; then
+      rm -rf "$backup_new"
+      start_app || true
+      die "could not move current $APP aside"
+    fi
   fi
-  mv "$backup_new" "$BACKUP_DIR"
 
   if ! move_bundle "$staged_app" "$APP"; then
     warn "failed to place new BlueBubbles.app; restoring previous version"
-    if [ -d "$BACKUP_DIR/BlueBubbles.app" ]; then
-      move_bundle "$BACKUP_DIR/BlueBubbles.app" "$APP" || true
+    rm -rf "$APP"
+    if [ -d "$app_prev" ]; then
+      mv "$app_prev" "$APP" || move_bundle "$backup_new/BlueBubbles.app" "$APP" || true
+    elif [ -d "$backup_new/BlueBubbles.app" ]; then
+      move_bundle "$backup_new/BlueBubbles.app" "$APP" || true
     fi
+    rm -rf "$backup_new" "$app_prev"
     start_app || true
     die "failed to move staged BlueBubbles.app into $APP"
   fi
 
-  rm -rf "$backup_prev"
   if [ -n "$old_req" ] && [ -n "$new_req" ] && [ "$old_req" != "$new_req" ]; then
     warn "BlueBubbles code signature requirement changed; verify macOS privacy permissions if needed"
   fi
 
   if ! start_app; then
     warn "failed to launch updated BlueBubbles.app; restoring previous version"
-    if [ -d "$BACKUP_DIR/BlueBubbles.app" ]; then
-      rm -rf "$APP"
-      move_bundle "$BACKUP_DIR/BlueBubbles.app" "$APP" || true
+    rm -rf "$APP"
+    if [ -d "$app_prev" ]; then
+      mv "$app_prev" "$APP" || move_bundle "$backup_new/BlueBubbles.app" "$APP" || true
+    elif [ -d "$backup_new/BlueBubbles.app" ]; then
+      move_bundle "$backup_new/BlueBubbles.app" "$APP" || true
     fi
-    if [ -f "$BACKUP_DIR/config.db" ] && [ -d "$BB_DATA_DIR" ]; then
-      rm -f "$BB_DB-wal" "$BB_DB-shm"
-      cp -p "$BACKUP_DIR/config.db" "$BB_DB" || true
-      chmod 600 "$BB_DB" || true
-    fi
+    restore_db_from_file "$backup_new/config.db" || true
+    rm -rf "$backup_new" "$app_prev"
     start_app || true
     die "failed to launch updated BlueBubbles.app"
   fi
+
+  if [ -d "$BACKUP_DIR" ]; then
+    mv "$BACKUP_DIR" "$backup_prev"
+  fi
+  mv "$backup_new" "$BACKUP_DIR"
+  rm -rf "$backup_prev" "$app_prev"
   resume_keepalive
   printf 'APPLIED_VERSION=%s\n' "$new_ver"
 }
@@ -376,36 +478,88 @@ cmd_rollback() {
   acquire_lock
   [ -d "$BACKUP_DIR/BlueBubbles.app" ] && [ -f "$BACKUP_DIR/BlueBubbles.app/Contents/Info.plist" ] \
     || die "no guest BlueBubbles backup available at $BACKUP_DIR"
+  [ -w "$APP_PARENT" ] || die "$APP_PARENT is not writable by $(id -un)"
+  if [ -e "$APP" ] && [ ! -w "$APP" ]; then
+    die "$APP is not writable by $(id -un)"
+  fi
 
-  local restored_ver rollback_tmp
+  local restored_ver rollback_tmp rollback_db db_tmp=""
   restored_ver="$(plist_read "$BACKUP_DIR/BlueBubbles.app/Contents/Info.plist" CFBundleShortVersionString)"
-  rollback_tmp="$UPDATE_BASE/rollback-prev.app"
-  rm -rf "$rollback_tmp"
+  rollback_tmp="${APP}.rollback.$$"
+  rollback_db="$UPDATE_BASE/rollback-prev.db"
+  rm -rf "$rollback_tmp" "$rollback_db"
 
   pause_keepalive
   stop_app
 
+  # Stage DB restore and snapshot current DB before touching the app or live DB.
+  if [ -f "$BACKUP_DIR/config.db" ] && [ -d "$BB_DATA_DIR" ]; then
+    if [ -f "$BB_DB" ]; then
+      if ! (cd "$UPDATE_BASE" && sqlite3 "$BB_DB" '.backup rollback-prev.db'); then
+        rm -f "$rollback_db"
+        start_app || true
+        die "could not back up current config.db before rollback"
+      fi
+      chmod 600 "$rollback_db"
+    fi
+    db_tmp="${BB_DB}.restore.$$"
+    rm -f "$db_tmp"
+    if ! cp -p "$BACKUP_DIR/config.db" "$db_tmp" || ! chmod 600 "$db_tmp"; then
+      rm -f "$db_tmp" "$rollback_db"
+      start_app || true
+      die "failed to stage backup config.db during rollback"
+    fi
+  fi
+
   if [ -d "$APP" ]; then
-    move_bundle "$APP" "$rollback_tmp" || die "failed to move current $APP aside during rollback"
+    if ! mv "$APP" "$rollback_tmp"; then
+      rm -f "$db_tmp" "$rollback_db"
+      start_app || true
+      die "failed to move current $APP aside during rollback"
+    fi
   fi
 
   if ! move_bundle "$BACKUP_DIR/BlueBubbles.app" "$APP"; then
     warn "failed to restore backup BlueBubbles.app; putting previous bundle back"
+    rm -rf "$APP"
     if [ -d "$rollback_tmp" ]; then
-      move_bundle "$rollback_tmp" "$APP" || true
+      mv "$rollback_tmp" "$APP" || move_bundle "$rollback_tmp" "$APP" || true
     fi
+    rm -f "$db_tmp" "$rollback_db"
     start_app || true
     die "failed to restore backup into $APP"
   fi
 
-  if [ -f "$BACKUP_DIR/config.db" ] && [ -d "$BB_DATA_DIR" ]; then
+  if [ -n "$db_tmp" ]; then
+    if ! mv -f "$db_tmp" "$BB_DB"; then
+      warn "failed to replace config.db during rollback; reverting bundle"
+      rm -f "$db_tmp"
+      move_bundle "$APP" "$BACKUP_DIR/BlueBubbles.app" || true
+      if [ -d "$rollback_tmp" ]; then
+        mv "$rollback_tmp" "$APP" || move_bundle "$rollback_tmp" "$APP" || true
+      fi
+      rm -f "$rollback_db"
+      start_app || true
+      die "failed to replace config.db during rollback"
+    fi
     rm -f "$BB_DB-wal" "$BB_DB-shm"
-    cp -p "$BACKUP_DIR/config.db" "$BB_DB"
-    chmod 600 "$BB_DB"
   fi
 
-  rm -rf "$rollback_tmp" "$BACKUP_DIR"
-  start_app || die "failed to launch restored BlueBubbles.app"
+  if ! start_app; then
+    warn "failed to launch restored BlueBubbles.app; reverting rollback"
+    move_bundle "$APP" "$BACKUP_DIR/BlueBubbles.app" || true
+    if [ -d "$rollback_tmp" ]; then
+      mv "$rollback_tmp" "$APP" || move_bundle "$rollback_tmp" "$APP" || true
+    fi
+    if [ -f "$rollback_db" ]; then
+      restore_db_from_file "$rollback_db" || true
+    fi
+    rm -f "$rollback_db"
+    start_app || true
+    die "failed to launch restored BlueBubbles.app"
+  fi
+
+  rm -rf "$rollback_tmp" "$BACKUP_DIR" "$rollback_db"
   resume_keepalive
   printf 'RESTORED_VERSION=%s\n' "$restored_ver"
 }

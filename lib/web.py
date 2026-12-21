@@ -131,10 +131,7 @@ class InstallerLock:
 
     def _cleanup(self):
         if self.fd is not None:
-            try:
-                fcntl.flock(self.fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
+            # Close rather than unlock: restart may still own the shared lock.
             try:
                 os.close(self.fd)
             except OSError:
@@ -348,22 +345,57 @@ def read_sanitized_logs(events_path, secrets_dir, auth_token):
     return [sanitize_log_line(ln, secret_values) for ln in lines]
 
 
-def read_effective_config(box_dir, env):
-    script = '. "$1/lib/common.sh" && printf "%s\\n%s\\n%s\\n" "$RAM_MB" "$CPUS" "$NICE"'
-    proc = subprocess.run(
-        ["bash", "-c", script, "_", box_dir],
+def _run_process_group(cmd, env, timeout, text=True, pass_fds=()):
+    proc = subprocess.Popen(
+        cmd,
         env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        close_fds=True,
+        pass_fds=pass_fds,
         start_new_session=True,
+        text=text,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        raise
+    return proc.returncode, stdout, stderr
+
+
+def read_effective_config(box_dir, env):
+    script = '. "$1/lib/common.sh" && printf "%s\\n%s\\n%s\\n" "$RAM_MB" "$CPUS" "$NICE"'
+    rc, stdout, _ = _run_process_group(
+        ["bash", "-c", script, "_", box_dir],
+        env=env,
         timeout=CONFIG_READ_TIMEOUT_S,
         text=True,
     )
-    if proc.returncode != 0:
+    if rc != 0:
         raise RuntimeError("config load failed")
-    parts = proc.stdout.splitlines()
+    parts = stdout.splitlines()
     if len(parts) != 3:
         raise RuntimeError("unexpected config output")
     return {
@@ -464,6 +496,21 @@ def atomic_update_config(box_conf, updates):
 class WebServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    _BUSY_BODY = b'{"error":"server busy, try again"}\n'
+    _BUSY_RESPONSE = (
+        b"HTTP/1.1 503 Service Unavailable\r\n"
+        b"Server: imessage-box\r\n"
+        b"Cache-Control: no-store\r\n"
+        b"Pragma: no-cache\r\n"
+        b"X-Content-Type-Options: nosniff\r\n"
+        b"X-Frame-Options: DENY\r\n"
+        b"Referrer-Policy: no-referrer\r\n"
+        b"Content-Security-Policy: " + CSP_HEADER.encode("ascii") + b"\r\n"
+        b"Retry-After: 1\r\n"
+        b"Content-Type: application/json; charset=utf-8\r\n"
+        b"Content-Length: " + str(len(_BUSY_BODY)).encode("ascii") + b"\r\n"
+        b"Connection: close\r\n\r\n" + _BUSY_BODY
+    )
 
     def __init__(self, port, box_dir, box_conf, state_dir, vm_name, token):
         self.box_dir = os.path.abspath(box_dir)
@@ -483,6 +530,11 @@ class WebServer(http.server.ThreadingHTTPServer):
 
     def process_request(self, request, client_address):
         if not self._conn_sem.acquire(blocking=False):
+            try:
+                request.settimeout(0.2)
+                request.sendall(self._BUSY_RESPONSE)
+            except OSError:
+                pass
             self.shutdown_request(request)
             return
         try:
@@ -651,14 +703,9 @@ class WebHandler(http.server.BaseHTTPRequestHandler):
     def _handle_status(self):
         status_sh = os.path.join(self.server.box_dir, "status.sh")
         try:
-            proc = subprocess.run(
+            rc, stdout, _ = _run_process_group(
                 [status_sh, "--json", "--fast"],
                 env=self._child_env(),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                close_fds=True,
-                start_new_session=True,
                 timeout=STATUS_TIMEOUT_S,
                 text=True,
             )
@@ -667,10 +714,10 @@ class WebHandler(http.server.BaseHTTPRequestHandler):
         except OSError:
             return self._send_json_error(502, "status check unavailable")
 
-        if proc.returncode not in (0, 1, 2):
+        if rc not in (0, 1, 2):
             return self._send_json_error(502, "status check failed")
         try:
-            parsed = json.loads(proc.stdout, parse_constant=_reject_json_constant)
+            parsed = json.loads(stdout, parse_constant=_reject_json_constant)
         except (json.JSONDecodeError, ValueError):
             return self._send_json_error(502, "invalid status output")
         clean = validate_status_payload(parsed)
@@ -722,39 +769,22 @@ class WebHandler(http.server.BaseHTTPRequestHandler):
 
         vm_sh = os.path.join(self.server.box_dir, "vm.sh")
         try:
-            with InstallerLock(self.server.state_dir, self.server.mutation_lock):
-                proc = subprocess.Popen(
-                    [vm_sh, "restart"],
-                    env=self._child_env(),
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    close_fds=True,
-                    start_new_session=True,
-                    text=True,
-                )
+            with InstallerLock(self.server.state_dir, self.server.mutation_lock) as lock:
                 try:
-                    _, stderr = proc.communicate(timeout=RESTART_TIMEOUT_S)
+                    rc, _, stderr = _run_process_group(
+                        [vm_sh, "restart"],
+                        env={**self._child_env(), "BOX_LOCK_FD": str(lock.fd)},
+                        timeout=RESTART_TIMEOUT_S,
+                        pass_fds=(lock.fd,),
+                    )
                 except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(proc.pid, signal.SIGTERM)
-                    except OSError:
-                        pass
-                    try:
-                        proc.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        try:
-                            os.killpg(proc.pid, signal.SIGKILL)
-                        except OSError:
-                            pass
-                        proc.wait()
                     return self._send_json_error(504, "VM restart timed out")
         except LockBusyError:
             return self._send_json_error(409, "another operation or installer is running")
         except OSError:
             return self._send_json_error(500, "failed to invoke VM restart")
 
-        if proc.returncode != 0:
+        if rc != 0:
             err_l = (stderr or "").lower()
             if "sudo" in err_l or "terminal" in err_l or "password" in err_l:
                 return self._send_json_error(
@@ -780,22 +810,18 @@ class WebHandler(http.server.BaseHTTPRequestHandler):
             with tempfile.TemporaryDirectory(prefix="imbox-shot-") as td:
                 out_png = os.path.join(td, "shot.png")
                 try:
-                    proc = subprocess.run(
+                    rc, _, _ = _run_process_group(
                         [sys.executable, boxctl_py, "shot", self.server.qmp_tool, out_png],
                         env=self._child_env(),
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        close_fds=True,
-                        start_new_session=True,
                         timeout=SHOT_TIMEOUT_S,
+                        text=False,
                     )
                 except subprocess.TimeoutExpired:
                     return self._send_json_error(504, "screenshot capture timed out")
                 except OSError:
                     return self._send_json_error(500, "screenshot capture failed")
 
-                if proc.returncode != 0:
+                if rc != 0:
                     return self._send_json_error(503, "screenshot unavailable (is the VM running?)")
                 try:
                     png = _read_regular_file(out_png, MAX_PNG_BYTES)

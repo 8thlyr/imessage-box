@@ -6,7 +6,19 @@
 #   ./pair.sh --output PATH      write a private (0600) QR PNG instead of terminal output
 #   ./pair.sh -h, --help         show this help
 set -euo pipefail
-. "$(dirname "$0")/lib/common.sh"
+
+SCRIPT_PATH="${BASH_SOURCE[0]}"
+if [[ -L "$SCRIPT_PATH" ]]; then SCRIPT_PATH="$(realpath "$SCRIPT_PATH")"; fi
+SCRIPT_DIR="$(dirname "$SCRIPT_PATH")"
+
+case "${1:-}" in
+  -h|--help)
+    sed -n '2,7p' "$SCRIPT_PATH"
+    exit 0 ;;
+esac
+
+# shellcheck source=lib/common.sh
+. "$SCRIPT_DIR/lib/common.sh"
 
 URL_SET=0
 URL_OVERRIDE=""
@@ -26,7 +38,7 @@ while (( $# )); do
     --output=*)
       OUTPUT_SET=1; OUTPUT_PATH="${1#--output=}" ;;
     -h|--help)
-      sed -n '2,7p' "$0"
+      sed -n '2,7p' "$SCRIPT_PATH"
       exit 0 ;;
     *)
       die "unknown option: $1 (see --help)" ;;
@@ -109,12 +121,14 @@ def validate_url(raw_url, box_conf):
         fail("server URL must start with http:// or https:// (got: %s)" % raw_url)
     if parsed.username is not None or parsed.password is not None:
         fail("server URL must not include embedded credentials")
-    if parsed.query or parsed.fragment:
+    if parsed.query or parsed.fragment or "?" in raw_url or "#" in raw_url:
         fail("server URL must not include a query string or fragment")
     try:
         port = parsed.port
     except ValueError:
         fail("server URL has an invalid port: %s" % raw_url)
+    if parsed.netloc.endswith(":"):
+        fail("server URL has an empty port: %s" % raw_url)
     if port is not None and not (1 <= port <= 65535):
         fail("server URL port must be between 1 and 65535: %s" % raw_url)
     host = parsed.hostname
@@ -139,6 +153,8 @@ def validate_url(raw_url, box_conf):
 
 
 def validate_output_path(output_path):
+    if output_path.endswith(os.sep) or (os.altsep and output_path.endswith(os.altsep)):
+        fail("output path must be a file, not a directory: %s" % output_path)
     if os.path.lexists(output_path):
         st = os.lstat(output_path)
         if stat.S_ISLNK(st.st_mode):
@@ -156,13 +172,21 @@ def validate_output_path(output_path):
 
 
 def read_password(pw_file):
-    if not os.path.exists(pw_file):
+    try:
+        st = os.stat(pw_file)
+    except FileNotFoundError:
         fail("BlueBubbles password not found at %s (run ./install.sh first)" % pw_file)
+    except OSError as exc:
+        fail("cannot read BlueBubbles password at %s: %s" % (pw_file, exc.strerror or exc))
+    if not stat.S_ISREG(st.st_mode):
+        fail("BlueBubbles password path is not a regular file: %s" % pw_file)
+    if st.st_size > 65536:
+        fail("BlueBubbles password file is unexpectedly large: %s" % pw_file)
     try:
         with open(pw_file, "r", encoding="utf-8") as fh:
             password = fh.read().rstrip("\r\n")
-    except OSError as exc:
-        fail("cannot read BlueBubbles password at %s: %s" % (pw_file, exc.strerror or exc))
+    except (OSError, UnicodeDecodeError) as exc:
+        fail("cannot read BlueBubbles password at %s: %s" % (pw_file, getattr(exc, "strerror", None) or exc))
     if not password:
         fail("BlueBubbles password file is empty: %s" % pw_file)
     return password
@@ -211,8 +235,9 @@ def main():
             fail("qrencode failed to generate PNG (exit %d)" % res.returncode)
 
         os.umask(0o077)
-        fd, tmp_path = tempfile.mkstemp(prefix=".pair-qr-", suffix=".tmp", dir=parent)
+        tmp_path = None
         try:
+            fd, tmp_path = tempfile.mkstemp(prefix=".pair-qr-", suffix=".tmp", dir=parent)
             os.fchmod(fd, 0o600)
             with os.fdopen(fd, "wb") as out:
                 out.write(res.stdout)
@@ -222,6 +247,8 @@ def main():
                 fail("refusing to write QR PNG through symlink: %s" % output_path)
             os.replace(tmp_path, output_path)
             tmp_path = None
+        except OSError as exc:
+            fail("cannot write QR PNG to %s: %s" % (output_path, exc.strerror or exc))
         finally:
             if tmp_path is not None:
                 try:

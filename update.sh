@@ -52,6 +52,16 @@ HOST_BEHIND=0
 API_VERSION=""
 API_PRIVATE_API=0
 API_HELPER_CONNECTED=0
+ACTIVE_TMP_PART=""
+ACTIVE_STAGE_DIR=""
+UNDO_HOST_PENDING=0
+UNDO_HOST_BRANCH=""
+UNDO_HOST_OLD_SHA=""
+UNDO_HOST_NEW_SHA=""
+GUEST_APPLY_STARTED=0
+GUEST_ROLLBACK_TARGET_VER=""
+ACTIVE_CHILD_PID=""
+IN_CLEANUP=0
 
 gssh() {
   guest_ssh "$@" 9>&-
@@ -60,6 +70,66 @@ gssh() {
 bb_api_safe() {
   bb_api "${1:-ping}" 9>&-
 }
+
+# Run a potentially slow command so SIGINT/SIGTERM interrupts wait immediately instead of blocking.
+run_interruptible() {
+  local rc=0
+  "$@" <&0 &
+  ACTIVE_CHILD_PID=$!
+  wait "$ACTIVE_CHILD_PID" || rc=$?
+  ACTIVE_CHILD_PID=""
+  return "$rc"
+}
+
+cleanup_on_exit() {
+  if [[ -n "$ACTIVE_TMP_PART" ]]; then
+    rm -f "$ACTIVE_TMP_PART" 2>/dev/null || true
+    ACTIVE_TMP_PART=""
+  fi
+}
+
+cleanup_on_signal() {
+  local sig="$1"
+  (( IN_CLEANUP )) && exit $((128 + sig))
+  IN_CLEANUP=1
+  trap '' INT TERM HUP
+  warn "interrupted (signal $sig); cleaning up"
+  if [[ -n "$ACTIVE_CHILD_PID" ]]; then
+    kill "$ACTIVE_CHILD_PID" 2>/dev/null || true
+    wait "$ACTIVE_CHILD_PID" 2>/dev/null || true
+    ACTIVE_CHILD_PID=""
+  fi
+  cleanup_on_exit
+  if [[ -n "$ACTIVE_STAGE_DIR" ]]; then
+    gssh "bash -s -- cleanup-stage $(printf '%q' "$ACTIVE_STAGE_DIR")" < "$GUEST_UPDATER" >/dev/null 2>&1 || true
+    ACTIVE_STAGE_DIR=""
+  fi
+  local guest_ok_for_host_undo=1
+  if (( GUEST_APPLY_STARTED )); then
+    GUEST_APPLY_STARTED=0
+    if probe_guest 2>/dev/null && [[ "$GUEST_APP_VERSION" == "$GUEST_ROLLBACK_TARGET_VER" && "$GUEST_BACKUP_EXISTS" == 1 ]]; then
+      warn "rolling back guest BlueBubbles after interruption"
+      if ! gssh 'bash -s -- rollback' < "$GUEST_UPDATER" >/dev/null 2>&1; then
+        warn "automatic guest rollback failed after interruption; host rollback skipped"
+        guest_ok_for_host_undo=0
+      fi
+    fi
+  fi
+  if (( UNDO_HOST_PENDING && guest_ok_for_host_undo )); then
+    UNDO_HOST_PENDING=0
+    warn "rolling back host scripts to ${UNDO_HOST_OLD_SHA:0:7}"
+    if git_rollback_nondestructive "$UNDO_HOST_BRANCH" "$UNDO_HOST_OLD_SHA" "$UNDO_HOST_NEW_SHA"; then
+      ok "host scripts restored to ${UNDO_HOST_OLD_SHA:0:7}"
+    else
+      warn "automatic host rollback failed; repo remains at ${UNDO_HOST_NEW_SHA:0:7}"
+    fi
+  fi
+  exit $((128 + sig))
+}
+trap cleanup_on_exit EXIT
+trap 'cleanup_on_signal 2' INT
+trap 'cleanup_on_signal 15' TERM
+trap 'cleanup_on_signal 1' HUP
 
 normalize_repo_url() {
   local u="$1"
@@ -112,10 +182,22 @@ check_git_clean_and_branch() {
 fetch_and_check_host() {
   check_git_clean_and_branch "$UPDATE_BRANCH"
   check_origin_url
-  GIT_TERMINAL_PROMPT=0 git -C "$BOX_DIR" fetch --quiet --no-tags "$UPDATE_REMOTE" "$UPDATE_BRANCH" 9>&- \
-    || die "failed to fetch $UPDATE_REMOTE/$UPDATE_BRANCH (check network or remote configuration)"
+  local git_dir
+  git_dir="$(git -C "$BOX_DIR" rev-parse --git-dir)"
+  [[ "$git_dir" == /* ]] || git_dir="$BOX_DIR/$git_dir"
+  if have flock; then
+    exec 8>"$git_dir/imessage-box-fetch.lock"
+    flock -w 30 8 || { exec 8>&-; die "timed out waiting for git fetch lock ($git_dir/imessage-box-fetch.lock)"; }
+  fi
+  if ! GIT_TERMINAL_PROMPT=0 git -C "$BOX_DIR" fetch --quiet --no-tags "$UPDATE_REMOTE" "$UPDATE_BRANCH" 8>&- 9>&-; then
+    have flock && exec 8>&-
+    die "failed to fetch $UPDATE_REMOTE/$UPDATE_BRANCH (check network or remote configuration)"
+  fi
   LOCAL_SHA="$(git -C "$BOX_DIR" rev-parse HEAD)"
   REMOTE_SHA="$(git -C "$BOX_DIR" rev-parse FETCH_HEAD)"
+  if have flock; then
+    exec 8>&-
+  fi
   HOST_BEHIND=0
   if [[ "$LOCAL_SHA" == "$REMOTE_SHA" ]]; then
     HOST_STATUS="up-to-date"
@@ -192,7 +274,11 @@ compare_versions() {
   python3 - "$1" "$2" <<'PY'
 import re, sys
 def key(v):
-    main, _, pre = v.partition("-")
+    m = re.match(r'^(\d+(?:\.\d+)*)(?:[._-](.+))?$', v)
+    if m:
+        main, pre = m.group(1), m.group(2) or ""
+    else:
+        main, _, pre = v.partition("-")
     nums = [int(x) for x in re.findall(r'\d+', main)]
     # Release > prerelease when numeric prefix matches.
     pre_parts = []
@@ -320,17 +406,21 @@ fetch_bb_zip() {
   url="https://github.com/BlueBubblesApp/bluebubbles-server/releases/download/v${ver}/BlueBubbles-${ver}-mac.zip"
   log "downloading BlueBubbles $ver from $url"
   tmp="$(umask 077; mktemp "$(dirname "$out")/.BlueBubbles-${ver}.XXXXXX.part")"
-  if ! curl -fL --retry 3 -o "$tmp" "$url" 9>&-; then
+  ACTIVE_TMP_PART="$tmp"
+  if ! run_interruptible curl -fL --retry 3 -o "$tmp" "$url" 9>&-; then
     rm -f "$tmp"
+    ACTIVE_TMP_PART=""
     warn "failed to download BlueBubbles $ver from $url"
     return 1
   fi
   if ! sha256_matches "$tmp" "$sha"; then
     rm -f "$tmp"
+    ACTIVE_TMP_PART=""
     warn "checksum mismatch for BlueBubbles $ver (expected $sha)"
     return 1
   fi
   mv -f "$tmp" "$out"
+  ACTIVE_TMP_PART=""
   return 0
 }
 
@@ -397,7 +487,10 @@ git_rollback_nondestructive() {
   git -C "$BOX_DIR" merge-base --is-ancestor "$old_sha" "$new_sha" \
     || die "cannot roll back host scripts: recorded ${old_sha:0:7} is not an ancestor of ${new_sha:0:7}"
   git -C "$BOX_DIR" checkout --quiet --detach "$old_sha" || return 1
-  git -C "$BOX_DIR" update-ref -m "imessage-box update rollback" "refs/heads/$branch" "$old_sha" "$new_sha" || return 1
+  if ! git -C "$BOX_DIR" update-ref -m "imessage-box update rollback" "refs/heads/$branch" "$old_sha" "$new_sha"; then
+    git -C "$BOX_DIR" checkout --quiet "$branch" >/dev/null 2>&1 || true
+    return 1
+  fi
   git -C "$BOX_DIR" checkout --quiet "$branch"
 }
 
@@ -446,6 +539,7 @@ cmd_check() {
   probe_guest
   printf 'macOS        %s (%s, SIP %s; not upgraded by update.sh)\n' \
     "$GUEST_OS_VERSION" "${GUEST_ARCH:-unknown}" "${GUEST_SIP_STATUS:-unknown}"
+  [[ "$GUEST_ARCH" == x86_64 ]] || die "the pinned BlueBubbles release requires an Intel macOS guest"
   if [[ "$GUEST_APP_EXISTS" == 1 && -n "$GUEST_APP_BUNDLE_ID" && "$GUEST_APP_BUNDLE_ID" != "com.BlueBubbles.BlueBubbles-Server" ]]; then
     die "installed app bundle ID is '$GUEST_APP_BUNDLE_ID', expected 'com.BlueBubbles.BlueBubbles-Server'"
   fi
@@ -524,21 +618,38 @@ cmd_update() {
   fi
 
   local host_did_update=0 guest_did_update=0 old_bb_ver="$GUEST_APP_VERSION"
+  local need_guest=0
+  [[ "$GUEST_APP_VERSION" == "$TARGET_BB_VERSION" ]] || need_guest=1
+
+  # Obtain and validate the BlueBubbles archive BEFORE mutating the host git repository.
+  if (( need_guest )); then
+    step "Preparing BlueBubbles $TARGET_BB_VERSION archive"
+    if ! fetch_bb_zip "$TARGET_BB_VERSION" "$TARGET_BB_SHA256" "$TARGET_BB_ZIP"; then
+      die "could not obtain verified BlueBubbles $TARGET_BB_VERSION archive"
+    fi
+    local inspect_err=""
+    if ! inspect_err="$(inspect_bb_zip "$TARGET_BB_ZIP" "$TARGET_BB_VERSION" "$GUEST_OS_VERSION" 2>&1)"; then
+      die "BlueBubbles compatibility check failed: $inspect_err"
+    fi
+  fi
+
   if [[ "$HOST_STATUS" == "update-available" ]]; then
     step "Updating host scripts ($UPDATE_BRANCH: ${LOCAL_SHA:0:7} -> ${REMOTE_SHA:0:7})"
     git -C "$BOX_DIR" merge --ff-only --quiet "$REMOTE_SHA" \
       || die "fast-forward merge failed; host repository was not modified"
     host_did_update=1
+    UNDO_HOST_PENDING=1
+    UNDO_HOST_BRANCH="$UPDATE_BRANCH"
+    UNDO_HOST_OLD_SHA="$LOCAL_SHA"
+    UNDO_HOST_NEW_SHA="$REMOTE_SHA"
     ok "host scripts updated (${LOCAL_SHA:0:7} -> ${REMOTE_SHA:0:7})"
   else
     log "host scripts already up to date ($UPDATE_BRANCH @ ${LOCAL_SHA:0:7})"
   fi
 
-  local need_guest=0
-  [[ "$GUEST_APP_VERSION" == "$TARGET_BB_VERSION" ]] || need_guest=1
-
   undo_host_if_needed() {
     if (( host_did_update )); then
+      UNDO_HOST_PENDING=0
       warn "rolling back host scripts to ${LOCAL_SHA:0:7}"
       if git_rollback_nondestructive "$UPDATE_BRANCH" "$LOCAL_SHA" "$REMOTE_SHA"; then
         ok "host scripts restored to ${LOCAL_SHA:0:7}"
@@ -550,51 +661,51 @@ cmd_update() {
 
   if (( need_guest )); then
     step "Updating BlueBubbles in guest (${old_bb_ver:-none} -> $TARGET_BB_VERSION on macOS $GUEST_OS_VERSION)"
-    if ! fetch_bb_zip "$TARGET_BB_VERSION" "$TARGET_BB_SHA256" "$TARGET_BB_ZIP"; then
-      undo_host_if_needed
-      die "could not obtain verified BlueBubbles $TARGET_BB_VERSION archive"
-    fi
-    local inspect_err=""
-    if ! inspect_err="$(inspect_bb_zip "$TARGET_BB_ZIP" "$TARGET_BB_VERSION" "$GUEST_OS_VERSION" 2>&1)"; then
-      undo_host_if_needed
-      die "BlueBubbles compatibility check failed: $inspect_err"
-    fi
-
     local stage_dir=""
     if ! stage_dir="$(gssh 'bash -s -- init-stage' < "$GUEST_UPDATER")" || [[ -z "$stage_dir" ]]; then
       undo_host_if_needed
       die "failed to initialize secure staging directory in guest"
     fi
+    ACTIVE_STAGE_DIR="$stage_dir"
 
     log "transferring verified archive to guest over SSH"
-    if ! gssh "sh -c 'umask 077; cat > \"\$1\" && chmod 600 \"\$1\"' _ $(printf '%q' "$stage_dir/bluebubbles.zip")" < "$TARGET_BB_ZIP"; then
+    if ! run_interruptible gssh "sh -c 'umask 077; cat > \"\$1\" && chmod 600 \"\$1\"' _ $(printf '%q' "$stage_dir/bluebubbles.zip")" < "$TARGET_BB_ZIP"; then
       gssh "bash -s -- cleanup-stage $(printf '%q' "$stage_dir")" < "$GUEST_UPDATER" >/dev/null 2>&1 || true
+      ACTIVE_STAGE_DIR=""
       undo_host_if_needed
       die "failed to transfer BlueBubbles archive to guest over SSH"
     fi
 
     log "applying BlueBubbles $TARGET_BB_VERSION in guest (restarting app, not VM)"
-    if ! gssh "bash -s -- apply $(printf '%q' "$stage_dir") $(printf '%q' "$TARGET_BB_VERSION") $(printf '%q' "$TARGET_BB_SHA256")" < "$GUEST_UPDATER"; then
+    GUEST_APPLY_STARTED=1
+    GUEST_ROLLBACK_TARGET_VER="$TARGET_BB_VERSION"
+    if ! run_interruptible gssh "bash -s -- apply $(printf '%q' "$stage_dir") $(printf '%q' "$TARGET_BB_VERSION") $(printf '%q' "$TARGET_BB_SHA256")" < "$GUEST_UPDATER"; then
+      GUEST_APPLY_STARTED=0
       gssh "bash -s -- cleanup-stage $(printf '%q' "$stage_dir")" < "$GUEST_UPDATER" >/dev/null 2>&1 || true
+      ACTIVE_STAGE_DIR=""
       undo_host_if_needed
       die "guest BlueBubbles update failed; verify the guest with ./doctor.sh"
     fi
+    ACTIVE_STAGE_DIR=""
 
     log "verifying BlueBubbles API on $(local_addr):$BB_PORT"
     if ! verify_bb_api "$TARGET_BB_VERSION" "$prev_papi" "$prev_helper"; then
       warn "BlueBubbles $TARGET_BB_VERSION failed post-update API verification; rolling back automatically"
       if gssh 'bash -s -- rollback' < "$GUEST_UPDATER"; then
+        GUEST_APPLY_STARTED=0
         if verify_bb_api "$old_bb_ver" "" ""; then
           ok "guest BlueBubbles restored to ${old_bb_ver:-previous version} and answering"
         else
           warn "guest BlueBubbles rolled back, but API did not answer yet (check ./status.sh)"
         fi
       else
+        GUEST_APPLY_STARTED=0
         warn "automatic guest rollback failed; inspect guest over ./vm.sh ssh"
       fi
       undo_host_if_needed
       die "BlueBubbles $TARGET_BB_VERSION failed verification; check the rollback messages above"
     fi
+    GUEST_APPLY_STARTED=0
     guest_did_update=1
     ok "BlueBubbles updated to $TARGET_BB_VERSION and API verified"
   else
@@ -608,8 +719,10 @@ cmd_update() {
   if (( host_did_update || guest_did_update )); then
     save_last_update "$host_did_update" "$guest_did_update" "$UPDATE_BRANCH" \
       "$LOCAL_SHA" "$REMOTE_SHA" "$old_bb_ver" "$TARGET_BB_VERSION"
+    UNDO_HOST_PENDING=0
     ok "update complete (host=${REMOTE_SHA:0:7}, BlueBubbles=$TARGET_BB_VERSION; undo with ./update.sh --rollback)"
   else
+    UNDO_HOST_PENDING=0
     ok "already up to date (host=${LOCAL_SHA:0:7}, BlueBubbles=$TARGET_BB_VERSION on macOS $GUEST_OS_VERSION)"
   fi
 }
@@ -666,6 +779,12 @@ cmd_rollback() {
     step "Rolling back BlueBubbles in guest (${bb_new:-current} -> ${bb_old:-backup})"
     gssh 'bash -s -- rollback' < "$GUEST_UPDATER" \
       || die "guest BlueBubbles rollback failed; host scripts were left untouched"
+    # Guest backup is now consumed; checkpoint progress so a subsequent retry can finish host rollback.
+    if (( host_updated )); then
+      save_last_update 1 0 "$host_branch" "$host_old" "$host_new" "$bb_old" "$bb_old"
+    else
+      rm -f "$LAST_UPDATE_FILE"
+    fi
     if ! verify_bb_api "$bb_old" 0 0; then
       die "restored BlueBubbles (${bb_old:-backup}) did not pass API verification; host scripts were left untouched"
     fi

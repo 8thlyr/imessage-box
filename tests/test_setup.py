@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""Behavioral regression tests for install.sh preflight, config persistence, and download resume."""
+import hashlib
+import http.server
+import io
+import os
+import shutil
+import socketserver
+import stat
+import subprocess
+import tempfile
+import threading
+import unittest
+import zipfile
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+INSTALL_SH = os.path.join(REPO, "install.sh")
+REAL_CURL = shutil.which("curl")
+
+
+def sha256_file(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def write_file(path, text, executable=False):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    if executable:
+        os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def make_env(root, *, cpuinfo=None, kvm_dev=True, qemu_ok=True, extra_bins=None,
+             minimal_path=False, conf_text=None):
+    home = os.path.join(root, "home")
+    state = os.path.join(root, "state")
+    cache = os.path.join(root, "cache")
+    conf = os.path.join(root, "box.conf")
+    sysroot = os.path.join(root, "sysroot")
+    bin_dir = os.path.join(root, "bin")
+    os.makedirs(home, exist_ok=True)
+    os.makedirs(bin_dir, exist_ok=True)
+
+    if cpuinfo is None:
+        cpuinfo = "vendor_id\t: GenuineIntel\nmodel name\t: Test CPU\nflags\t\t: vmx avx2\n"
+    write_file(os.path.join(sysroot, "proc/cpuinfo"), cpuinfo)
+    write_file(os.path.join(sysroot, "proc/meminfo"), "MemAvailable:    8388608 kB\n")
+    write_file(os.path.join(sysroot, "etc/os-release"), 'PRETTY_NAME="Debian GNU/Linux 12"\n')
+    if kvm_dev:
+        write_file(os.path.join(sysroot, "dev/kvm"), "")
+
+    if minimal_path:
+        core = [
+            "bash", "env", "uname", "grep", "cut", "sed", "awk", "cat", "du", "dirname",
+            "date", "id", "tr", "head", "tail", "wc", "mktemp", "chmod", "cp", "mv",
+            "rm", "mkdir", "touch", "python3", "sha256sum", "timeout", "seq", "stat",
+            "readlink", "tee", "flock",
+        ]
+        for tool in core:
+            found = shutil.which(tool)
+            if found:
+                os.symlink(found, os.path.join(bin_dir, tool))
+
+    write_file(
+        os.path.join(bin_dir, "systemd-detect-virt"),
+        "#!/usr/bin/env bash\necho none; exit 1\n",
+        executable=True,
+    )
+    write_file(
+        os.path.join(bin_dir, "df"),
+        "#!/usr/bin/env bash\n"
+        "echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'\n"
+        "echo '/dev/vda1 104857600 10485760 94371840 10% /'\n",
+        executable=True,
+    )
+    if qemu_ok is True:
+        write_file(
+            os.path.join(bin_dir, "qemu-system-x86_64"),
+            '#!/usr/bin/env bash\n'
+            'if [[ "$1" == "-device" ]]; then\n'
+            '  echo \'name "isa-applesmc"\'\n'
+            '  echo \'name "vmware-svga"\'\n'
+            '  echo \'name "nvme"\'\n'
+            'else\n'
+            '  echo "QEMU emulator version 8.2.2"\n'
+            'fi\n',
+            executable=True,
+        )
+    elif qemu_ok is False:
+        write_file(
+            os.path.join(bin_dir, "qemu-system-x86_64"),
+            "#!/usr/bin/env bash\necho 'libfoo.so: missing' >&2; exit 127\n",
+            executable=True,
+        )
+    if not minimal_path:
+        write_file(os.path.join(bin_dir, "qemu-img"), "#!/usr/bin/env bash\nexit 0\n", executable=True)
+        write_file(os.path.join(bin_dir, "mcopy"), "#!/usr/bin/env bash\nexit 0\n", executable=True)
+        write_file(os.path.join(bin_dir, "ss"), "#!/usr/bin/env bash\nexit 0\n", executable=True)
+        write_file(os.path.join(bin_dir, "sudo"), "#!/usr/bin/env bash\nexit 77\n", executable=True)
+
+    if extra_bins:
+        for name, script in extra_bins.items():
+            target = os.path.join(bin_dir, name)
+            if os.path.islink(target) or os.path.exists(target):
+                os.unlink(target)
+            write_file(target, script, executable=True)
+
+    if conf_text is not None:
+        write_file(conf, conf_text)
+
+    path_val = bin_dir if minimal_path else f"{bin_dir}:{os.environ['PATH']}"
+    env = {
+        **os.environ,
+        "HOME": home,
+        "BOX_CONF": conf,
+        "STATE_DIR": state,
+        "CACHE_DIR": cache,
+        "VM_NAME": "imtest-setup",
+        "IMESSAGE_BOX_SYSROOT": sysroot,
+        "PATH": path_val,
+        "BB_PORT": "19234",
+        "VNC_PORT": "5988",
+        "SSH_PORT": "19222",
+        "PROV_PORT": "19767",
+    }
+    return env, conf, state, cache, bin_dir
+
+
+class _DownloadHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def handle(self):
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_GET(self):
+        self.server.hits.append((self.path, self.headers.get("Range")))
+        payload = self.server.files.get(self.path)
+        if payload is None:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        mode = self.server.modes.get(self.path, "range")
+        if mode == "ignore-range":
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        if mode == "drop-once" and self.path not in self.server.dropped:
+            self.server.dropped.add(self.path)
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload[: len(payload) // 3])
+            self.wfile.flush()
+            return
+        rng = self.headers.get("Range")
+        if rng and rng.startswith("bytes="):
+            start = int(rng.split("=", 1)[1].split("-", 1)[0])
+            if start >= len(payload):
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{len(payload)}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            chunk = payload[start:]
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{len(payload) - 1}/{len(payload)}")
+            self.send_header("Content-Length", str(len(chunk)))
+            self.end_headers()
+            self.wfile.write(chunk)
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+class _ThreadedHTTP(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    allow_reuse_address = True
+
+
+class TestSetup(unittest.TestCase):
+    def run_cmd(self, cmd, env):
+        return subprocess.run(cmd, env=env, capture_output=True, text=True)
+
+    def test_preflight_handles_minimal_cpuinfo_broken_qemu_and_missing_tz(self):
+        with tempfile.TemporaryDirectory() as d:
+            # Missing model name in /proc/cpuinfo should still pass --check
+            env, _, state, _, _ = make_env(
+                d,
+                cpuinfo="vendor_id\t: GenuineIntel\nflags\t\t: vmx avx2\n",
+                extra_bins={
+                    "timedatectl": "#!/usr/bin/env bash\nexit 1\n",
+                    "readlink": "#!/usr/bin/env bash\nexit 1\n",
+                },
+            )
+            r = self.run_cmd([INSTALL_SH, "--check"], env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("CPU: unknown", r.stderr)
+            self.assertFalse(os.path.exists(state))
+
+        with tempfile.TemporaryDirectory() as d:
+            # Missing flags line must produce a clear virtualization error, not silent exit
+            env, *_ = make_env(d, cpuinfo="vendor_id\t: GenuineIntel\nmodel name\t: Bare CPU\n")
+            r = self.run_cmd([INSTALL_SH, "--check"], env)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("VT-x or AMD-V", r.stderr)
+
+        with tempfile.TemporaryDirectory() as d:
+            # Broken qemu-system-x86_64 must warn clearly instead of aborting silently
+            env, *_ = make_env(d, qemu_ok=False)
+            r = self.run_cmd([INSTALL_SH, "--check"], env)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("qemu-system-x86_64 failed to run", r.stderr)
+
+    def test_preflight_validates_numeric_config_and_bind_flag(self):
+        for bad_conf, expect in [
+            ("DISK_GB=64G\n", "DISK_GB must be a positive integer"),
+            ("DISK_GB=abc\n", "DISK_GB must be a positive integer"),
+            ("VNC_PORT=abc\n", "VNC_PORT must be 5900-5999"),
+            ("BB_PORT=abc\n", "BB_PORT must be 1-65535"),
+            ("SSH_PORT=70000\n", "SSH_PORT must be 1-65535"),
+            ("PROV_PORT=0\n", "PROV_PORT must be 1-65535"),
+        ]:
+            with tempfile.TemporaryDirectory() as d:
+                env, *_ = make_env(d, conf_text=bad_conf)
+                r = self.run_cmd([INSTALL_SH, "--check"], env)
+                self.assertNotEqual(r.returncode, 0, f"{bad_conf} unexpectedly passed")
+                self.assertIn(expect, r.stderr)
+
+        with tempfile.TemporaryDirectory() as d:
+            env, *_ = make_env(d)
+            for flag in (["--check", "--bind", ""], ["--check", "--bind="]):
+                r = self.run_cmd([INSTALL_SH] + flag, env)
+                self.assertNotEqual(r.returncode, 0, f"{flag} unexpectedly passed")
+                self.assertIn("--bind requires a value", r.stderr)
+
+    def test_save_conf_updates_preserves_missing_newline_and_creates_parent_dir(self):
+        with tempfile.TemporaryDirectory() as d:
+            nested_conf = os.path.join(d, "nested/dir/box.conf")
+            # Stop right after save_conf_updates via fake sudo (or fake git/curl)
+            env, _, _, _, _ = make_env(
+                d,
+                extra_bins={
+                    "sudo": "#!/usr/bin/env bash\nexit 77\n",
+                    "git": "#!/usr/bin/env bash\nexit 77\n",
+                    "curl": "#!/usr/bin/env bash\nexit 77\n",
+                },
+            )
+            env["BOX_CONF"] = nested_conf
+            # Pre-seed an existing config WITHOUT trailing newline
+            write_file(nested_conf, "VM_NAME=imtest-setup")
+            self.run_cmd([INSTALL_SH, "--lean", "--bind", "loopback"], env)
+            with open(nested_conf, encoding="utf-8") as f:
+                lines = f.read().splitlines()
+            self.assertIn("VM_NAME=imtest-setup", lines)
+            self.assertIn("RAM_MB=3072", lines)
+            self.assertIn("BIND_ADDR=127.0.0.1", lines)
+
+            # Brand-new nested parent directory that does not exist yet
+            new_conf = os.path.join(d, "brand/new/box.conf")
+            env["BOX_CONF"] = new_conf
+            self.run_cmd([INSTALL_SH, "--lean", "--bind", "loopback"], env)
+            self.assertTrue(os.path.isfile(new_conf))
+            with open(new_conf, encoding="utf-8") as f:
+                content = f.read()
+            self.assertIn("RAM_MB=3072\n", content)
+            self.assertIn("BIND_ADDR=127.0.0.1\n", content)
+
+    @unittest.skipUnless(REAL_CURL, "curl not installed")
+    def test_download_partial_resume_416_ignore_range_and_idempotency(self):
+        # Build a tiny valid OpenCore zip fixture containing macserial.linux and a BlueBubbles fixture
+        oc_buf = io.BytesIO()
+        with zipfile.ZipFile(oc_buf, "w") as zf:
+            zf.writestr("Utilities/macserial/macserial.linux", b"#!/bin/sh\necho fake-macserial\n")
+        oc_bytes = oc_buf.getvalue()
+        bb_bytes = b"bluebubbles-fixture-payload-" * 3000
+        oc_sha = hashlib.sha256(oc_bytes).hexdigest()
+        bb_sha = hashlib.sha256(bb_bytes).hexdigest()
+
+        oc_path = "/acidanthera/OpenCorePkg/releases/download/1.0.8/OpenCore-1.0.8-RELEASE.zip"
+        bb_path = "/BlueBubblesApp/bluebubbles-server/releases/download/v1.9.12/BlueBubbles-1.9.12-mac.zip"
+
+        srv = _ThreadedHTTP(("127.0.0.1", 0), _DownloadHandler)
+        srv.files = {oc_path: oc_bytes, bb_path: bb_bytes}
+        srv.modes = {oc_path: "range", bb_path: "range"}
+        srv.hits = []
+        srv.dropped = set()
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                # Redirect GitHub URLs in curl wrapper to our local HTTP server; keep all real curl flags
+                curl_wrapper = (
+                    "#!/usr/bin/env bash\n"
+                    "args=()\n"
+                    "for a in \"$@\"; do\n"
+                    f"  args+=(\"${{a//https:\\/\\/github.com/http://127.0.0.1:{port}}}\")\n"
+                    "done\n"
+                    f"exec {REAL_CURL} \"${{args[@]}}\"\n"
+                )
+                conf_text = (
+                    f"OPENCORE_SHA256={oc_sha}\n"
+                    f"BB_SHA256={bb_sha}\n"
+                )
+                # Stop cleanly right after downloads() in secrets_gen via ssh-keygen stub
+                env, _, state, cache, _ = make_env(
+                    d,
+                    conf_text=conf_text,
+                    extra_bins={
+                        "curl": curl_wrapper,
+                        "sudo": "#!/usr/bin/env bash\nexit 0\n",
+                        "ssh-keygen": "#!/usr/bin/env bash\necho STOP_AFTER_DOWNLOADS >&2; exit 88\n",
+                    },
+                )
+                # Pre-populate OSX-KVM + BaseSystem.img so downloads() only runs the two fetch() calls
+                write_file(os.path.join(cache, "OSX-KVM-4c378a4b5e0b/OpenCore/OpenCore.qcow2"), "oc")
+                write_file(os.path.join(cache, "macos-ventura/BaseSystem.img"), "img")
+
+                oc_out = os.path.join(cache, "OpenCore-1.0.8-RELEASE.zip")
+                bb_out = os.path.join(cache, "BlueBubbles-1.9.12-mac.zip")
+
+                # Case 1: Partial .part resume (HTTP 206) for OpenCore + oversized .part (HTTP 416 fallback) for BlueBubbles
+                with open(oc_out + ".part", "wb") as f:
+                    f.write(oc_bytes[: len(oc_bytes) // 2])
+                with open(bb_out + ".part", "wb") as f:
+                    f.write(bb_bytes + b"OVERSIZED")
+                r = self.run_cmd([INSTALL_SH], env)
+                self.assertIn("downloads ready", r.stdout + r.stderr)
+                self.assertEqual(sha256_file(oc_out), oc_sha)
+                self.assertEqual(sha256_file(bb_out), bb_sha)
+                self.assertTrue(os.access(os.path.join(cache, "macserial"), os.X_OK))
+                # Verify Range resume happened for oc and 416->full retry happened for bb
+                oc_ranges = [rng for p, rng in srv.hits if p == oc_path]
+                bb_ranges = [rng for p, rng in srv.hits if p == bb_path]
+                self.assertEqual(oc_ranges, [f"bytes={len(oc_bytes) // 2}-"])
+                self.assertEqual(bb_ranges, [f"bytes={len(bb_bytes) + 9}-", None])
+
+                # Case 2: Idempotent re-run makes 0 HTTP requests
+                srv.hits.clear()
+                r2 = self.run_cmd([INSTALL_SH], env)
+                self.assertIn("downloads ready", r2.stdout + r2.stderr)
+                self.assertEqual(srv.hits, [])
+
+                # Case 3: Mirror ignores Range (returns 200) + mid-stream drop then resume
+                os.unlink(oc_out)
+                os.unlink(bb_out)
+                srv.modes = {oc_path: "ignore-range", bb_path: "drop-once"}
+                with open(oc_out + ".part", "wb") as f:
+                    f.write(oc_bytes[:50])
+                srv.hits.clear()
+                r3 = self.run_cmd([INSTALL_SH], env)
+                # First run drops bb mid-transfer -> fails cleanly while leaving bb .part and completing oc
+                self.assertNotEqual(r3.returncode, 0)
+                self.assertTrue(os.path.isfile(oc_out))
+                self.assertTrue(os.path.isfile(bb_out + ".part"))
+                # Re-run resumes bb from .part with Range 206 and succeeds
+                r4 = self.run_cmd([INSTALL_SH], env)
+                self.assertIn("downloads ready", r4.stdout + r4.stderr)
+                self.assertEqual(sha256_file(bb_out), bb_sha)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

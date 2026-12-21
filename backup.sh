@@ -95,13 +95,12 @@ cmd_create() {
   refuse_root "./backup.sh"
   require_tools
   check_vm_stopped
-  python3 "$LIB/backup.py" create \
+  exec python3 "$LIB/backup.py" create \
     --state-dir "$STATE_DIR" \
     --box-conf "$BOX_CONF" \
     --vm-name "$VM_NAME" \
     ${py_args[@]+"${py_args[@]}"} \
     -- "$file"
-  ok "backup ready: $file"
 }
 
 cmd_restore() {
@@ -139,12 +138,11 @@ cmd_restore() {
   refuse_root "./backup.sh"
   require_tools
   check_vm_stopped
-  python3 "$LIB/backup.py" restore \
+  exec python3 "$LIB/backup.py" restore \
     --state-dir "$STATE_DIR" \
     --box-conf "$BOX_CONF" \
     ${py_args[@]+"${py_args[@]}"} \
     -- "$file"
-  ok "restore complete (review $BOX_CONF, then run ./vm.sh apply-config or ./vm.sh start)"
 }
 
 case "${1:-}" in

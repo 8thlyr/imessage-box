@@ -55,7 +55,7 @@ What `./proxmox.sh apply <vmid>` changes:
 - Sets the VM CPU type to `host` while preserving unrelated `cpu:` sub-options (such as `hidden=1`, `hv-vendor-id`, `phys-bits`, and non-conflicting `flags=`) and leaving all other VM config keys untouched.
 - Removes only blocking negative CPU flags (`-vmx`, `-svm`, `-nested-virt`, `-avx2`) if present.
 - Sets `--kvm 1` only if `kvm: 0` was explicitly configured.
-- Refuses to modify running VMs, templates, or LXC containers, and never stops, starts, or reboots VMs automatically.
+- Refuses to modify running VMs, locked VMs, templates, or LXC containers, and never stops, starts, or reboots VMs automatically.
 
 ## 3. Verify & Install Inside the Debian Guest VM
 

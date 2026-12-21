@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Behavioral edge-case tests for ./update.sh and guest/update.sh (isolated temp fixtures)."""
-import fcntl, hashlib, os, plistlib, shutil, subprocess, tempfile, unittest, zipfile
+import concurrent.futures, fcntl, hashlib, os, plistlib, shutil, sqlite3, subprocess, tempfile, threading, time, unittest, zipfile
+from contextlib import closing
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -138,6 +139,178 @@ class TestUpdate(unittest.TestCase):
         uh = f.head()
         self.assertNotEqual(f.run("--rollback").returncode, 0); self.assertEqual(f.head(), uh)
         self.assertNotEqual(f.run("--check").returncode, 0)
+
+    def test_mid_apply_and_rollback_failures_preserve_wal_and_backup(self):
+        f = Fix(self)
+        g_upd = f.g_home / "Library/Application Support/imessage-box-update"
+        app_state = f.tmp / "app.running"
+        app_state.write_text("1.9.12\n", encoding="utf-8")
+        wexec(f.gbin / "pgrep", f'#!/usr/bin/env bash\n[[ "$*" == *"/Contents/MacOS/"* && -f {str(app_state)!r} ]] && exit 0 || exit 1\n')
+        wexec(f.gbin / "osascript", f'#!/bin/sh\nrm -f {str(app_state)!r}\nexit 0\n')
+        wexec(f.gbin / "open", f'#!/usr/bin/env bash\n[[ "${{INJECT_FAIL:-}}" == "open_app" ]] && exit 1\necho up > {str(app_state)!r}\n')
+        wexec(f.gbin / "sqlite3", '''#!/usr/bin/env python3
+import os, sqlite3, sys
+if os.environ.get("INJECT_FAIL") == "sqlite3_backup": sys.exit(1)
+src = sqlite3.connect(sys.argv[1]); dst = sqlite3.connect(sys.argv[2].split()[1]); src.backup(dst); src.close(); dst.close()
+''')
+        wexec(f.gbin / "cp", '''#!/usr/bin/env bash
+if [[ "${INJECT_FAIL:-}" == "cp_db_restore" && "$*" == *"config.db"* ]]; then
+  printf 'CORRUPT' > "${@: -1}" 2>/dev/null || true
+  exit 1
+fi
+exec /usr/bin/cp "$@"
+''')
+        wexec(f.gbin / "mv", f'''#!/usr/bin/env bash
+if [[ "${{INJECT_FAIL:-}}" == "mv_to_app" && "$2" == {str(f.g_app)!r}* && "$1" == *"/extract/"* ]]; then exit 1; fi
+exec /usr/bin/mv "$@"
+''')
+        wexec(f.gbin / "ditto", f'''#!/usr/bin/env python3
+import os, shutil, sys, zipfile
+if sys.argv[1:3] == ["-x", "-k"]:
+    with zipfile.ZipFile(sys.argv[3]) as z:
+        z.extractall(sys.argv[4])
+        for i in z.infolist():
+            p = os.path.join(sys.argv[4], i.filename)
+            if os.path.isfile(p) and (i.external_attr >> 16): os.chmod(p, i.external_attr >> 16)
+else:
+    if os.environ.get("INJECT_FAIL") == "mv_to_app" and sys.argv[2].startswith({str(f.g_app)!r}) and "extract" in sys.argv[1]:
+        sys.exit(1)
+    shutil.copytree(sys.argv[1], sys.argv[2], dirs_exist_ok=True)
+''')
+        c2 = f.push_pin("1.9.13", bb_zip(f.cache / "BlueBubbles-1.9.13-mac.zip", "1.9.13"))
+        self.assertEqual(f.run().returncode, 0)
+        c3 = f.push_pin("1.9.14", bb_zip(f.cache / "BlueBubbles-1.9.14-mac.zip", "1.9.14"))
+        # Mid-apply failures restore previous app, keep it running, preserve prior backup, and allow retry.
+        for inj in ("sqlite3_backup", "mv_to_app", "open_app"):
+            self.assertNotEqual(f.run(env={"INJECT_FAIL": inj}).returncode, 0)
+            self.assertEqual((f.head(), f.gver()), (c2, "1.9.13"))
+            self.assertTrue((g_upd / "backup/BlueBubbles.app/Contents/Info.plist").exists())
+            self.assertFalse((g_upd / "backup.new").exists())
+            if inj != "open_app":
+                self.assertTrue(app_state.exists())
+        self.assertEqual((f.run().returncode, f.head(), f.gver()), (0, c3, "1.9.14"))
+
+        # Mutate DB in uncheckpointed WAL mode; injected cp/open failure during rollback must not lose WAL or backup.
+        with closing(sqlite3.connect(str(f.g_db))) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.commit()
+        reader = sqlite3.connect(str(f.g_db))
+        self.addCleanup(reader.close)
+        reader.execute("BEGIN"); reader.execute("SELECT value FROM settings").fetchone()
+        with closing(sqlite3.connect(str(f.g_db))) as db:
+            db.execute("PRAGMA wal_autocheckpoint=0")
+            db.execute("UPDATE settings SET value='live-wal'")
+            db.commit()
+        self.assertTrue((f.g_db.parent / "config.db-wal").exists())
+        for inj in ("cp_db_restore", "open_app"):
+            self.assertNotEqual(f.run("--rollback", env={"INJECT_FAIL": inj}).returncode, 0)
+            self.assertEqual((f.head(), f.gver(), db_value(f.g_db)), (c3, "1.9.14", "live-wal"))
+            self.assertTrue((g_upd / "backup/BlueBubbles.app/Contents/Info.plist").exists())
+        reader.close()
+        self.assertEqual((f.run("--rollback").returncode, f.head(), f.gver(), db_value(f.g_db)), (0, c2, "1.9.13", "imsg-ok"))
+
+    def test_interrupt_rollback_checkpoint_keepalive_locks_and_versions(self):
+        f = Fix(self)
+        g_upd = f.g_home / "Library/Application Support/imessage-box-update"
+        ka_plist = f.g_home / "Library/LaunchAgents/local.imessagebox.keepalive.plist"
+        ka_state = f.tmp / "ka.loaded"
+        ka_plist.parent.mkdir(parents=True, exist_ok=True)
+        ka_plist.write_text("<plist/>", encoding="utf-8")
+        ka_state.write_text("loaded\n", encoding="utf-8")
+        wexec(f.gbin / "launchctl", f'''#!/usr/bin/env bash
+case "$1" in
+  print) [ -f {str(ka_state)!r} ] && exit 0 || exit 113 ;;
+  bootout|unload) rm -f {str(ka_state)!r} ;;
+  bootstrap|load) echo loaded > {str(ka_state)!r} ;;
+esac
+''')
+        wexec(f.gbin / "uname", '#!/bin/sh\nif [ "${1:-}" = "-m" ]; then echo "${GUEST_FAKE_ARCH:-x86_64}"; else /usr/bin/uname "$@"; fi\n')
+        # --check must reject non-x86_64 consistently with apply.
+        self.assertNotEqual(f.run("--check", env={"GUEST_FAKE_ARCH": "arm64"}).returncode, 0)
+
+        # Prerelease with underscore sorts below release; parallel --check must not hit git ref lock races.
+        sha_pre = bb_zip(f.cache / "BlueBubbles-1.9.13_beta.1-mac.zip", "1.9.13_beta.1")
+        sha_rel = bb_zip(f.cache / "BlueBubbles-1.9.13-mac.zip", "1.9.13")
+        f.push_pin("1.9.13_beta.1", sha_pre)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            checks = list(ex.map(lambda _: f.run("--check"), range(6)))
+        self.assertTrue(all(r.returncode == 0 for r in checks))
+        self.assertEqual((f.run().returncode, f.gver()), (0, "1.9.13_beta.1"))
+        c_rel = f.push_pin("1.9.13", sha_rel)
+
+        # SIGTERM during SSH upload cleans stage and rolls back host git immediately.
+        marker = f.tmp / "upload.started"
+        wexec(f.hbin / "ssh", f'''#!/usr/bin/env bash
+while (( $# )); do case "$1" in -i|-p|-o) shift 2;; -*) shift;; *@*) shift; break;; *) break;; esac; done
+if [[ "$*" == *"bluebubbles.zip"* && "${{HANG_UPLOAD:-0}}" == "1" ]]; then
+  echo 1 > {str(marker)!r}
+  sleep 30
+fi
+HOME={str(f.g_home)!r} GUEST_APP_PATH={str(f.g_app)!r} GUEST_STOP_WAIT_S=0 PATH={str(f.gbin)!r}:"$PATH" sh -c "$*"
+''')
+        head_before = f.head()
+        env = {**os.environ, "PATH": f"{f.hbin}:{os.environ['PATH']}", "STATE_DIR": str(f.state),
+               "CACHE_DIR": str(f.cache), "BOX_CONF": os.devnull, "UPDATE_REPO_URL": str(f.origin),
+               "UPDATE_API_TIMEOUT_S": "0", "UPDATE_API_POLL_S": "0", "HANG_UPLOAD": "1"}
+        with subprocess.Popen([str(f.work / "update.sh")], cwd=f.work, env=env,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
+            try:
+                for _ in range(60):
+                    if marker.exists():
+                        break
+                    time.sleep(0.05)
+                proc.terminate()
+                proc.wait(timeout=5)
+            finally:
+                if proc.poll() is None:
+                    proc.kill(); proc.wait(timeout=5)
+        self.assertEqual(f.head(), head_before)
+        self.assertEqual(list(g_upd.glob("stage.*")), [])
+
+        # Empty stale lock (>120s) + keepalive.paused marker from prior SIGKILL both recover on next update.
+        ka_state.unlink()
+        (g_upd / "keepalive.paused").write_text("", encoding="utf-8")
+        (g_upd / "lock").mkdir(parents=True, exist_ok=True)
+        old_t = time.time() - 150
+        os.utime(g_upd / "lock", (old_t, old_t))
+        self.assertEqual((f.run().returncode, f.head(), f.gver()), (0, c_rel, "1.9.13"))
+        self.assertTrue(ka_state.exists())
+
+        # Rollback retry succeeds after post-guest API verification failure.
+        self.assertNotEqual(f.run("--rollback", env={"TEST_FAIL_VER": "1.9.13_beta.1"}).returncode, 0)
+        self.assertEqual((f.head(), f.gver()), (c_rel, "1.9.13_beta.1"))
+        self.assertEqual((f.run("--rollback").returncode, f.head(), f.gver()), (0, head_before, "1.9.13_beta.1"))
+
+        # Parallel stale-lock reclamation in guest/update.sh allows at most one worker in the critical section.
+        active_dir, max_file = f.tmp / "active_cs", f.tmp / "max_cs"
+        active_dir.mkdir()
+        wexec(f.gbin / "sqlite3", f'''#!/usr/bin/env python3
+import os, sqlite3, sys, time
+me = os.path.join({str(active_dir)!r}, str(os.getpid()))
+open(me, "w").write("1")
+with open({str(max_file)!r}, "a") as mf: mf.write(f"{{len(os.listdir({str(active_dir)!r}))}}\\n")
+time.sleep(0.1)
+os.unlink(me)
+src = sqlite3.connect(sys.argv[1]); dst = sqlite3.connect(sys.argv[2].split()[1]); src.backup(dst); src.close(); dst.close()
+''')
+        (g_upd / "lock").mkdir(parents=True, exist_ok=True)
+        (g_upd / "lock/pid").write_text("999999\n", encoding="utf-8")
+        stages = []
+        for i in range(6):
+            st = g_upd / f"stage.race{i}"
+            st.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(f.cache / "BlueBubbles-1.9.13-mac.zip", st / "bluebubbles.zip")
+            stages.append(st)
+        bar = threading.Barrier(6)
+        def gworker(st):
+            bar.wait()
+            ge = {**os.environ, "HOME": str(f.g_home), "GUEST_APP_PATH": str(f.g_app),
+                  "GUEST_STOP_WAIT_S": "0", "PATH": f"{f.gbin}:{os.environ['PATH']}"}
+            return subprocess.run(["bash", str(f.work / "guest/update.sh"), "apply", str(st), "1.9.13", sha_rel],
+                                  env=ge, capture_output=True, text=True)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            list(ex.map(gworker, stages))
+        self.assertEqual(max(int(x) for x in max_file.read_text(encoding="utf-8").splitlines()), 1)
 
 if __name__ == "__main__":
     unittest.main()
