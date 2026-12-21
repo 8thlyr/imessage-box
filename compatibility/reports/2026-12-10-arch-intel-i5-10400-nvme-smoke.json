@@ -1,0 +1,16 @@
+{
+  "cpu_model": "Intel i5-10400",
+  "cpu_vendor": "intel",
+  "date": "2026-12-10",
+  "disk_bus": "nvme",
+  "distro": "arch",
+  "distro_version": "rolling",
+  "kernel": "unknown",
+  "nested": false,
+  "qemu_version": "11.1.4",
+  "ram_bucket": "unknown",
+  "schema_version": 1,
+  "source": "REPORT.md#2026-12-10-run-b",
+  "stage": "smoke-test",
+  "status": "working"
+}

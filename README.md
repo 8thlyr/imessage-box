@@ -12,7 +12,7 @@
 [![Disk 11 GB NVMe](https://img.shields.io/badge/disk-11%20GB%20zstd%20NVMe-16a34a?style=flat-square)](#before-vs-after)
 [![Tested: Arch Intel & Ubuntu AMD](https://img.shields.io/badge/tested-Arch%20Intel%20%7C%20Ubuntu%20AMD-334155?style=flat-square)](REPORT.md)
 
-[Quickstart](#quickstart) · [Before vs. after](#before-vs-after) · [Architecture](#architecture) · [Commands](#commands) · [Requirements](#requirements)
+[Quickstart](#quickstart) · [Manage your box](#manage-your-box) · [Commands](#commands) · [Requirements](#requirements) · [Compatibility](compatibility/)
 
 </div>
 
@@ -51,6 +51,8 @@ git clone https://github.com/8thlyr/imessage-box.git && cd imessage-box
 ./signin.sh                           # enter your Apple ID and the 6-digit code from your iPhone
 ```
 
+- Running on Proxmox VE? [Set up nested KVM](docs/proxmox.md) in a Debian or Ubuntu VM first.
+- Not sure your hardware will work? [Check the compatibility reports](compatibility/).
 - Want a 4 GB VM bound only to `127.0.0.1`? Run plain `./install.sh` with no flags.
 - Not on Tailscale? Pass `--bind lan` (auto-detects your LAN IPv4), `--bind loopback`, or
   `--bind <ip>`.
@@ -64,7 +66,13 @@ Every phase is idempotent and resumable.
 
 ## Connect a client or send your first message
 
-Grab your URL and generated 32-character password:
+On a phone, open the QR scanner in BlueBubbles setup and run `./pair.sh` in a private terminal
+on the host. Install `qrencode` first. The phone must be able to reach the box. Use
+`./pair.sh --url https://your-box.example` to specify a different reachable address.
+**The code contains the server password.** Keep it out of screenshots, recordings and
+shared terminals. If you use `--output pairing.png`, delete the file after scanning.
+
+For manual setup, grab your URL and generated 32-character password:
 
 ```sh
 ./status.sh
@@ -189,12 +197,93 @@ Full test logs and run-by-run timings live in [REPORT.md](REPORT.md).
 | **Distro** | Arch and Debian/Ubuntu (both tested end to end), Fedora (openSUSE best effort). RHEL/CentOS `qemu-kvm` strips `isa-applesmc` and will not work. |
 | **Network** | Outbound HTTPS to Apple (macOS download, iMessage) and GitHub (OSX-KVM, OpenCore, BlueBubbles). |
 
+## Manage your box
+
+Run `./doctor.sh` if installation stalls, the guest stops responding, or messages stop
+syncing. It checks the box without changing it. For monitoring, use `./status.sh --json --fast`.
+Check the exit code as well as the JSON: `0` means ready, `1` means unavailable and `2` means
+BlueBubbles is up but Messages isn't signed in.
+
+Run `./web.sh` for the management console. Open the private link it prints. You can inspect
+VM and BlueBubbles health, review guest events, capture the guest screen, restart the VM
+and edit CPU, RAM and scheduling settings. Screenshots can show private messages.
+
+The console listens only on the host's loopback interface. For a remote box, forward the
+port from your computer with `ssh -N -L 8768:127.0.0.1:8768 user@box`, then open the
+printed link on that computer. Treat the link like a password. Stop the console with Ctrl+C.
+
+Saving configuration changes `box.conf`. Run `./vm.sh apply-config` on the host to apply
+systemd limits and restart the service. For a manual VM, restart it with `./vm.sh restart`.
+If the console can't request a service restart without a password, restart from the terminal.
+
+### Automatic recovery
+
+The guest already tries to relaunch BlueBubbles. For a second line of defense on the host,
+run `./recover.sh check --dry-run`, then `./recover.sh watch` in the foreground or
+`./recover.sh enable` to install a user systemd timer. Nothing is enabled automatically.
+Use `./recover.sh status` to inspect it and `./recover.sh disable` to remove the timer.
+Headless user timers may need `sudo loginctl enable-linger "$USER"`.
+
+The host waits for at least three failed checks over 150 seconds before acting. It probes
+BlueBubbles over guest SSH before deciding whether to restart the app or the VM. It leaves
+a stopped VM alone and won't restart just because you're signed out. By default it waits
+five minutes between attempts and allows three attempts per hour, including failed ones.
+For a systemd-managed VM, see `./recover.sh privilege` for permissions scoped to restarting
+this one service. A manual VM doesn't need that permission.
+
+### Back up or move a box
+
+Install `age` and `qemu-img` on both hosts. Stop the service first, or use `./vm.sh stop`
+for a manual VM. Keep your encryption key separate from the archive.
+
+```sh
+sudo systemctl stop imessage-box.service
+age-keygen -o "$HOME/box-key.txt"  # once, not for every backup
+./backup.sh create /mnt/backup/box.tar.age -i "$HOME/box-key.txt"
+```
+
+The encrypted archive includes the guest disks, Mac identity, NVRAM, secrets, progress
+and `box.conf`. Restart the original service after a routine backup. For migration, keep
+the old box off: **don't boot two copies of the same Mac identity.**
+
+On the destination, prepare a fresh checkout with host dependencies and KVM configured.
+Run `./install.sh --check` before restoring. Use only an archive you trust: `box.conf`
+is shell code and subsequent commands will load it.
+
+```sh
+./backup.sh restore /mnt/backup/box.tar.age -i "$HOME/box-key.txt"
+# Review box.conf, especially STATE_DIR, BIND_ADDR and SERVER_URL, before continuing.
+./vm.sh apply-config
+sudo systemctl enable --now imessage-box.service
+```
+
+Restore requires an empty or missing state directory. Pass `--skip-config` to keep an
+existing destination config. For a manual VM, use `./vm.sh start` instead of the last
+two commands. Check `./status.sh` and verify sign-in before retiring the original disk.
+
+### Update the host and BlueBubbles
+
+Back up first. With a running VM and a clean `master` checkout, run `./update.sh --check`
+to fetch the upstream revision and compare versions. `./update.sh` fast-forwards the host
+scripts and installs the pinned, checksum-verified BlueBubbles release if needed. It checks
+the server API and attempts rollback on failure. `./update.sh --rollback` undoes the last
+recorded update, including BlueBubbles configuration if the app changed. It does not upgrade
+macOS. Restart a running web console to load new code.
+
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `./install.sh [--lean] [--bind tailscale\|lan\|IP]` | Install or resume. CLI flags persist to `box.conf`. `--check` and `--dry-run` change nothing. |
-| `./status.sh [--fast]` | VM state, CPU, RSS, disk sizes, systemd unit, VNC, BlueBubbles, Private API helper and account. For polling, `--fast` shows average CPU since VM start instead of taking a half-second live sample. Exit `0` = ready, `1` = VM or server down, `2` = not signed in. |
+| `./status.sh [--fast] [--json]` | VM, CPU, memory, disk, service, VNC and messaging health. `--fast` shows average CPU since startup instead of taking a half-second live sample. |
+| `./doctor.sh` | Diagnose install, VM, network, sign-in and Private API issues. |
+| `./web.sh [--port PORT]` | Open a local management console. |
+| `./pair.sh` | Show a pairing QR code for the BlueBubbles mobile client. |
+| `./backup.sh create FILE -i KEY` / `./backup.sh restore FILE -i KEY` | [Back up or migrate a stopped box](#back-up-or-move-a-box). |
+| `./update.sh [--check\|--rollback]` | Check for, apply or roll back host and BlueBubbles updates. |
+| `./recover.sh check\|watch\|enable\|status\|disable` | Check once, monitor continuously or manage the optional recovery timer. |
+| `./proxmox.sh check` | [Check nested KVM](docs/proxmox.md) on the Proxmox node or in the guest. |
+| `./compat.sh list` | Search [compatibility reports](compatibility/). Preview your own with `./compat.sh collect --status working --preview`. Nothing is uploaded. |
 | `./signin.sh [--force]` | Sign in to iMessage over QMP (Apple ID + 6-digit phone code). Nothing stored or logged. |
 | `./vm.sh start\|stop\|restart` | Start/stop (or `sudo systemctl restart imessage-box` when the unit is installed). |
 | `./vm.sh apply-config [--dry-run]` | Sync systemd cgroup limits and config from `box.conf` and restart if running. |
@@ -299,7 +388,9 @@ Key variables:
 <summary><strong>Repository layout</strong></summary>
 
 ```text
-install.sh signin.sh status.sh uninstall.sh vm.sh   entry points
+*.sh                installer, VM and management commands
+web/                local management console
+compatibility/      hardware reports and contribution instructions
 lib/common.sh       defaults, bind resolver, systemd unit renderer, helpers
 lib/boxctl.py       QMP control, screen/keyboard automation, install server, OpenCore/SMBIOS
 guest/stage1.sh     Recovery: disk erase + startosinstall

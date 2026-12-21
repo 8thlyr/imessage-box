@@ -1,0 +1,1052 @@
+#!/usr/bin/env python3
+"""Encrypted host-migration backup and restore for imessage-box (Python 3.8+ stdlib)."""
+import argparse
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import posixpath
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+
+FORMAT_NAME = "imessage-box-backup"
+FORMAT_VERSION = 1
+CHUNK_SIZE = 65536
+ZERO_CHUNK = b"\x00" * CHUNK_SIZE
+MAX_MANIFEST_BYTES = 4 * 1024 * 1024
+MAX_TRAILING_BYTES = 1024 * 1024
+
+SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+ALLOWED_TOP_DIRS = frozenset(("vm", "secrets", "progress", "config"))
+
+VM_REQUIRED_FILES = (
+    "vm/disk.qcow2",
+    "vm/OVMF_CODE_4M.fd",
+    "vm/OVMF_VARS.fd",
+    "vm/osk",
+    "vm/opencore-run.qcow2",
+)
+VM_OPTIONAL_FILES = (
+    "vm/base.qcow2",
+    "vm/OVMF_VARS.base.fd",
+    "vm/opencore-install.qcow2",
+    "vm/opencore-recovery.qcow2",
+    "vm/config-run.plist",
+    "vm/config-install.plist",
+    "vm/config-recovery.plist",
+    "vm/boot-mode",
+)
+VM_DISALLOWED_NAMES = frozenset((
+    "qemu.pid",
+    "qmp.sock",
+    "qmp-tools.sock",
+    "serial.log",
+))
+SECRETS_REQUIRED_FILES = (
+    "secrets/smbios-model",
+    "secrets/smbios-serial",
+    "secrets/smbios-mlb",
+    "secrets/smbios-uuid",
+    "secrets/smbios-rom-mac",
+)
+ALLOWED_BACKING_FORMATS = frozenset(("qcow2", "raw"))
+
+
+class BackupError(Exception):
+    pass
+
+
+def _rmtree_force(path):
+    if not path or not os.path.lexists(path):
+        return
+
+    def _onerr(func, p, _exc):
+        try:
+            parent = os.path.dirname(p)
+            if parent and os.path.isdir(parent):
+                os.chmod(parent, os.stat(parent).st_mode | 0o700)
+            if not os.path.islink(p):
+                os.chmod(p, os.stat(p).st_mode | 0o700)
+            func(p)
+        except OSError:
+            pass
+
+    shutil.rmtree(path, onerror=_onerr)
+
+
+def _atomic_place_no_overwrite(src, dst):
+    """Move src to dst without overwriting an existing dst."""
+    try:
+        os.link(src, dst)
+    except FileExistsError:
+        raise BackupError("refusing to overwrite existing file: %s" % dst)
+    except OSError as exc:
+        if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV):
+            raise
+        if os.path.lexists(dst):
+            raise BackupError("refusing to overwrite existing file: %s" % dst)
+        if exc.errno == errno.EXDEV:
+            shutil.copy2(src, dst)
+        else:
+            os.rename(src, dst)
+            return
+    os.unlink(src)
+
+
+class StateLock:
+    """Serialize with install.sh via flock on $STATE_DIR/install.lock."""
+
+    def __init__(self, state_dir, mode):
+        self.state_dir = os.path.abspath(state_dir)
+        self.mode = mode
+        self.lock_path = os.path.join(self.state_dir, "install.lock")
+        self.fd = None
+        self.created_state_dir = False
+        self.created_lock = False
+        self.committed = False
+
+    def _acquire_fd(self, create):
+        flags = os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW
+        if create:
+            flags |= os.O_CREAT
+        try:
+            fd = os.open(self.lock_path, flags, 0o600)
+        except OSError as exc:
+            raise BackupError("cannot open lock file %s: %s" % (self.lock_path, exc))
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            raise BackupError(
+                "another install or backup operation is in progress (lock: %s)" % self.lock_path
+            )
+        except OSError as exc:
+            os.close(fd)
+            raise BackupError("cannot lock %s: %s" % (self.lock_path, exc))
+        self.fd = fd
+
+    def _cleanup_uncommitted(self):
+        if self.created_lock:
+            try:
+                os.unlink(self.lock_path)
+            except OSError:
+                pass
+            self.created_lock = False
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+        if self.created_state_dir:
+            try:
+                os.rmdir(self.state_dir)
+            except OSError:
+                pass
+            self.created_state_dir = False
+
+    def __enter__(self):
+        if self.mode == "create":
+            if not os.path.isdir(self.state_dir) or os.path.islink(self.state_dir):
+                raise BackupError("state directory does not exist: %s" % self.state_dir)
+            self._acquire_fd(create=True)
+            return self
+
+        # restore mode: check lock first if install.lock exists, then require empty/nonexistent target
+        try:
+            if os.path.lexists(self.state_dir):
+                if os.path.islink(self.state_dir) or not os.path.isdir(self.state_dir):
+                    raise BackupError("restore target is not a directory: %s" % self.state_dir)
+                if os.path.lexists(self.lock_path):
+                    self._acquire_fd(create=False)
+                    raise BackupError("restore target is not empty: %s" % self.state_dir)
+                if os.listdir(self.state_dir):
+                    raise BackupError("restore target is not empty: %s" % self.state_dir)
+            else:
+                parent = os.path.dirname(self.state_dir)
+                if parent and not os.path.isdir(parent):
+                    raise BackupError("parent directory for STATE_DIR does not exist: %s" % parent)
+                os.mkdir(self.state_dir, 0o700)
+                self.created_state_dir = True
+
+            self._acquire_fd(create=True)
+            self.created_lock = True
+            # Re-check after acquiring lock in case something raced before lock creation
+            others = [n for n in os.listdir(self.state_dir) if n != "install.lock"]
+            if others:
+                raise BackupError("restore target is not empty: %s" % self.state_dir)
+            return self
+        except Exception:
+            self._cleanup_uncommitted()
+            raise
+
+    def mark_committed(self):
+        self.committed = True
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.mode == "restore" and not self.committed:
+            self._cleanup_uncommitted()
+            return False
+
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+        return False
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            buf = f.read(1024 * 1024)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
+
+
+def _run_qemu_img(args, desc):
+    res = subprocess.run(["qemu-img"] + args, capture_output=True, text=True)
+    if res.returncode != 0:
+        msg = (res.stderr or res.stdout or "").strip()
+        raise BackupError("%s failed: %s" % (desc, msg or ("exit %d" % res.returncode)))
+    return res.stdout
+
+
+def _qemu_info(path, backing_chain=False):
+    args = ["info", "--output=json"]
+    if backing_chain:
+        args.append("--backing-chain")
+    args.append(path)
+    out = _run_qemu_img(args, "qemu-img info %s" % os.path.basename(path))
+    try:
+        return json.loads(out)
+    except ValueError as exc:
+        raise BackupError("invalid qemu-img JSON for %s: %s" % (path, exc))
+
+
+def _qemu_check(path):
+    _run_qemu_img(["check", "-q", path], "qemu-img check %s" % os.path.basename(path))
+
+
+def _is_safe_leaf_name(name):
+    return (
+        bool(name)
+        and name not in (".", "..")
+        and "/" not in name
+        and "\\" not in name
+        and "\x00" not in name
+        and bool(SAFE_NAME_RE.match(name))
+    )
+
+
+def _is_subpath(path, parent):
+    path_r = os.path.realpath(path)
+    parent_r = os.path.realpath(parent)
+    return path_r == parent_r or path_r.startswith(parent_r + os.sep)
+
+
+def _check_regular_file(path, label):
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise BackupError("missing %s (%s): %s" % (label, path, exc))
+    if not stat.S_ISREG(st.st_mode):
+        raise BackupError("%s must be a regular file: %s" % (label, path))
+    if st.st_mode & 0o7000:
+        raise BackupError("%s has special permission bits set: %s" % (label, path))
+    return st
+
+
+def _collect_create_sources(state_dir, box_conf):
+    vmd = os.path.join(state_dir, "vm")
+    secrets_dir = os.path.join(state_dir, "secrets")
+    progress_dir = os.path.join(state_dir, "progress")
+
+    if not os.path.isdir(vmd) or os.path.islink(vmd):
+        raise BackupError("missing VM directory: %s" % vmd)
+    if not os.path.isdir(secrets_dir) or os.path.islink(secrets_dir):
+        raise BackupError("missing secrets directory: %s" % secrets_dir)
+
+    sources = {}  # archive_path -> abs_source_path
+    dirs = {}     # archive_dir -> mode (int)
+    backing_chain = []
+
+    dirs["vm"] = stat.S_IMODE(os.lstat(vmd).st_mode) & 0o777
+    dirs["secrets"] = 0o700
+
+    # Required VM files
+    for ap in VM_REQUIRED_FILES:
+        src = os.path.join(state_dir, ap)
+        _check_regular_file(src, ap)
+        sources[ap] = os.path.abspath(src)
+
+    # Optional allowlisted VM files
+    for ap in VM_OPTIONAL_FILES:
+        src = os.path.join(state_dir, ap)
+        if os.path.lexists(src):
+            _check_regular_file(src, ap)
+            sources[ap] = os.path.abspath(src)
+
+    # Inspect disk.qcow2 + full backing chain (including external or absolute backing paths)
+    disk_path = sources["vm/disk.qcow2"]
+    chain = _qemu_info(disk_path, backing_chain=True)
+    if not isinstance(chain, list) or not chain:
+        raise BackupError("unexpected qemu-img backing-chain output for disk.qcow2")
+
+    real_to_archive = {os.path.realpath(v): k for k, v in sources.items()}
+    vmd_real = os.path.realpath(vmd)
+    chain_archive_paths = []
+    for idx, entry in enumerate(chain):
+        fn = entry.get("filename")
+        if not fn:
+            raise BackupError("missing filename in backing chain entry %d" % idx)
+        real_fn = os.path.realpath(fn)
+        _check_regular_file(real_fn, "disk backing file")
+        if idx == 0:
+            ap = "vm/disk.qcow2"
+        elif real_fn in real_to_archive:
+            ap = real_to_archive[real_fn]
+        else:
+            base = os.path.basename(real_fn)
+            if not _is_safe_leaf_name(base) or base in VM_DISALLOWED_NAMES:
+                base = "backing-%d.qcow2" % idx
+            ap = "vm/%s" % base
+            if os.path.dirname(real_fn) != vmd_real or ap in sources:
+                if ap in sources:
+                    ap = "vm/backing-%d-%s" % (idx, base)
+            sources[ap] = real_fn
+            real_to_archive[real_fn] = ap
+        chain_archive_paths.append(ap)
+
+        fmt = entry.get("format")
+        if fmt == "qcow2":
+            _qemu_check(real_fn)
+
+    for idx in range(len(chain) - 1):
+        child_entry = chain[idx]
+        backing_entry = chain[idx + 1]
+        bfmt = child_entry.get("backing-filename-format") or backing_entry.get("format") or "qcow2"
+        if bfmt not in ALLOWED_BACKING_FORMATS:
+            raise BackupError("unsupported backing format %r for %s" % (bfmt, chain_archive_paths[idx]))
+        backing_chain.append({
+            "child": chain_archive_paths[idx],
+            "backing": chain_archive_paths[idx + 1],
+            "backing_format": bfmt,
+        })
+
+    # Check OpenCore qcow2 images too
+    for ap, src in list(sources.items()):
+        if ap.startswith("vm/opencore-") and ap.endswith(".qcow2"):
+            _qemu_check(src)
+
+    # Secrets: require SMBIOS identity files and archive all regular files in secrets/
+    for ap in SECRETS_REQUIRED_FILES:
+        src = os.path.join(state_dir, ap)
+        _check_regular_file(src, ap)
+    for name in sorted(os.listdir(secrets_dir)):
+        if not _is_safe_leaf_name(name):
+            raise BackupError("unsafe filename in secrets/: %r" % name)
+        src = os.path.join(secrets_dir, name)
+        _check_regular_file(src, "secrets/%s" % name)
+        sources["secrets/%s" % name] = os.path.abspath(src)
+
+    # Progress markers (optional)
+    if os.path.isdir(progress_dir) and not os.path.islink(progress_dir):
+        prog_files = sorted(os.listdir(progress_dir))
+        if prog_files:
+            dirs["progress"] = stat.S_IMODE(os.lstat(progress_dir).st_mode) & 0o777
+            for name in prog_files:
+                if not _is_safe_leaf_name(name):
+                    raise BackupError("unsafe filename in progress/: %r" % name)
+                src = os.path.join(progress_dir, name)
+                _check_regular_file(src, "progress/%s" % name)
+                sources["progress/%s" % name] = os.path.abspath(src)
+
+    # Config: archive $BOX_CONF if it exists as a regular file (ignore /dev/null etc.)
+    archived_box_conf = None
+    if box_conf and os.path.lexists(box_conf):
+        st = os.lstat(box_conf)
+        if stat.S_ISREG(st.st_mode):
+            if st.st_mode & 0o7000:
+                raise BackupError("BOX_CONF has special permission bits set: %s" % box_conf)
+            dirs["config"] = 0o700
+            sources["config/box.conf"] = os.path.abspath(box_conf)
+            archived_box_conf = os.path.abspath(box_conf)
+
+    return dirs, sources, backing_chain, archived_box_conf
+
+
+def _validate_age_file_arg(path, flag):
+    if path == "-":
+        raise BackupError("%s cannot be '-' (stdin is used for the archive stream)" % flag)
+    if not os.path.isfile(path) or not os.access(path, os.R_OK):
+        raise BackupError("cannot read %s file: %s" % (flag, path))
+
+
+def create_backup(state_dir, box_conf, vm_name, out_file, recipients, recipients_files, identities, passphrase):
+    os.umask(0o077)
+    if not out_file or out_file == "-":
+        raise BackupError("backup FILE must be a filesystem path")
+    out_abs = os.path.abspath(out_file)
+    out_dir = os.path.dirname(out_abs)
+    if not os.path.isdir(out_dir):
+        raise BackupError("output directory does not exist: %s" % out_dir)
+    if os.path.lexists(out_abs):
+        raise BackupError("refusing to overwrite existing backup file: %s" % out_abs)
+    if _is_subpath(out_abs, state_dir):
+        raise BackupError("backup FILE cannot be inside STATE_DIR: %s" % out_abs)
+
+    if passphrase and (recipients or recipients_files or identities):
+        raise BackupError("--passphrase cannot be combined with --recipient, --recipients-file, or --identity")
+    if not (passphrase or recipients or recipients_files or identities):
+        raise BackupError(
+            "specify encryption key(s) with -r/--recipient, -R/--recipients-file, -i/--identity, or -p/--passphrase"
+        )
+    for rf in recipients_files:
+        _validate_age_file_arg(rf, "--recipients-file")
+    for idf in identities:
+        _validate_age_file_arg(idf, "--identity")
+
+    age_cmd = ["age", "--encrypt"]
+    if passphrase:
+        age_cmd.append("--passphrase")
+    for r in recipients:
+        age_cmd.extend(["-r", r])
+    for rf in recipients_files:
+        age_cmd.extend(["-R", rf])
+    for idf in identities:
+        age_cmd.extend(["-i", idf])
+
+    with StateLock(state_dir, mode="create"):
+        dirs, sources, backing_chain, archived_box_conf = _collect_create_sources(state_dir, box_conf)
+
+        files_meta = {}
+        for ap in sorted(sources):
+            src = sources[ap]
+            st = os.lstat(src)
+            files_meta[ap] = {
+                "size": st.st_size,
+                "mode": stat.S_IMODE(st.st_mode) & 0o777,
+                "sha256": _sha256_file(src),
+            }
+
+        manifest = {
+            "format": FORMAT_NAME,
+            "version": FORMAT_VERSION,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "vm_name": vm_name,
+            "source_state_dir": os.path.abspath(state_dir),
+            "source_box_conf": archived_box_conf,
+            "dirs": dirs,
+            "files": files_meta,
+            "backing_chain": backing_chain,
+        }
+
+        stage = tempfile.mkdtemp(prefix=".imessage-box-backup-stage.")
+        tmp_out = None
+        try:
+            # Stage contains ONLY manifest.json, file list, empty dirs, and symlinks (no cleartext data copies).
+            manifest_path = os.path.join(stage, "manifest.json")
+            with open(manifest_path, "wb") as f:
+                f.write((json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+            os.chmod(manifest_path, 0o600)
+
+            tar_entries = ["manifest.json"]
+            for d in sorted(dirs):
+                dp = os.path.join(stage, d)
+                os.mkdir(dp, 0o700)
+                os.chmod(dp, dirs[d])
+                tar_entries.append(d)
+                for ap in sorted(sources):
+                    if ap.startswith(d + "/"):
+                        os.symlink(sources[ap], os.path.join(stage, ap))
+                        tar_entries.append(ap)
+
+            list_path = os.path.join(stage, ".files.list")
+            with open(list_path, "wb") as f:
+                f.write(b"\x00".join(e.encode("utf-8") for e in tar_entries) + b"\x00")
+
+            fd, tmp_out = tempfile.mkstemp(prefix=".backup.", suffix=".age.tmp", dir=out_dir)
+            os.close(fd)
+            os.chmod(tmp_out, 0o600)
+
+            tar_cmd = [
+                "tar",
+                "--format=posix",
+                "--sparse",
+                "--numeric-owner",
+                "-h",
+                "-cf",
+                "-",
+                "-C",
+                stage,
+                "--no-recursion",
+                "--null",
+                "-T",
+                list_path,
+            ]
+            age_full = age_cmd + ["-o", tmp_out]
+
+            tar_proc = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                age_proc = subprocess.Popen(
+                    age_full,
+                    stdin=tar_proc.stdout,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+            except Exception:
+                tar_proc.kill()
+                tar_proc.wait()
+                raise
+            # Close parent copy so tar receives SIGPIPE if age exits early.
+            tar_proc.stdout.close()
+
+            tar_err_chunks = []
+
+            def _drain_tar_err():
+                while True:
+                    chunk = tar_proc.stderr.read(4096)
+                    if not chunk:
+                        break
+                    tar_err_chunks.append(chunk)
+
+            t = threading.Thread(target=_drain_tar_err, daemon=True)
+            t.start()
+            _, age_err = age_proc.communicate()
+            tar_rc = tar_proc.wait()
+            t.join(timeout=5)
+            tar_proc.stderr.close()
+
+            if age_proc.returncode != 0:
+                err = (age_err or b"").decode("utf-8", errors="replace").strip()
+                raise BackupError("age encryption failed (exit %d): %s" % (age_proc.returncode, err))
+            if tar_rc != 0:
+                err = b"".join(tar_err_chunks).decode("utf-8", errors="replace").strip()
+                raise BackupError("tar failed (exit %d): %s" % (tar_rc, err))
+
+            os.chmod(tmp_out, 0o600)
+            _atomic_place_no_overwrite(tmp_out, out_abs)
+            tmp_out = None
+        finally:
+            _rmtree_force(stage)
+            if tmp_out and os.path.lexists(tmp_out):
+                try:
+                    os.unlink(tmp_out)
+                except OSError:
+                    pass
+
+    print("backup created: %s (%d files)" % (out_abs, len(files_meta)))
+
+
+def _validate_archive_member(member):
+    raw_name = member.name
+    if not raw_name or "\x00" in raw_name or "\\" in raw_name:
+        raise BackupError("unsafe archive entry name: %r" % raw_name)
+    if raw_name.startswith("/"):
+        raise BackupError("unsafe absolute archive entry: %r" % raw_name)
+
+    is_dir = member.isdir()
+    is_reg = member.isreg()
+    if not (is_dir or is_reg):
+        raise BackupError("unsafe archive entry type (%r) for %r" % (member.type, raw_name))
+
+    if member.mode & 0o7000:
+        raise BackupError("unsafe special mode bits (%o) on %r" % (member.mode, raw_name))
+    if member.size < 0:
+        raise BackupError("invalid negative size on %r" % raw_name)
+
+    clean = raw_name.rstrip("/") if is_dir else raw_name
+    if not clean or posixpath.normpath(clean) != clean:
+        raise BackupError("unsafe non-canonical archive entry: %r" % raw_name)
+    parts = clean.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise BackupError("unsafe path component in archive entry: %r" % raw_name)
+
+    if is_dir:
+        if len(parts) != 1 or parts[0] not in ALLOWED_TOP_DIRS:
+            raise BackupError("unexpected directory in archive: %r" % raw_name)
+        return clean, True
+
+    # Regular file
+    if clean == "manifest.json":
+        if member.size > MAX_MANIFEST_BYTES:
+            raise BackupError("manifest.json exceeds size limit")
+        return clean, False
+    if len(parts) != 2:
+        raise BackupError("unexpected archive entry depth: %r" % raw_name)
+    top, leaf = parts
+    if top not in ALLOWED_TOP_DIRS:
+        raise BackupError("unexpected archive top-level directory: %r" % raw_name)
+    if not _is_safe_leaf_name(leaf):
+        raise BackupError("unsafe archive filename: %r" % raw_name)
+    if top == "config" and leaf != "box.conf":
+        raise BackupError("unexpected file in config/: %r" % raw_name)
+    if top == "vm" and leaf in VM_DISALLOWED_NAMES:
+        raise BackupError("disallowed runtime file in vm/: %r" % raw_name)
+    return clean, False
+
+
+def _write_sparse_member(src_stream, dst_path, expected_size, mode, mtime):
+    h = hashlib.sha256()
+    total = 0
+    trailing_zero = False
+    fd = os.open(dst_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        while True:
+            chunk = src_stream.read(CHUNK_SIZE)
+            if not chunk:
+                break
+            h.update(chunk)
+            n = len(chunk)
+            total += n
+            is_zero = (chunk == ZERO_CHUNK) if n == CHUNK_SIZE else (chunk == b"\x00" * n)
+            if is_zero:
+                os.lseek(fd, n, os.SEEK_CUR)
+                trailing_zero = True
+            else:
+                view = memoryview(chunk)
+                written = 0
+                while written < n:
+                    written += os.write(fd, view[written:])
+                trailing_zero = False
+        if trailing_zero or total == 0:
+            os.ftruncate(fd, total)
+        if total != expected_size:
+            raise BackupError("truncated entry %s (got %d, expected %d)" % (dst_path, total, expected_size))
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+    try:
+        os.utime(dst_path, (mtime, mtime))
+    except OSError:
+        pass
+    return total, h.hexdigest()
+
+
+def _maybe_btrfs_nodatacow(path):
+    try:
+        res = subprocess.run(["stat", "-f", "-c", "%T", path], capture_output=True, text=True)
+        if res.returncode == 0 and res.stdout.strip() == "btrfs":
+            subprocess.run(["chattr", "+C", path], capture_output=True)
+    except OSError:
+        pass
+
+
+def _validate_and_rebase_disks(stage, manifest, extracted_files):
+    stage_vm = os.path.join(stage, "vm")
+    stage_vm_real = os.path.realpath(stage_vm)
+    chain_spec = manifest.get("backing_chain", [])
+    if not isinstance(chain_spec, list):
+        raise BackupError("invalid manifest backing_chain")
+
+    declared_backing = {}
+    for link in chain_spec:
+        if not isinstance(link, dict):
+            raise BackupError("invalid backing_chain entry in manifest")
+        child = link.get("child")
+        backing = link.get("backing")
+        bfmt = link.get("backing_format")
+        if (
+            not isinstance(child, str)
+            or not isinstance(backing, str)
+            or not child.startswith("vm/")
+            or not backing.startswith("vm/")
+            or child not in extracted_files
+            or backing not in extracted_files
+            or child == backing
+            or bfmt not in ALLOWED_BACKING_FORMATS
+        ):
+            raise BackupError("invalid backing_chain reference in manifest: %r" % (link,))
+        declared_backing[child] = (os.path.basename(backing), bfmt)
+
+    # Rebase any declared backing paths to relative filenames within vm/
+    for child, (rel_backing, bfmt) in declared_backing.items():
+        child_path = os.path.join(stage, child)
+        info = _qemu_info(child_path, backing_chain=False)
+        if info.get("format") != "qcow2":
+            raise BackupError("%s is not a valid qcow2 image" % child)
+        cur_backing = info.get("backing-filename")
+        cur_fmt = info.get("backing-filename-format")
+        if cur_backing != rel_backing or cur_fmt != bfmt:
+            orig_mode = extracted_files[child]["mode"]
+            if not (orig_mode & 0o200):
+                os.chmod(child_path, orig_mode | 0o200)
+            try:
+                _run_qemu_img(
+                    ["rebase", "-u", "-b", rel_backing, "-F", bfmt, child_path],
+                    "qemu-img rebase %s" % child,
+                )
+            finally:
+                os.chmod(child_path, orig_mode)
+
+    # Security audit EVERY qcow2 image in stage/vm so no undeclared or escaping backing file exists
+    for ap in sorted(extracted_files):
+        if not (ap.startswith("vm/") and ap.endswith(".qcow2")):
+            continue
+        p = os.path.join(stage, ap)
+        info = _qemu_info(p, backing_chain=False)
+        if info.get("format") != "qcow2":
+            raise BackupError("%s is not a valid qcow2 image" % ap)
+        bf = info.get("backing-filename")
+        if bf is not None:
+            if ap not in declared_backing:
+                raise BackupError("unsafe undeclared qcow2 backing file on %s: %r" % (ap, bf))
+            expected_rel, _ = declared_backing[ap]
+            if bf != expected_rel or "/" in bf or "\\" in bf or bf in (".", ".."):
+                raise BackupError("unsafe qcow2 backing path on %s: %r" % (ap, bf))
+            target = os.path.join(stage_vm, bf)
+            if not os.path.isfile(target) or os.path.dirname(os.path.realpath(target)) != stage_vm_real:
+                raise BackupError("qcow2 backing file escapes vm/: %r" % bf)
+
+    # Verify full backing chain of disk.qcow2 stays inside stage/vm and passes qemu-img check
+    disk_path = os.path.join(stage_vm, "disk.qcow2")
+    resolved = _qemu_info(disk_path, backing_chain=True)
+    if not isinstance(resolved, list) or not resolved:
+        raise BackupError("failed to resolve disk.qcow2 backing chain")
+    for entry in resolved:
+        fn = entry.get("filename")
+        if not fn or os.path.dirname(os.path.realpath(fn)) != stage_vm_real:
+            raise BackupError("resolved backing file escapes staging vm/: %r" % fn)
+        if entry.get("format") == "qcow2":
+            _qemu_check(fn)
+
+    for ap in sorted(extracted_files):
+        if ap.startswith("vm/opencore-") and ap.endswith(".qcow2"):
+            _qemu_check(os.path.join(stage, ap))
+
+
+def _check_restored_box_conf_hints(box_conf_path, state_dir):
+    """Read restored box.conf as plain text (never execute it) to print helpful migration hints."""
+    try:
+        with open(box_conf_path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read(65536)
+    except OSError:
+        return
+    m_state = re.search(r"^[ \t]*STATE_DIR[ \t]*=[ \t]*['\"]?([^'\"#\n]+?)['\"]?[ \t]*(?:#.*)?$", text, re.M)
+    if m_state:
+        cfg_state = m_state.group(1).strip()
+        if cfg_state and os.path.abspath(cfg_state) != os.path.abspath(state_dir):
+            print(
+                "WARN: restored %s sets STATE_DIR=%s (restored to %s); review before starting"
+                % (box_conf_path, cfg_state, state_dir),
+                file=sys.stderr,
+            )
+    m_bind = re.search(r"^[ \t]*BIND_ADDR[ \t]*=[ \t]*['\"]?([^'\"#\n]+?)['\"]?[ \t]*(?:#.*)?$", text, re.M)
+    if m_bind:
+        bind = m_bind.group(1).strip()
+        if bind and bind not in ("127.0.0.1", "0.0.0.0"):
+            print(
+                "WARN: restored %s sets BIND_ADDR=%s; verify this address exists on this host"
+                % (box_conf_path, bind),
+                file=sys.stderr,
+            )
+
+
+def restore_backup(state_dir, box_conf, in_file, identities, skip_config):
+    os.umask(0o077)
+    if not in_file or in_file == "-":
+        raise BackupError("backup FILE must be a filesystem path")
+    in_abs = os.path.abspath(in_file)
+    if not os.path.isfile(in_abs) or not os.access(in_abs, os.R_OK):
+        raise BackupError("backup file not found or unreadable: %s" % in_abs)
+
+    for idf in identities:
+        _validate_age_file_arg(idf, "--identity")
+
+    if not identities:
+        # Non-interactive restore requires -i/--identity so age -d does not hang waiting for a TTY passphrase.
+        has_tty = sys.stdin.isatty() or sys.stderr.isatty()
+        if has_tty:
+            try:
+                with open("/dev/tty", "rb"):
+                    pass
+            except OSError:
+                has_tty = False
+        if not has_tty:
+            raise BackupError(
+                "non-interactive restore requires -i/--identity FILE (or run interactively for passphrase)"
+            )
+
+    age_cmd = ["age", "--decrypt"]
+    for idf in identities:
+        age_cmd.extend(["-i", idf])
+    age_cmd.append(in_abs)
+
+    state_abs = os.path.abspath(state_dir)
+    state_parent = os.path.dirname(state_abs) or "."
+
+    with StateLock(state_abs, mode="restore") as lock:
+        stage = tempfile.mkdtemp(prefix=".imessage-box-restore.", dir=state_parent)
+        tmp_conf = None
+        committed_dirs = []
+        committed_conf = False
+        try:
+            # Prepare top-level stage dirs before extracting so btrfs nodatacow applies to vm/
+            os.mkdir(os.path.join(stage, "vm"), 0o700)
+            _maybe_btrfs_nodatacow(os.path.join(stage, "vm"))
+
+            age_proc = subprocess.Popen(
+                age_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            age_err_chunks = []
+
+            def _drain_age_err():
+                while True:
+                    chunk = age_proc.stderr.read(4096)
+                    if not chunk:
+                        break
+                    age_err_chunks.append(chunk)
+
+            err_thread = threading.Thread(target=_drain_age_err, daemon=True)
+            err_thread.start()
+
+            seen = set()
+            extracted_files = {}
+            dir_modes = {}
+            manifest_raw = None
+
+            try:
+                with tarfile.open(fileobj=age_proc.stdout, mode="r|") as tf:
+                    for member in tf:
+                        clean, is_dir = _validate_archive_member(member)
+                        if clean in seen:
+                            raise BackupError("duplicate archive entry: %r" % clean)
+                        seen.add(clean)
+                        mode = member.mode & 0o777
+                        if is_dir:
+                            dir_modes[clean] = mode
+                            dp = os.path.join(stage, clean)
+                            if not os.path.isdir(dp):
+                                os.mkdir(dp, 0o700)
+                            continue
+                        stream = tf.extractfile(member)
+                        if stream is None:
+                            raise BackupError("could not read archive entry: %r" % clean)
+                        if clean == "manifest.json":
+                            data = stream.read(MAX_MANIFEST_BYTES + 1)
+                            if len(data) > MAX_MANIFEST_BYTES or len(data) != member.size:
+                                raise BackupError("invalid or truncated manifest.json")
+                            manifest_raw = data
+                            continue
+                        top = clean.split("/", 1)[0]
+                        top_dir = os.path.join(stage, top)
+                        if not os.path.isdir(top_dir):
+                            os.mkdir(top_dir, 0o700)
+                        dst_path = os.path.join(stage, clean)
+                        size, digest = _write_sparse_member(stream, dst_path, member.size, mode, member.mtime)
+                        extracted_files[clean] = {"size": size, "mode": mode, "sha256": digest}
+
+                # Drain trailing tar zero-padding so age finishes authenticating the final AEAD chunk.
+                trailing = 0
+                while True:
+                    extra = age_proc.stdout.read(CHUNK_SIZE)
+                    if not extra:
+                        break
+                    trailing += len(extra)
+                    if trailing > MAX_TRAILING_BYTES or any(extra):
+                        raise BackupError("unexpected trailing data after archive end")
+            except Exception as exc:
+                if age_proc.poll() is None:
+                    age_proc.terminate()
+                try:
+                    age_proc.stdout.close()
+                except OSError:
+                    pass
+                age_proc.wait()
+                err_thread.join(timeout=5)
+                age_proc.stderr.close()
+                age_err = b"".join(age_err_chunks).decode("utf-8", errors="replace").strip()
+                if age_proc.returncode not in (0, -15) and age_err:
+                    raise BackupError("age decryption failed: %s" % age_err)
+                if isinstance(exc, BackupError):
+                    raise
+                raise BackupError("corrupt or unreadable archive: %s" % exc)
+
+            age_proc.stdout.close()
+            age_rc = age_proc.wait()
+            err_thread.join(timeout=5)
+            age_proc.stderr.close()
+            if age_rc != 0:
+                age_err = b"".join(age_err_chunks).decode("utf-8", errors="replace").strip()
+                raise BackupError("age decryption failed (exit %d): %s" % (age_rc, age_err))
+
+            if manifest_raw is None:
+                raise BackupError("archive is missing manifest.json")
+            try:
+                manifest = json.loads(manifest_raw.decode("utf-8"))
+            except ValueError as exc:
+                raise BackupError("invalid manifest.json: %s" % exc)
+            if (
+                not isinstance(manifest, dict)
+                or manifest.get("format") != FORMAT_NAME
+                or manifest.get("version") != FORMAT_VERSION
+            ):
+                raise BackupError("unsupported backup manifest format or version")
+
+            expected_files = manifest.get("files")
+            if not isinstance(expected_files, dict) or not expected_files:
+                raise BackupError("manifest.json has no files map")
+
+            if set(expected_files.keys()) != set(extracted_files.keys()):
+                missing = sorted(set(expected_files.keys()) - set(extracted_files.keys()))
+                extra = sorted(set(extracted_files.keys()) - set(expected_files.keys()))
+                raise BackupError("archive file list mismatch (missing=%s, extra=%s)" % (missing, extra))
+
+            for ap, exp in expected_files.items():
+                got = extracted_files[ap]
+                if not isinstance(exp, dict):
+                    raise BackupError("invalid manifest metadata for %s" % ap)
+                if got["size"] != exp.get("size"):
+                    raise BackupError("size mismatch for %s" % ap)
+                if got["mode"] != exp.get("mode"):
+                    raise BackupError("mode mismatch for %s" % ap)
+                if got["sha256"] != exp.get("sha256"):
+                    raise BackupError("checksum mismatch for %s" % ap)
+
+            for req in VM_REQUIRED_FILES + SECRETS_REQUIRED_FILES:
+                if req not in extracted_files:
+                    raise BackupError("archive missing required file: %s" % req)
+
+            _validate_and_rebase_disks(stage, manifest, extracted_files)
+
+            restore_conf = ("config/box.conf" in extracted_files) and (not skip_config)
+            box_conf_abs = os.path.abspath(box_conf) if box_conf else None
+            if restore_conf:
+                if not box_conf_abs:
+                    raise BackupError("BOX_CONF path is empty")
+                if os.path.lexists(box_conf_abs):
+                    raise BackupError(
+                        "target config already exists: %s (move it aside, change BOX_CONF, or pass --skip-config)"
+                        % box_conf_abs
+                    )
+                conf_parent = os.path.dirname(box_conf_abs)
+                if not os.path.isdir(conf_parent):
+                    raise BackupError("parent directory for BOX_CONF does not exist: %s" % conf_parent)
+
+            # Prepare empty runtime directories in staging before commit
+            for d in ("progress", "logs", "shots", "serve"):
+                dp = os.path.join(stage, d)
+                if not os.path.isdir(dp):
+                    os.mkdir(dp, 0o700)
+
+            # Set directory permissions (keep secrets/serve private 0700)
+            os.chmod(os.path.join(stage, "vm"), dir_modes.get("vm", 0o700) | 0o700)
+            os.chmod(os.path.join(stage, "secrets"), 0o700)
+            os.chmod(os.path.join(stage, "serve"), 0o700)
+            os.chmod(os.path.join(stage, "progress"), dir_modes.get("progress", 0o700) | 0o700)
+
+            # Transactional commit: stage box.conf in target parent, place without overwrite, rename state subdirs
+            if restore_conf:
+                staged_conf = os.path.join(stage, "config", "box.conf")
+                conf_mode = extracted_files["config/box.conf"]["mode"]
+                fd, tmp_conf = tempfile.mkstemp(prefix=".box.conf.", suffix=".tmp", dir=os.path.dirname(box_conf_abs))
+                try:
+                    with open(staged_conf, "rb") as sf, os.fdopen(fd, "wb") as df:
+                        shutil.copyfileobj(sf, df)
+                    os.chmod(tmp_conf, conf_mode)
+                except Exception:
+                    raise
+                _atomic_place_no_overwrite(tmp_conf, box_conf_abs)
+                tmp_conf = None
+                committed_conf = True
+
+            for sub in ("vm", "secrets", "progress", "logs", "shots", "serve"):
+                os.rename(os.path.join(stage, sub), os.path.join(state_abs, sub))
+                committed_dirs.append(sub)
+
+            os.chmod(state_abs, 0o700)
+            lock.mark_committed()
+        except Exception:
+            # Roll back any partial commit
+            for sub in reversed(committed_dirs):
+                try:
+                    os.rename(os.path.join(state_abs, sub), os.path.join(stage, sub))
+                except OSError:
+                    pass
+            if committed_conf and box_conf:
+                try:
+                    os.unlink(os.path.abspath(box_conf))
+                except OSError:
+                    pass
+            raise
+        finally:
+            if tmp_conf and os.path.lexists(tmp_conf):
+                try:
+                    os.unlink(tmp_conf)
+                except OSError:
+                    pass
+            _rmtree_force(stage)
+
+    if restore_conf:
+        _check_restored_box_conf_hints(box_conf_abs, state_abs)
+        print("restored state to %s and config to %s (%d files)" % (state_abs, box_conf_abs, len(extracted_files)))
+    else:
+        print("restored state to %s (%d files)" % (state_abs, len(extracted_files)))
+
+
+def main(argv):
+    p = argparse.ArgumentParser(prog="backup.py", add_help=True)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pc = sub.add_parser("create")
+    pc.add_argument("--state-dir", required=True)
+    pc.add_argument("--box-conf", required=True)
+    pc.add_argument("--vm-name", required=True)
+    pc.add_argument("--recipient", action="append", default=[])
+    pc.add_argument("--recipients-file", action="append", default=[])
+    pc.add_argument("--identity", action="append", default=[])
+    pc.add_argument("--passphrase", action="store_true")
+    pc.add_argument("file")
+
+    pr = sub.add_parser("restore")
+    pr.add_argument("--state-dir", required=True)
+    pr.add_argument("--box-conf", required=True)
+    pr.add_argument("--identity", action="append", default=[])
+    pr.add_argument("--skip-config", action="store_true")
+    pr.add_argument("file")
+
+    args = p.parse_args(argv)
+    try:
+        if args.cmd == "create":
+            create_backup(
+                state_dir=args.state_dir,
+                box_conf=args.box_conf,
+                vm_name=args.vm_name,
+                out_file=args.file,
+                recipients=args.recipient,
+                recipients_files=args.recipients_file,
+                identities=args.identity,
+                passphrase=args.passphrase,
+            )
+        else:
+            restore_backup(
+                state_dir=args.state_dir,
+                box_conf=args.box_conf,
+                in_file=args.file,
+                identities=args.identity,
+                skip_config=args.skip_config,
+            )
+    except BackupError as exc:
+        print("ERROR: %s" % exc, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

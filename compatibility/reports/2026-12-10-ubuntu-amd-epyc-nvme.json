@@ -1,0 +1,16 @@
+{
+  "cpu_model": "AMD EPYC",
+  "cpu_vendor": "amd",
+  "date": "2026-12-10",
+  "disk_bus": "nvme",
+  "distro": "ubuntu",
+  "distro_version": "24.04.4",
+  "kernel": "unknown",
+  "nested": true,
+  "qemu_version": "8.2.2",
+  "ram_bucket": "8-15gb",
+  "schema_version": 1,
+  "source": "REPORT.md#2026-12-10-run-b",
+  "stage": "complete",
+  "status": "working"
+}

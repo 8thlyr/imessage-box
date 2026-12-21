@@ -121,7 +121,9 @@ pkg_for() {
 
 preflight() {
   step "Checking the host"
-  local fail=0 virt cpu flags avail_mb free_gb pm check_dir
+  local fail=0 virt virt_container="" virt_hint="" cpu flags avail_mb free_gb pm check_dir
+  local sysroot=""
+  if [[ "$MODE" == check ]]; then sysroot="${IMESSAGE_BOX_SYSROOT:-}"; fi
   local missing=() pkgs=() c p devs need_sudo=0
   [[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]] || die "needs Linux on x86_64 (found $(uname -s) $(uname -m))"
   if [[ -f "$BOX_CONF" ]]; then
@@ -132,29 +134,59 @@ preflight() {
   if [[ "$BIND_SPEC" == lan ]]; then
     warn "BIND_ADDR=$BIND_ADDR (LAN): keep port $BB_PORT firewalled from the public internet"
   fi
-  flags="$(grep -m1 '^flags' /proc/cpuinfo)"
-  cpu="$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//')"
+  flags="$(grep -m1 '^flags' "${sysroot}/proc/cpuinfo")"
+  cpu="$(grep -m1 'model name' "${sysroot}/proc/cpuinfo" | cut -d: -f2- | sed 's/^ *//')"
   virt="$(systemd-detect-virt 2>/dev/null || true)"
+  [[ "$virt" == none ]] && virt=""
+  virt_container="$(systemd-detect-virt --container 2>/dev/null || true)"
+  [[ "$virt_container" == none ]] && virt_container=""
+  if [[ -z "$virt_container" ]]; then
+    case "$virt" in
+      lxc|lxc-libvirt|openvz|docker|podman|systemd-nspawn) virt_container="$virt" ;;
+    esac
+  fi
   pm="$(detect_pm)"
   log "CPU: $cpu; distro: $(. /etc/os-release; echo "${PRETTY_NAME:-?}"); package manager: $pm"
+  if [[ -n "$virt_container" ]]; then
+    if [[ "$virt_container" == lxc || "$virt_container" == lxc-libvirt ]]; then
+      die "this machine is an LXC container ($virt_container), not a full VM. imessage-box needs a Linux QEMU/KVM VM (for example a Debian VM on Proxmox VE with 'cpu: host' and nested KVM enabled; see ./proxmox.sh guide and docs/proxmox.md)."
+    fi
+    warn "container detected ($virt_container); a full Linux VM with nested KVM is recommended"
+  fi
+  if [[ -d "${sysroot}/etc/pve" ]] && have qm; then
+    log "Proxmox VE host detected: to prepare a Linux guest VM for nested virtualization, use ./proxmox.sh (see docs/proxmox.md)"
+  fi
   if ! grep -qwE 'vmx|svm' <<<"$flags"; then
-    if [[ -n "$virt" && "$virt" != none ]]; then
+    if [[ -n "$virt" ]]; then
+      if [[ "$virt" == kvm || "$virt" == qemu ]]; then
+        die "this machine is itself a VM ($virt) without nested virtualization. Enable nested KVM on the hypervisor host and expose CPU passthrough (on Proxmox VE: run './proxmox.sh check' and './proxmox.sh apply <vmid>' on the host while this VM is stopped, then cold-start it; see docs/proxmox.md), or use a cloud VM with nested virtualization / bare metal."
+      fi
       die "this machine is itself a VM ($virt) without nested virtualization. Turn on nested virtualization for it in your hypervisor or cloud (for example a GCP instance with --enable-nested-virtualization, an Azure Dv3/Ev3+ size, Proxmox 'cpu: host', or a bare-metal instance), then re-run."
     fi
     die "the CPU does not expose Intel VT-x or AMD-V; enable virtualization in the BIOS/UEFI"
   fi
-  grep -qw avx2 <<<"$flags" || die "the CPU lacks AVX2, which macOS Ventura needs"
-  if [[ ! -e /dev/kvm ]]; then
+  if ! grep -qw avx2 <<<"$flags"; then
+    if [[ -n "$virt" ]]; then
+      die "Ventura needs AVX2. If the host supports it, switch the VM CPU type to 'host' and cold-start the VM. On Proxmox VE see './proxmox.sh plan <vmid>'."
+    fi
+    die "the CPU lacks AVX2, which macOS Ventura needs"
+  fi
+  if [[ "$virt" == kvm || "$virt" == qemu ]]; then
+    virt_hint="host is a $virt VM; verify nested KVM on the hypervisor and VM 'cpu: host', e.g. './proxmox.sh check' on Proxmox"
+  elif [[ -n "$virt" ]]; then
+    virt_hint="host is a $virt VM, so nested virtualization may be off"
+  fi
+  if [[ ! -e "${sysroot}/dev/kvm" ]]; then
     local kvm_mod=kvm_intel
     grep -qw vmx <<<"$flags" || kvm_mod=kvm_amd
     if [[ "$MODE" == check ]]; then
-      warn "/dev/kvm is missing; load it with 'sudo modprobe $kvm_mod'${virt:+ (host is a $virt VM, so nested virtualization may be off)}"; fail=1
+      warn "/dev/kvm is missing; load it with 'sudo modprobe $kvm_mod'${virt_hint:+ ($virt_hint)}"; fail=1
     else
       run $SUDO modprobe "$kvm_mod" || true
-      [[ -e /dev/kvm || "$DRY_RUN" == 1 ]] || die "/dev/kvm is missing (kvm module not loaded${virt:+; host is a $virt VM, so nested virtualization may be off})"
+      [[ -e "${sysroot}/dev/kvm" || "$DRY_RUN" == 1 ]] || die "/dev/kvm is missing (kvm module not loaded${virt_hint:+; $virt_hint})"
     fi
   fi
-  if [[ -e /dev/kvm && ! ( -r /dev/kvm && -w /dev/kvm ) ]]; then
+  if [[ -e "${sysroot}/dev/kvm" && ! ( -r "${sysroot}/dev/kvm" && -w "${sysroot}/dev/kvm" ) ]]; then
     need_sudo=1
     if [[ "$MODE" == check ]]; then
       warn "no read/write access to /dev/kvm; fix with 'sudo usermod -aG kvm $(id -un)' (then re-login) or 'sudo setfacl -m u:$(id -un):rw /dev/kvm'"; fail=1
