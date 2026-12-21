@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zlib
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "lib"))
@@ -42,15 +43,42 @@ class TestBoxctlUnit(unittest.TestCase):
         with self.assertRaises(ValueError):
             boxctl.char_codes("\u2603")
 
-    def test_write_png_signature(self):
+    def test_screenshot_pixels(self):
         with tempfile.TemporaryDirectory() as d:
+            class Screen:
+                def getpeername(self):
+                    return os.path.join(d, "qmp.sock")
+
+                def run(self, command, filename):
+                    with open(filename, "wb") as f:
+                        f.write(self.frame)
+
+            q = Screen()
+            q.s = q
+            q.frame = b"P6\n9 2\n255\n"
+            with self.assertRaises(RuntimeError):
+                boxctl.screendump(q)
+            # Whitespace in the first pixel must survive PPM parsing. Width 9
+            # means two pixels in the first row contribute to the screen stats.
+            rgb = bytes(range(10, 64))
+            q.frame += rgb
+            self.assertEqual(boxctl.screen_stats(q)[:2], (23, 2))
             out = os.path.join(d, "test.png")
-            boxctl.write_png(out, 2, 2, bytes(2 * 2 * 3))
+            boxctl.write_png(out, *boxctl.screendump(q))
             with open(out, "rb") as f:
-                raw = f.read()
-            self.assertTrue(raw.startswith(b"\x89PNG\r\n\x1a\n"))
-            self.assertIn(b"IHDR", raw)
-            self.assertIn(b"IEND", raw)
+                self.assertEqual(f.read(8), b"\x89PNG\r\n\x1a\n")
+                compressed = bytearray()
+                while True:
+                    size = int.from_bytes(f.read(4), "big")
+                    tag = f.read(4)
+                    self.assertTrue(tag)
+                    data = f.read(size)
+                    self.assertEqual(int.from_bytes(f.read(4), "big"), zlib.crc32(tag + data))
+                    if tag == b"IDAT":
+                        compressed.extend(data)
+                    if tag == b"IEND":
+                        break
+            self.assertEqual(zlib.decompress(compressed), b"\0" + rgb[:27] + b"\0" + rgb[27:])
 
     def test_opencore_patching(self):
         with tempfile.TemporaryDirectory() as d:

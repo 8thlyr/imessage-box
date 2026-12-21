@@ -1,13 +1,25 @@
 #!/usr/bin/env bash
 # Is the box working? VM, BlueBubbles API and the iMessage account it detects.
+#   ./status.sh          full status (includes a 0.5 s live CPU sample)
+#   ./status.sh --fast   skip live CPU sampling and report ps average CPU (for health polling)
 # Exit status: 0 all good, 1 VM or BlueBubbles down, 2 up but not signed in to iMessage.
 set -uo pipefail
 . "$(dirname "$0")/lib/common.sh"
 
+FAST=0
+for a in "$@"; do
+  case "$a" in
+    --fast) FAST=1 ;;
+    -h|--help) sed -n '2,5p' "$0"; exit 0 ;;
+    *) die "unknown option: $a (see --help)" ;;
+  esac
+done
+
 rc=0
-if pid="$(vm_pid)"; then
-  read -r etime rss_kb pcpu < <(ps -o etime=,rss=,%cpu= -p "$pid")
-  live_cpu="$(python3 - "$pid" "${STATUS_CPU_SAMPLE_S:-0.5}" <<'EOF' 2>/dev/null || true
+if pid="$(vm_pid)" && read -r etime rss_kb pcpu < <(LC_ALL=C ps -o etime=,rss=,%cpu= -p "$pid"); then
+  cpu_note=" ps avg"
+  if (( ! FAST )); then
+    live_cpu="$(python3 - "$pid" "${STATUS_CPU_SAMPLE_S:-0.5}" <<'EOF' 2>/dev/null || true
 import os, sys, time
 pid, dt = sys.argv[1], float(sys.argv[2])
 def ticks():
@@ -21,9 +33,13 @@ t1, c1 = time.monotonic(), ticks()
 print(f"{max(0.0, (c1 - c0) / clk / max(t1 - t0, 1e-6) * 100.0):.1f}")
 EOF
 )"
-  [[ -n "$live_cpu" ]] && pcpu="$live_cpu"
-  printf 'VM           running (%s, pid %s, up %s, RSS %s MB, CPU %s%%)\n' \
-    "$VM_NAME" "$pid" "$etime" "$((rss_kb / 1024))" "$pcpu"
+    if [[ -n "$live_cpu" ]]; then
+      pcpu="$live_cpu"
+      cpu_note=""
+    fi
+  fi
+  printf 'VM           running (%s, pid %s, up %s, RSS %s MB, CPU %s%%%s)\n' \
+    "$VM_NAME" "$pid" "$etime" "$((rss_kb / 1024))" "$pcpu" "$cpu_note"
 else
   printf 'VM           not running\n'; rc=1
 fi
@@ -74,7 +90,11 @@ fi
 
 printf 'client URL   %s (password: %s)\n' "$(server_url)" "$SECRETS/bluebubbles-password"
 if vm_running; then
-  vnc_st="$(boxctl vnc-status "$QMP_SOCK" 2>/dev/null || echo unknown)"
+  if [[ -S "$QMP_SOCK" ]]; then
+    vnc_st="$(boxctl vnc-status "$QMP_SOCK" 2>/dev/null || echo unknown)"
+  else
+    vnc_st="unknown"
+  fi
   if [[ "$vnc_st" == on\ * ]]; then
     printf 'VNC          %s (password: %s; disable with ./vm.sh vnc off)\n' "$vnc_st" "$SECRETS/vnc-password"
   else

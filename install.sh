@@ -212,11 +212,8 @@ preflight() {
   if ! is_done macos-installed && (( free_gb < need_gb )); then
     warn "${free_gb} GB free under $check_dir; the install peaks at ~${peak_gb} GB (needs about ${need_gb} GB more; ${final_gb} stays in use afterwards). Free disk space or set STATE_DIR in box.conf"; fail=1
   fi
-  if [[ "$BIND_ADDR" != 127.0.0.1 && "$BIND_ADDR" != 0.0.0.0 ]] && have ip; then
-    local esc_bind="${BIND_ADDR//./\\.}"
-    if ! ip -o addr show | grep -qE "inet6? ${esc_bind}/"; then
-      warn "BIND_ADDR $BIND_ADDR is not on any local interface (check 'ip -br addr' or update BIND_ADDR in box.conf)"; fail=1
-    fi
+  if have ip && ! bind_addr_assigned "$BIND_ADDR"; then
+    warn "BIND_ADDR $BIND_ADDR is not on any local interface (check 'ip -br addr' or update BIND_ADDR in box.conf)"; fail=1
   fi
   if ! vm_running && have ss; then
     local entry var addr port
@@ -325,26 +322,63 @@ kvm_tuning() {
 
 # ------------------------------------------------------------------ downloads (cached)
 fetch() { # URL OUT SHA256
-  local url="$1" out="$2" sha="$3"
-  if [[ -f "$out" ]] && echo "$sha  $out" | sha256sum -c --quiet - 2>/dev/null; then return 0; fi
+  local url="$1" out="$2" sha="$3" rc=0 http_code=""
+  if [[ -f "$out" ]] && printf '%s  %s\n' "$sha" "$out" | sha256sum -c --quiet - 2>/dev/null; then return 0; fi
+  if [[ -f "$out.part" ]] && printf '%s  %s\n' "$sha" "$out.part" | sha256sum -c --quiet - 2>/dev/null; then
+    run mv -f "$out.part" "$out"
+    return 0
+  fi
   log "downloading $url"
-  run curl -fL --retry 3 -C - -o "$out.part" "$url"
+  local curl_args=(-fL --retry 3 -o "$out.part")
+  if [[ -s "$out.part" ]]; then
+    http_code="$(run curl "${curl_args[@]}" -C - -w '%{http_code}' "$url")" || rc=$?
+    # Some mirrors ignore Range (curl 33) or reject the offset (HTTP 416).
+    if (( rc == 33 )) || [[ "$http_code" == 416 ]]; then
+      warn "resume rejected for $url; restarting full download"
+      run curl "${curl_args[@]}" "$url"
+    elif (( rc != 0 )); then
+      return "$rc"
+    fi
+  else
+    run curl "${curl_args[@]}" "$url"
+  fi
   [[ "$DRY_RUN" == 1 ]] && return 0
-  echo "$sha  $out.part" | sha256sum -c --quiet - || { rm -f "$out.part"; die "checksum mismatch for $url"; }
-  mv "$out.part" "$out"
+  printf '%s  %s\n' "$sha" "$out.part" | sha256sum -c --quiet - || { rm -f "$out.part"; die "checksum mismatch for $url"; }
+  mv -f "$out.part" "$out"
 }
 
 downloads() {
   step "Downloading (cached in $CACHE_DIR)"
   local pids=() p fail=0
-  if [[ ! -f "$OSXKVM/OpenCore/OpenCore.qcow2" ]]; then
+  # Apple recovery needs OSX-KVM's fetch script, but not the other two archives.
+  if [[ ! -f "$OSXKVM/OpenCore/OpenCore.qcow2" || ! -f "$INSTALLER_IMG" ]]; then
     (
-      log "OSX-KVM @ ${OSXKVM_COMMIT:0:12}"
-      run rm -rf "$OSXKVM.tmp"
-      run git init -q "$OSXKVM.tmp"
-      run git -C "$OSXKVM.tmp" fetch -q --depth 1 "$OSXKVM_REPO" "$OSXKVM_COMMIT"
-      run git -C "$OSXKVM.tmp" checkout -q FETCH_HEAD
-      run mv "$OSXKVM.tmp" "$OSXKVM"
+      if [[ ! -f "$OSXKVM/OpenCore/OpenCore.qcow2" ]]; then
+        log "OSX-KVM @ ${OSXKVM_COMMIT:0:12}"
+        run rm -rf "$OSXKVM.tmp"
+        run git init -q "$OSXKVM.tmp"
+        run git -C "$OSXKVM.tmp" fetch -q --depth 1 "$OSXKVM_REPO" "$OSXKVM_COMMIT"
+        run git -C "$OSXKVM.tmp" checkout -q FETCH_HEAD
+        run mv "$OSXKVM.tmp" "$OSXKVM"
+      fi
+      if [[ ! -f "$INSTALLER_IMG" ]]; then
+        run mkdir -p "$MACOS_DIR"
+        if [[ ! -f "$MACOS_DIR/BaseSystem.dmg.ok" || ! -s "$MACOS_DIR/BaseSystem.dmg" ]]; then
+          run rm -f "$MACOS_DIR/BaseSystem.dmg.ok"
+          log "macOS $MACOS recovery image from Apple (~700 MB, verified against Apple's chunklist)"
+          run rm -f "$MACOS_DIR/BaseSystem.dmg" "$MACOS_DIR/BaseSystem.chunklist"
+          if [[ "$DRY_RUN" == 1 ]]; then
+            run boxctl fetch-macos "$OSXKVM/fetch-macOS-v2.py" "$MACOS" "$MACOS_DIR"
+          else
+            boxctl fetch-macos "$OSXKVM/fetch-macOS-v2.py" "$MACOS" "$MACOS_DIR" > "$LOGS/fetch-macos.log" 2>&1 \
+              || die "macOS download failed; see $LOGS/fetch-macos.log"
+            grep -q 'Image verification complete' "$LOGS/fetch-macos.log" \
+              || die "macOS recovery image failed verification; see $LOGS/fetch-macos.log"
+          fi
+          run touch "$MACOS_DIR/BaseSystem.dmg.ok"
+        fi
+        convert_installer
+      fi
     ) &
     pids+=($!)
   fi
@@ -368,23 +402,6 @@ EOF
   pids+=($!)
   for p in "${pids[@]}"; do wait "$p" || fail=1; done
   (( fail == 0 )) || die "one or more downloads failed"
-  if [[ ! -f "$INSTALLER_IMG" ]]; then
-    run mkdir -p "$MACOS_DIR"
-    if [[ ! -f "$MACOS_DIR/BaseSystem.dmg.ok" ]]; then
-      log "macOS $MACOS recovery image from Apple (~700 MB, verified against Apple's chunklist)"
-      run rm -f "$MACOS_DIR/BaseSystem.dmg" "$MACOS_DIR/BaseSystem.chunklist"
-      if [[ "$DRY_RUN" == 1 ]]; then
-        run boxctl fetch-macos "$OSXKVM/fetch-macOS-v2.py" "$MACOS" "$MACOS_DIR"
-      else
-        boxctl fetch-macos "$OSXKVM/fetch-macOS-v2.py" "$MACOS" "$MACOS_DIR" > "$LOGS/fetch-macos.log" 2>&1 \
-          || die "macOS download failed; see $LOGS/fetch-macos.log"
-        grep -q 'Image verification complete' "$LOGS/fetch-macos.log" \
-          || die "macOS recovery image failed verification; see $LOGS/fetch-macos.log"
-      fi
-      run touch "$MACOS_DIR/BaseSystem.dmg.ok"
-    fi
-    convert_installer
-  fi
   ok "downloads ready"
 }
 
@@ -497,12 +514,26 @@ EOF
 SERVER_PID=""
 start_server() {
   if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" 2>/dev/null; then return 0; fi
-  python3 "$LIB/boxctl.py" serve "$SERVE" "$PROV_PORT" "$(cat "$SECRETS/prov-token")" "$EVENTS" > >(tee -a "$LOGS/provision-server.log") 2>&1 &
+  local ready="$LOGS/provision-server.ready" i
+  rm -f "$ready"
+  python3 "$LIB/boxctl.py" serve "$SERVE" "$PROV_PORT" "$(cat "$SECRETS/prov-token")" "$EVENTS" "$ready" > >(tee -a "$LOGS/provision-server.log") 2>&1 &
   SERVER_PID=$!
-  sleep 1
-  kill -0 "$SERVER_PID" 2>/dev/null || die "install server could not start on 127.0.0.1:$PROV_PORT; see $LOGS/provision-server.log"
+  # Only this child can signal success. An unrelated listener isn't readiness.
+  for ((i = 0; i < 100; i++)); do
+    kill -0 "$SERVER_PID" 2>/dev/null || break
+    if [[ -f "$ready" ]]; then rm -f "$ready"; return 0; fi
+    sleep 0.05
+  done
+  die "install server could not start on 127.0.0.1:$PROV_PORT; see $LOGS/provision-server.log"
 }
-stop_server() { if [[ -n "$SERVER_PID" ]]; then kill "$SERVER_PID" 2>/dev/null || true; fi; }
+stop_server() {
+  if [[ -n "$SERVER_PID" ]]; then
+    kill "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+    SERVER_PID=""
+    rm -f "$LOGS/provision-server.ready"
+  fi
+}
 cleanup() {
   stop_server
   if [[ "$MODE" != check && "$DRY_RUN" != 1 ]]; then

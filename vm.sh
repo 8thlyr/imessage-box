@@ -93,11 +93,12 @@ cmd_start() {
   [[ -n "$mode" ]] || mode="$(cat "$VMD/boot-mode" 2>/dev/null || echo run)"
   if pid="$(vm_pid)"; then log "$VM_NAME already running (pid $pid)"; return 0; fi
   [[ -f "$VMD/disk.qcow2" && -f "$VMD/opencore-$mode.qcow2" ]] || die "VM not built yet; run ./install.sh"
-  if [[ "$BIND_ADDR" != 127.0.0.1 && "$BIND_ADDR" != 0.0.0.0 ]]; then
-    # e.g. a tailnet IP: wait for it to come up at boot
-    for _ in $(seq 1 60); do ip -o addr show | grep -q "inet6\? $BIND_ADDR/" && break; sleep 2; done
-    ip -o addr show | grep -q "inet6\? $BIND_ADDR/" || die "BIND_ADDR $BIND_ADDR is not on any interface"
-  fi
+  # A tailnet address may not be up yet at boot.
+  local tries=60
+  until bind_addr_assigned "$BIND_ADDR"; do
+    (( tries-- > 0 )) || die "BIND_ADDR $BIND_ADDR is not on any interface"
+    sleep 2
+  done
   port_free "$BIND_ADDR" "$BB_PORT" || die "port $BIND_ADDR:$BB_PORT is in use (set BB_PORT in box.conf)"
   if vnc_at_start "$mode"; then
     port_free "$BIND_ADDR" "$VNC_PORT" || die "port $BIND_ADDR:$VNC_PORT is in use (set VNC_PORT in box.conf)"
