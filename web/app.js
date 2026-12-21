@@ -297,6 +297,7 @@
 
     var state = {
       token: "",
+      sessionGen: 0,
       autoRefresh: true,
       pollTimer: null,
       theme: "auto",
@@ -320,8 +321,12 @@
       configDirty: false,
 
       savingConfig: false,
+      saveController: null,
       restarting: false,
+      restartController: null,
       capturingShot: false,
+      shotSeq: 0,
+      shotController: null,
 
       lastShotBlob: null,
       shotObjectUrl: null,
@@ -433,7 +438,44 @@
       applyTheme(next);
     }
 
+    function resetStatusDisplay() {
+      if (els.statusSummary) {
+        els.statusSummary.setAttribute("data-state", "loading");
+      }
+      setText(els.statusHeadline, "Loading status...");
+      setText(els.statusDetail, "Fetching VM and BlueBubbles state.");
+      setText(els.statusAction, "");
+      setHidden(els.statusAction, true);
+      setText(els.secondaryDiagnostics, "");
+      setHidden(els.secondaryDiagnostics, true);
+
+      setText(els.valVmState, "Loading");
+      setText(els.valVmPid, "-");
+      setText(els.valVmUptime, "-");
+      setText(els.valVmRss, "-");
+      setText(els.valVmCpu, "-");
+      setText(els.valDisk, "-");
+      setText(els.valService, "-");
+      setText(els.valVnc, "-");
+
+      setText(els.valBbInstalled, "Loading");
+      setText(els.valBbReachable, "-");
+      setText(els.valBbSignedIn, "-");
+      setText(els.valBbVersion, "-");
+      setText(els.valBbOs, "-");
+      setText(els.valBbPrivateApi, "-");
+      setText(els.valBbHelper, "-");
+    }
+
     function clearScreenshot() {
+      state.shotSeq += 1;
+      abortController(state.shotController);
+      state.shotController = null;
+      state.capturingShot = false;
+      if (els.btnShotCapture) {
+        els.btnShotCapture.disabled = false;
+        setText(els.btnShotCapture, "Capture screenshot");
+      }
       if (state.shotObjectUrl && URLObj && typeof URLObj.revokeObjectURL === "function") {
         URLObj.revokeObjectURL(state.shotObjectUrl);
       }
@@ -459,16 +501,34 @@
     }
 
     function showAuthGate(errorMessage) {
+      state.sessionGen += 1;
       stopPolling();
+      state.returnFocusEl = null;
+      closeConfirmDialog();
+
       abortController(state.statusController);
       abortController(state.logsController);
       abortController(state.configController);
+      abortController(state.saveController);
+      abortController(state.restartController);
+      abortController(state.shotController);
       state.statusController = null;
       state.logsController = null;
       state.configController = null;
+      state.saveController = null;
+      state.restartController = null;
+      state.shotController = null;
+
+      state.statusSeq += 1;
+      state.logsSeq += 1;
+      state.configSeq += 1;
       state.statusInFlight = false;
       state.logsInFlight = false;
       state.configInFlight = false;
+      state.savingConfig = false;
+      state.restarting = false;
+      state.capturingShot = false;
+
       state.lastStatus = null;
       state.lastStatusAt = null;
       state.logLines = [];
@@ -478,9 +538,33 @@
       state.token = "";
       safeStorageRemove(sessionStore, TOKEN_STORAGE_KEY);
 
+      if (els.btnRefresh) {
+        els.btnRefresh.disabled = false;
+      }
+      if (els.btnLogsRefresh) {
+        els.btnLogsRefresh.disabled = false;
+      }
+      if (els.btnConfigReload) {
+        els.btnConfigReload.disabled = false;
+      }
+      if (els.btnConfigSave) {
+        setText(els.btnConfigSave, "Save configuration");
+      }
+      if (els.btnRestart) {
+        els.btnRestart.disabled = false;
+        setText(els.btnRestart, "Restart VM");
+      }
+
+      resetStatusDisplay();
       writeConfigInputs(null);
       clearConfigFieldErrors();
       syncConfigDirtyState();
+      if (els.logsFilter) {
+        els.logsFilter.value = "";
+      }
+      setHidden(els.btnLogsClearFilter, true);
+      setText(els.logsError, "");
+      setHidden(els.logsError, true);
       setText(els.logsOutput, "Loading events...");
       setText(els.logsMeta, "Not loaded");
       clearScreenshot();
@@ -565,7 +649,14 @@
         fetchOpts.signal = opts.signal;
       }
 
+      var reqGen = state.sessionGen;
       var response = await fetchFn(path, fetchOpts);
+
+      if (reqGen !== state.sessionGen) {
+        var staleErr = new Error("Session changed");
+        staleErr.name = "AbortError";
+        throw staleErr;
+      }
 
       if (response.status === 401 || response.status === 403) {
         showAuthGate("Session token was rejected. Paste the current token from ./web.sh.");
@@ -716,6 +807,7 @@
         abortController(state.statusController);
       }
 
+      var gen = state.sessionGen;
       var seq = ++state.statusSeq;
       var controller = AbortControllerCtor ? new AbortControllerCtor() : null;
       state.statusController = controller;
@@ -730,7 +822,7 @@
           signal: controller ? controller.signal : undefined
         });
 
-        if (seq !== state.statusSeq || !state.token) {
+        if (gen !== state.sessionGen || seq !== state.statusSeq || !state.token) {
           return null;
         }
 
@@ -741,7 +833,7 @@
         setText(els.lastUpdated, "Updated " + formatTime(state.lastStatusAt));
         return data;
       } catch (err) {
-        if (isAbortError(err) || err.authFailed || seq !== state.statusSeq) {
+        if (isAbortError(err) || err.authFailed || gen !== state.sessionGen || seq !== state.statusSeq) {
           return null;
         }
         showErrorBanner("Could not refresh status: " + err.message);
@@ -758,7 +850,7 @@
         }
         return null;
       } finally {
-        if (seq === state.statusSeq) {
+        if (gen === state.sessionGen && seq === state.statusSeq) {
           state.statusInFlight = false;
           state.statusController = null;
           if (els.btnRefresh) {
@@ -814,6 +906,7 @@
         abortController(state.logsController);
       }
 
+      var gen = state.sessionGen;
       var seq = ++state.logsSeq;
       var controller = AbortControllerCtor ? new AbortControllerCtor() : null;
       state.logsController = controller;
@@ -827,7 +920,7 @@
           method: "GET",
           signal: controller ? controller.signal : undefined
         });
-        if (seq !== state.logsSeq || !state.token) {
+        if (gen !== state.sessionGen || seq !== state.logsSeq || !state.token) {
           return null;
         }
         if (!Array.isArray(data.lines)) {
@@ -840,7 +933,7 @@
         renderLogs();
         return state.logLines;
       } catch (err) {
-        if (isAbortError(err) || err.authFailed || seq !== state.logsSeq) {
+        if (isAbortError(err) || err.authFailed || gen !== state.sessionGen || seq !== state.logsSeq) {
           return null;
         }
         setText(els.logsError, "Could not load guest events: " + err.message);
@@ -848,10 +941,12 @@
         if (!state.logsLoaded) {
           setText(els.logsOutput, "Guest events unavailable.");
           setText(els.logsMeta, "Unavailable");
+        } else if (els.logsMeta && String(els.logsMeta.textContent || "").indexOf("(stale)") === -1) {
+          setText(els.logsMeta, String(els.logsMeta.textContent || "") + " (stale)");
         }
         return null;
       } finally {
-        if (seq === state.logsSeq) {
+        if (gen === state.sessionGen && seq === state.logsSeq) {
           state.logsInFlight = false;
           state.logsController = null;
           if (els.btnLogsRefresh) {
@@ -962,7 +1057,7 @@
 
     async function refreshConfig(options) {
       var opts = options || {};
-      if (!state.token) {
+      if (!state.token || state.savingConfig) {
         return null;
       }
       if (state.configInFlight && !opts.manual) {
@@ -972,6 +1067,7 @@
         abortController(state.configController);
       }
 
+      var gen = state.sessionGen;
       var seq = ++state.configSeq;
       var controller = AbortControllerCtor ? new AbortControllerCtor() : null;
       state.configController = controller;
@@ -985,31 +1081,44 @@
           method: "GET",
           signal: controller ? controller.signal : undefined
         });
-        if (seq !== state.configSeq || !state.token) {
+        if (gen !== state.sessionGen || seq !== state.configSeq || state.savingConfig || !state.token) {
           return null;
         }
         var checked = validateConfig(data);
         if (!checked.valid) {
           throw new Error("Server returned unexpected configuration values.");
         }
+        var wasDirty = state.configDirty;
         state.savedConfig = checked.values;
 
-        if (!state.configDirty) {
+        if (!wasDirty) {
           writeConfigInputs(checked.values);
           clearConfigFieldErrors();
-        } else if (opts.manual) {
-          showConfigFeedback("Reloaded server values. Your unsaved edits were kept; select Reset to discard them.");
+          if (opts.manual) {
+            showConfigFeedback("Reloaded configuration from server.");
+          }
+          syncConfigDirtyState();
+        } else {
+          syncConfigDirtyState();
+          if (!state.configDirty) {
+            writeConfigInputs(checked.values);
+            clearConfigFieldErrors();
+            if (opts.manual) {
+              showConfigFeedback("Reloaded server values; they match your current edits.");
+            }
+          } else if (opts.manual) {
+            showConfigFeedback("Reloaded server values. Your unsaved edits were kept; select Reset to discard them.");
+          }
         }
-        syncConfigDirtyState();
         return checked.values;
       } catch (err) {
-        if (isAbortError(err) || err.authFailed || seq !== state.configSeq) {
+        if (isAbortError(err) || err.authFailed || gen !== state.sessionGen || seq !== state.configSeq) {
           return null;
         }
         showConfigFeedback("Could not load configuration: " + err.message);
         return null;
       } finally {
-        if (seq === state.configSeq) {
+        if (gen === state.sessionGen && seq === state.configSeq) {
           state.configInFlight = false;
           state.configController = null;
           if (els.btnConfigReload) {
@@ -1072,6 +1181,14 @@
       if (state.savingConfig || !state.token) {
         return;
       }
+      var gen = state.sessionGen;
+      state.configSeq += 1;
+      abortController(state.configController);
+      state.configController = null;
+      state.configInFlight = false;
+
+      var controller = AbortControllerCtor ? new AbortControllerCtor() : null;
+      state.saveController = controller;
       state.savingConfig = true;
       if (els.btnConfigSave) {
         els.btnConfigSave.disabled = true;
@@ -1092,9 +1209,10 @@
             RAM_MB: values.RAM_MB,
             CPUS: values.CPUS,
             NICE: values.NICE
-          }
+          },
+          signal: controller ? controller.signal : undefined
         });
-        if (!state.token) {
+        if (gen !== state.sessionGen || !state.token) {
           return;
         }
         state.savedConfig = {
@@ -1102,25 +1220,39 @@
           CPUS: values.CPUS,
           NICE: values.NICE
         };
-        writeConfigInputs(state.savedConfig);
-        clearConfigFieldErrors();
+        var cur = readConfigInputs();
+        var matchesSubmitted = (
+          String(cur.RAM_MB).trim() === String(values.RAM_MB) &&
+          String(cur.CPUS).trim() === String(values.CPUS) &&
+          String(cur.NICE).trim() === String(values.NICE)
+        );
+        if (matchesSubmitted) {
+          writeConfigInputs(state.savedConfig);
+          clearConfigFieldErrors();
+        }
         var msg = data && typeof data.message === "string" && data.message.trim()
           ? data.message.trim()
           : "Configuration saved. Run ./vm.sh apply-config in a terminal to activate.";
+        if (!matchesSubmitted) {
+          msg += " Your newer edits are still unsaved.";
+        }
         showConfigFeedback(msg);
       } catch (err) {
-        if (!err.authFailed) {
+        if (!isAbortError(err) && !err.authFailed && gen === state.sessionGen) {
           showConfigFeedback("Save failed: " + err.message);
         }
       } finally {
-        state.savingConfig = false;
-        if (els.btnConfigSave) {
-          setText(els.btnConfigSave, "Save configuration");
+        if (gen === state.sessionGen) {
+          state.savingConfig = false;
+          state.saveController = null;
+          if (els.btnConfigSave) {
+            setText(els.btnConfigSave, "Save configuration");
+          }
+          if (els.btnConfigReload) {
+            els.btnConfigReload.disabled = state.configInFlight;
+          }
+          syncConfigDirtyState();
         }
-        if (els.btnConfigReload) {
-          els.btnConfigReload.disabled = state.configInFlight;
-        }
-        syncConfigDirtyState();
       }
     }
 
@@ -1162,6 +1294,9 @@
       if (state.restarting || !state.token) {
         return;
       }
+      var gen = state.sessionGen;
+      var controller = AbortControllerCtor ? new AbortControllerCtor() : null;
+      state.restartController = controller;
       state.restarting = true;
       if (els.btnRestart) {
         els.btnRestart.disabled = true;
@@ -1173,9 +1308,10 @@
       try {
         var data = await apiRequest("/api/restart", {
           method: "POST",
-          json: {}
+          json: {},
+          signal: controller ? controller.signal : undefined
         });
-        if (!state.token) {
+        if (gen !== state.sessionGen || !state.token) {
           return;
         }
         var msg = data && typeof data.message === "string" && data.message.trim()
@@ -1184,15 +1320,18 @@
         showActionFeedback(msg);
         await refreshStatus({ manual: true });
       } catch (err) {
-        if (!err.authFailed) {
+        if (!isAbortError(err) && !err.authFailed && gen === state.sessionGen) {
           showActionFeedback("");
           showErrorBanner("VM restart failed: " + err.message);
         }
       } finally {
-        state.restarting = false;
-        if (els.btnRestart) {
-          els.btnRestart.disabled = false;
-          setText(els.btnRestart, "Restart VM");
+        if (gen === state.sessionGen) {
+          state.restarting = false;
+          state.restartController = null;
+          if (els.btnRestart) {
+            els.btnRestart.disabled = false;
+            setText(els.btnRestart, "Restart VM");
+          }
         }
       }
     }
@@ -1216,6 +1355,10 @@
       if (state.capturingShot || !state.token) {
         return;
       }
+      var gen = state.sessionGen;
+      var seq = ++state.shotSeq;
+      var controller = AbortControllerCtor ? new AbortControllerCtor() : null;
+      state.shotController = controller;
       state.capturingShot = true;
       if (els.btnShotCapture) {
         els.btnShotCapture.disabled = true;
@@ -1228,9 +1371,10 @@
         var blob = await apiRequest("/api/shot", {
           method: "POST",
           json: {},
-          binary: true
+          binary: true,
+          signal: controller ? controller.signal : undefined
         });
-        if (!state.token) {
+        if (gen !== state.sessionGen || seq !== state.shotSeq || !state.token) {
           return;
         }
         if (!blob || blob.size === 0) {
@@ -1243,6 +1387,9 @@
         if (typeof createImageBitmapFn === "function" && els.shotCanvas && typeof els.shotCanvas.getContext === "function") {
           var bitmap = await createImageBitmapFn(blob);
           try {
+            if (gen !== state.sessionGen || seq !== state.shotSeq || !state.token) {
+              return;
+            }
             els.shotCanvas.width = bitmap.width;
             els.shotCanvas.height = bitmap.height;
             var ctx = els.shotCanvas.getContext("2d");
@@ -1286,15 +1433,18 @@
         setHidden(els.btnShotDownload, false);
         setHidden(els.btnShotClear, false);
       } catch (err) {
-        if (!err.authFailed) {
+        if (!isAbortError(err) && !err.authFailed && gen === state.sessionGen && seq === state.shotSeq) {
           setText(els.shotError, "Screenshot failed: " + err.message);
           setHidden(els.shotError, false);
         }
       } finally {
-        state.capturingShot = false;
-        if (els.btnShotCapture) {
-          els.btnShotCapture.disabled = false;
-          setText(els.btnShotCapture, "Capture screenshot");
+        if (gen === state.sessionGen && seq === state.shotSeq) {
+          state.capturingShot = false;
+          state.shotController = null;
+          if (els.btnShotCapture) {
+            els.btnShotCapture.disabled = false;
+            setText(els.btnShotCapture, "Capture screenshot");
+          }
         }
       }
     }
@@ -1312,7 +1462,7 @@
       doc.body.removeChild(link);
       if (typeof URLObj.revokeObjectURL === "function") {
         if (typeof win.setTimeout === "function") {
-          win.setTimeout(function () { URLObj.revokeObjectURL(dlUrl); }, 0);
+          win.setTimeout(function () { URLObj.revokeObjectURL(dlUrl); }, 1000);
         } else {
           URLObj.revokeObjectURL(dlUrl);
         }
@@ -1325,6 +1475,7 @@
         showAuthGate("Enter the session token printed by ./web.sh.");
         return false;
       }
+      state.sessionGen += 1;
       state.token = token;
       safeStorageSet(sessionStore, TOKEN_STORAGE_KEY, token);
       showWorkspace();

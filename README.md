@@ -228,6 +228,8 @@ The host waits for at least three failed checks over 150 seconds before acting. 
 BlueBubbles over guest SSH before deciding whether to restart the app or the VM. It leaves
 a stopped VM alone and won't restart just because you're signed out. By default it waits
 five minutes between attempts and allows three attempts per hour, including failed ones.
+If recovery stopped a manual VM but couldn't restart it, the next eligible check will
+retry. Use `./recover.sh reset` to cancel that retry before leaving the VM off.
 For a systemd-managed VM, see `./recover.sh privilege` for permissions scoped to restarting
 this one service. A manual VM doesn't need that permission.
 
@@ -258,7 +260,9 @@ sudo systemctl enable --now imessage-box.service
 ```
 
 Restore requires an empty or missing state directory. Pass `--skip-config` to keep an
-existing destination config. For a manual VM, use `./vm.sh start` instead of the last
+existing destination config. A `STATE_DIR` set in `box.conf` takes precedence over a
+value exported in the shell. To restore elsewhere, point `BOX_CONF` at a fresh config path
+and set `STATE_DIR` explicitly. For a manual VM, use `./vm.sh start` instead of the last
 two commands. Check `./status.sh` and verify sign-in before retiring the original disk.
 
 ### Update the host and BlueBubbles
@@ -268,7 +272,8 @@ to fetch the upstream revision and compare versions. `./update.sh` fast-forwards
 scripts and installs the pinned, checksum-verified BlueBubbles release if needed. It checks
 the server API and attempts rollback on failure. `./update.sh --rollback` undoes the last
 recorded update, including BlueBubbles configuration if the app changed. It does not upgrade
-macOS. Restart a running web console to load new code.
+macOS. Restart a running web console to load new code. Stopping the console during a VM
+restart doesn't cancel the restart. Wait for it to finish before starting maintenance.
 
 ## Commands
 
@@ -401,6 +406,14 @@ state/              per-box disks, secrets, logs (gitignored, mode 0700)
 ```
 
 </details>
+
+## Running the checks
+
+[CI](.github/workflows/ci.yml) runs on pull requests and pushes to `master`. It checks the
+shell scripts, console JavaScript and hardware reports before installing test dependencies.
+To run the tests locally, use `python3 -m unittest discover -s tests -v` from the repository
+root. The live QMP test starts a temporary diskless QEMU process. You don't need a macOS
+installation or an Apple account. Tests that require unavailable host tools report a skip.
 
 ## Licensing and terms
 

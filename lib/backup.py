@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Encrypted host-migration backup and restore for imessage-box (Python 3.8+ stdlib)."""
 import argparse
+from contextlib import contextmanager
 import errno
 import fcntl
 import hashlib
@@ -9,6 +10,7 @@ import os
 import posixpath
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -64,6 +66,85 @@ class BackupError(Exception):
     pass
 
 
+class _Interrupted(BaseException):
+    def __init__(self, signum):
+        self.signum = signum
+        super().__init__("interrupted by signal %d" % signum)
+
+
+_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+_pending = None
+_interrupted_sig = None
+
+
+def _interrupt(signum, _frame):
+    global _interrupted_sig
+    if _pending is not None:
+        _pending.append(signum)
+        return
+    if _interrupted_sig is None:
+        _interrupted_sig = signum
+    # A second signal must not interrupt cleanup.
+    for sig in _SIGNALS:
+        signal.signal(sig, signal.SIG_IGN)
+    raise _Interrupted(_interrupted_sig)
+
+
+def _check_interrupted():
+    if _interrupted_sig is not None:
+        raise _Interrupted(_interrupted_sig)
+
+
+def _make_unraisablehook(orig_hook):
+    def _hook(unraisable):
+        global _interrupted_sig
+        if unraisable.exc_type is _Interrupted and isinstance(unraisable.exc_value, _Interrupted):
+            if _interrupted_sig is None:
+                _interrupted_sig = unraisable.exc_value.signum
+            return
+        if orig_hook is not None:
+            orig_hook(unraisable)
+
+    return _hook
+
+
+@contextmanager
+def _acquiring():
+    """Don't cancel between creating a resource and recording how to clean it up."""
+    global _pending
+    pending = _pending = []
+    try:
+        yield
+    finally:
+        _pending = None
+        if pending:
+            _interrupt(pending[0], None)
+
+
+def _terminate_proc(proc):
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def _print_stdout(msg):
+    try:
+        print(msg, flush=True)
+    except BrokenPipeError:
+        # Redirect stdout to devnull so Python's shutdown flush does not print
+        # "Exception ignored while flushing sys.stdout" and exit 120.
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+            os.close(devnull)
+        except OSError:
+            pass
+
+
 def _rmtree_force(path):
     if not path or not os.path.lexists(path):
         return
@@ -112,13 +193,26 @@ class StateLock:
         self.created_state_dir = False
         self.created_lock = False
         self.committed = False
+        self.disk_fd = None
 
-    def _acquire_fd(self, create):
+    def _acquire_fd(self, create, excl=False):
         flags = os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW
         if create:
             flags |= os.O_CREAT
+            if excl:
+                flags |= os.O_EXCL
         try:
             fd = os.open(self.lock_path, flags, 0o600)
+        except FileExistsError:
+            if excl:
+                raise
+            raise BackupError("cannot open lock file %s" % self.lock_path)
+        except FileNotFoundError:
+            if not create:
+                raise BackupError(
+                    "another install or backup operation is in progress (lock: %s)" % self.lock_path
+                )
+            raise BackupError("cannot open lock file %s: not found" % self.lock_path)
         except OSError as exc:
             raise BackupError("cannot open lock file %s: %s" % (self.lock_path, exc))
         try:
@@ -131,7 +225,62 @@ class StateLock:
         except OSError as exc:
             os.close(fd)
             raise BackupError("cannot lock %s: %s" % (self.lock_path, exc))
+        try:
+            fd_st = os.fstat(fd)
+            path_st = os.lstat(self.lock_path)
+        except OSError:
+            os.close(fd)
+            raise BackupError(
+                "another install or backup operation is in progress (lock: %s)" % self.lock_path
+            )
+        if fd_st.st_ino != path_st.st_ino or fd_st.st_dev != path_st.st_dev:
+            os.close(fd)
+            raise BackupError(
+                "another install or backup operation is in progress (lock: %s)" % self.lock_path
+            )
         self.fd = fd
+
+    def _create_locked_restore_lock(self):
+        """Create and lock install.lock atomically so it is never visible unlocked."""
+        parent = os.path.dirname(self.state_dir) or "."
+        tmp_lock = None
+        fd = None
+        try:
+            fd, tmp_lock = tempfile.mkstemp(prefix=".imessage-box-lock.", dir=parent)
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.link(tmp_lock, self.lock_path)
+            self.fd = fd
+            self.created_lock = True
+            fd = None
+            return True
+        except FileExistsError:
+            return False
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                raise BackupError(
+                    "another install or backup operation is in progress (lock: %s)" % self.lock_path
+                )
+            if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS, errno.EXDEV, errno.EOPNOTSUPP):
+                raise BackupError("cannot create lock file %s: %s" % (self.lock_path, exc))
+            # Fallback when parent is read-only or link across mountpoint is unsupported.
+            try:
+                self._acquire_fd(create=True, excl=True)
+                self.created_lock = True
+                return True
+            except FileExistsError:
+                return False
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if tmp_lock and os.path.lexists(tmp_lock):
+                try:
+                    os.unlink(tmp_lock)
+                except OSError:
+                    pass
 
     def _cleanup_uncommitted(self):
         if self.created_lock:
@@ -154,37 +303,50 @@ class StateLock:
             self.created_state_dir = False
 
     def __enter__(self):
+        self._enter_maintenance()
+        try:
+            self.disk_fd = os.open(self.state_dir, os.O_DIRECTORY | os.O_RDONLY)
+            try:
+                fcntl.flock(self.disk_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise BackupError("VM startup or disk maintenance in progress")
+            return self
+        except BaseException:
+            self.__exit__(*sys.exc_info())
+            raise
+
+    def _enter_maintenance(self):
         if self.mode == "create":
             if not os.path.isdir(self.state_dir) or os.path.islink(self.state_dir):
                 raise BackupError("state directory does not exist: %s" % self.state_dir)
             self._acquire_fd(create=True)
             return self
 
-        # restore mode: check lock first if install.lock exists, then require empty/nonexistent target
+        # restore mode: create target dir or validate existing dir, then atomically claim install.lock
         try:
-            if os.path.lexists(self.state_dir):
-                if os.path.islink(self.state_dir) or not os.path.isdir(self.state_dir):
-                    raise BackupError("restore target is not a directory: %s" % self.state_dir)
-                if os.path.lexists(self.lock_path):
-                    self._acquire_fd(create=False)
-                    raise BackupError("restore target is not empty: %s" % self.state_dir)
-                if os.listdir(self.state_dir):
-                    raise BackupError("restore target is not empty: %s" % self.state_dir)
-            else:
-                parent = os.path.dirname(self.state_dir)
-                if parent and not os.path.isdir(parent):
-                    raise BackupError("parent directory for STATE_DIR does not exist: %s" % parent)
+            try:
                 os.mkdir(self.state_dir, 0o700)
                 self.created_state_dir = True
+            except FileExistsError:
+                if os.path.islink(self.state_dir) or not os.path.isdir(self.state_dir):
+                    raise BackupError("restore target is not a directory: %s" % self.state_dir)
+            except FileNotFoundError:
+                parent = os.path.dirname(self.state_dir)
+                raise BackupError("parent directory for STATE_DIR does not exist: %s" % parent)
+            except OSError as exc:
+                raise BackupError("cannot create restore target %s: %s" % (self.state_dir, exc))
 
-            self._acquire_fd(create=True)
-            self.created_lock = True
-            # Re-check after acquiring lock in case something raced before lock creation
+            if not self._create_locked_restore_lock():
+                # install.lock already exists: probe whether another operation holds it.
+                self._acquire_fd(create=False)
+                raise BackupError("restore target is not empty: %s" % self.state_dir)
+
+            # Re-check after acquiring lock so pre-existing non-empty dirs are rejected.
             others = [n for n in os.listdir(self.state_dir) if n != "install.lock"]
             if others:
                 raise BackupError("restore target is not empty: %s" % self.state_dir)
             return self
-        except Exception:
+        except BaseException:
             self._cleanup_uncommitted()
             raise
 
@@ -192,6 +354,9 @@ class StateLock:
         self.committed = True
 
     def __exit__(self, exc_type, exc, tb):
+        if self.disk_fd is not None:
+            os.close(self.disk_fd)
+            self.disk_fd = None
         if self.mode == "restore" and not self.committed:
             self._cleanup_uncommitted()
             return False
@@ -209,6 +374,7 @@ def _sha256_file(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
         while True:
+            _check_interrupted()
             buf = f.read(1024 * 1024)
             if not buf:
                 break
@@ -314,6 +480,7 @@ def _collect_create_sources(state_dir, box_conf):
             raise BackupError("missing filename in backing chain entry %d" % idx)
         real_fn = os.path.realpath(fn)
         _check_regular_file(real_fn, "disk backing file")
+        fmt = entry.get("format")
         if idx == 0:
             ap = "vm/disk.qcow2"
         elif real_fn in real_to_archive:
@@ -321,7 +488,8 @@ def _collect_create_sources(state_dir, box_conf):
         else:
             base = os.path.basename(real_fn)
             if not _is_safe_leaf_name(base) or base in VM_DISALLOWED_NAMES:
-                base = "backing-%d.qcow2" % idx
+                ext = ".raw" if fmt == "raw" else ".qcow2"
+                base = "backing-%d%s" % (idx, ext)
             ap = "vm/%s" % base
             if os.path.dirname(real_fn) != vmd_real or ap in sources:
                 if ap in sources:
@@ -330,7 +498,6 @@ def _collect_create_sources(state_dir, box_conf):
             real_to_archive[real_fn] = ap
         chain_archive_paths.append(ap)
 
-        fmt = entry.get("format")
         if fmt == "qcow2":
             _qemu_check(real_fn)
 
@@ -454,9 +621,14 @@ def create_backup(state_dir, box_conf, vm_name, out_file, recipients, recipients
             "backing_chain": backing_chain,
         }
 
-        stage = tempfile.mkdtemp(prefix=".imessage-box-backup-stage.")
+        stage = None
         tmp_out = None
+        tar_proc = None
+        age_proc = None
+        t = None
         try:
+            with _acquiring():
+                stage = tempfile.mkdtemp(prefix=".imessage-box-backup-stage.")
             # Stage contains ONLY manifest.json, file list, empty dirs, and symlinks (no cleartext data copies).
             manifest_path = os.path.join(stage, "manifest.json")
             with open(manifest_path, "wb") as f:
@@ -478,10 +650,6 @@ def create_backup(state_dir, box_conf, vm_name, out_file, recipients, recipients
             with open(list_path, "wb") as f:
                 f.write(b"\x00".join(e.encode("utf-8") for e in tar_entries) + b"\x00")
 
-            fd, tmp_out = tempfile.mkstemp(prefix=".backup.", suffix=".age.tmp", dir=out_dir)
-            os.close(fd)
-            os.chmod(tmp_out, 0o600)
-
             tar_cmd = [
                 "tar",
                 "--format=posix",
@@ -497,22 +665,19 @@ def create_backup(state_dir, box_conf, vm_name, out_file, recipients, recipients
                 "-T",
                 list_path,
             ]
-            age_full = age_cmd + ["-o", tmp_out]
-
-            tar_proc = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            try:
-                age_proc = subprocess.Popen(
-                    age_full,
-                    stdin=tar_proc.stdout,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                )
-            except Exception:
-                tar_proc.kill()
-                tar_proc.wait()
-                raise
-            # Close parent copy so tar receives SIGPIPE if age exits early.
-            tar_proc.stdout.close()
+            with _acquiring():
+                try:
+                    fd, tmp_out = tempfile.mkstemp(prefix=".backup.", suffix=".age.tmp", dir=out_dir)
+                except OSError as exc:
+                    raise BackupError("cannot create temporary backup file in %s: %s" % (out_dir, exc))
+                # Write directly to the open file. A late-starting age process must
+                # never recreate an archive path that cancellation just removed.
+                with os.fdopen(fd, "wb") as output:
+                    tar_proc = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    age_proc = subprocess.Popen(
+                        age_cmd, stdin=tar_proc.stdout, stdout=output, stderr=subprocess.PIPE
+                    )
+                    tar_proc.stdout.close()
 
             tar_err_chunks = []
 
@@ -529,6 +694,7 @@ def create_backup(state_dir, box_conf, vm_name, out_file, recipients, recipients
             tar_rc = tar_proc.wait()
             t.join(timeout=5)
             tar_proc.stderr.close()
+            _check_interrupted()
 
             if age_proc.returncode != 0:
                 err = (age_err or b"").decode("utf-8", errors="replace").strip()
@@ -537,10 +703,26 @@ def create_backup(state_dir, box_conf, vm_name, out_file, recipients, recipients
                 err = b"".join(tar_err_chunks).decode("utf-8", errors="replace").strip()
                 raise BackupError("tar failed (exit %d): %s" % (tar_rc, err))
 
+            _check_interrupted()
             os.chmod(tmp_out, 0o600)
             _atomic_place_no_overwrite(tmp_out, out_abs)
             tmp_out = None
         finally:
+            _terminate_proc(age_proc)
+            _terminate_proc(tar_proc)
+            if t is not None and t.ident is not None:
+                try:
+                    t.join(timeout=2)
+                except RuntimeError:
+                    pass
+            for proc in (tar_proc, age_proc):
+                if proc is not None:
+                    for stream in (proc.stdin, proc.stdout, proc.stderr):
+                        if stream is not None:
+                            try:
+                                stream.close()
+                            except OSError:
+                                pass
             _rmtree_force(stage)
             if tmp_out and os.path.lexists(tmp_out):
                 try:
@@ -548,7 +730,7 @@ def create_backup(state_dir, box_conf, vm_name, out_file, recipients, recipients
                 except OSError:
                     pass
 
-    print("backup created: %s (%d files)" % (out_abs, len(files_meta)))
+    _print_stdout("backup created: %s (%d files)" % (out_abs, len(files_meta)))
 
 
 def _validate_archive_member(member):
@@ -606,6 +788,7 @@ def _write_sparse_member(src_stream, dst_path, expected_size, mode, mtime):
     fd = os.open(dst_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
         while True:
+            _check_interrupted()
             chunk = src_stream.read(CHUNK_SIZE)
             if not chunk:
                 break
@@ -653,6 +836,7 @@ def _validate_and_rebase_disks(stage, manifest, extracted_files):
         raise BackupError("invalid manifest backing_chain")
 
     declared_backing = {}
+    declared_raw_backings = set()
     for link in chain_spec:
         if not isinstance(link, dict):
             raise BackupError("invalid backing_chain entry in manifest")
@@ -671,6 +855,8 @@ def _validate_and_rebase_disks(stage, manifest, extracted_files):
         ):
             raise BackupError("invalid backing_chain reference in manifest: %r" % (link,))
         declared_backing[child] = (os.path.basename(backing), bfmt)
+        if bfmt == "raw":
+            declared_raw_backings.add(backing)
 
     # Rebase any declared backing paths to relative filenames within vm/
     for child, (rel_backing, bfmt) in declared_backing.items():
@@ -695,6 +881,8 @@ def _validate_and_rebase_disks(stage, manifest, extracted_files):
     # Security audit EVERY qcow2 image in stage/vm so no undeclared or escaping backing file exists
     for ap in sorted(extracted_files):
         if not (ap.startswith("vm/") and ap.endswith(".qcow2")):
+            continue
+        if ap in declared_raw_backings:
             continue
         p = os.path.join(stage, ap)
         info = _qemu_info(p, backing_chain=False)
@@ -789,21 +977,26 @@ def restore_backup(state_dir, box_conf, in_file, identities, skip_config):
     state_parent = os.path.dirname(state_abs) or "."
 
     with StateLock(state_abs, mode="restore") as lock:
-        stage = tempfile.mkdtemp(prefix=".imessage-box-restore.", dir=state_parent)
+        stage = None
         tmp_conf = None
         committed_dirs = []
         committed_conf = False
+        age_proc = None
+        err_thread = None
         try:
+            with _acquiring():
+                try:
+                    stage = tempfile.mkdtemp(prefix=".imessage-box-restore.", dir=state_parent)
+                except OSError as exc:
+                    raise BackupError("cannot create staging directory in %s: %s" % (state_parent, exc))
             # Prepare top-level stage dirs before extracting so btrfs nodatacow applies to vm/
             os.mkdir(os.path.join(stage, "vm"), 0o700)
             _maybe_btrfs_nodatacow(os.path.join(stage, "vm"))
 
-            age_proc = subprocess.Popen(
-                age_cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
+            with _acquiring():
+                age_proc = subprocess.Popen(
+                    age_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+                )
             age_err_chunks = []
 
             def _drain_age_err():
@@ -824,6 +1017,7 @@ def restore_backup(state_dir, box_conf, in_file, identities, skip_config):
             try:
                 with tarfile.open(fileobj=age_proc.stdout, mode="r|") as tf:
                     for member in tf:
+                        _check_interrupted()
                         clean, is_dir = _validate_archive_member(member)
                         if clean in seen:
                             raise BackupError("duplicate archive entry: %r" % clean)
@@ -838,50 +1032,64 @@ def restore_backup(state_dir, box_conf, in_file, identities, skip_config):
                         stream = tf.extractfile(member)
                         if stream is None:
                             raise BackupError("could not read archive entry: %r" % clean)
-                        if clean == "manifest.json":
-                            data = stream.read(MAX_MANIFEST_BYTES + 1)
-                            if len(data) > MAX_MANIFEST_BYTES or len(data) != member.size:
-                                raise BackupError("invalid or truncated manifest.json")
-                            manifest_raw = data
-                            continue
-                        top = clean.split("/", 1)[0]
-                        top_dir = os.path.join(stage, top)
-                        if not os.path.isdir(top_dir):
-                            os.mkdir(top_dir, 0o700)
-                        dst_path = os.path.join(stage, clean)
-                        size, digest = _write_sparse_member(stream, dst_path, member.size, mode, member.mtime)
-                        extracted_files[clean] = {"size": size, "mode": mode, "sha256": digest}
+                        with stream:
+                            if clean == "manifest.json":
+                                data = stream.read(MAX_MANIFEST_BYTES + 1)
+                                if len(data) > MAX_MANIFEST_BYTES or len(data) != member.size:
+                                    raise BackupError("invalid or truncated manifest.json")
+                                manifest_raw = data
+                            else:
+                                top = clean.split("/", 1)[0]
+                                top_dir = os.path.join(stage, top)
+                                if not os.path.isdir(top_dir):
+                                    os.mkdir(top_dir, 0o700)
+                                dst_path = os.path.join(stage, clean)
+                                size, digest = _write_sparse_member(stream, dst_path, member.size, mode, member.mtime)
+                                extracted_files[clean] = {"size": size, "mode": mode, "sha256": digest}
+                        _check_interrupted()
 
                 # Drain trailing tar zero-padding so age finishes authenticating the final AEAD chunk.
                 trailing = 0
                 while True:
+                    _check_interrupted()
                     extra = age_proc.stdout.read(CHUNK_SIZE)
                     if not extra:
                         break
                     trailing += len(extra)
                     if trailing > MAX_TRAILING_BYTES or any(extra):
                         raise BackupError("unexpected trailing data after archive end")
-            except Exception as exc:
-                if age_proc.poll() is None:
-                    age_proc.terminate()
+            except BaseException as exc:
+                _terminate_proc(age_proc)
                 try:
                     age_proc.stdout.close()
                 except OSError:
                     pass
-                age_proc.wait()
-                err_thread.join(timeout=5)
-                age_proc.stderr.close()
+                if err_thread.ident is not None:
+                    try:
+                        err_thread.join(timeout=5)
+                    except RuntimeError:
+                        pass
+                try:
+                    age_proc.stderr.close()
+                except OSError:
+                    pass
+                if isinstance(exc, _Interrupted):
+                    raise
+                _check_interrupted()
                 age_err = b"".join(age_err_chunks).decode("utf-8", errors="replace").strip()
                 if age_proc.returncode not in (0, -15) and age_err:
                     raise BackupError("age decryption failed: %s" % age_err)
                 if isinstance(exc, BackupError):
                     raise
-                raise BackupError("corrupt or unreadable archive: %s" % exc)
+                if isinstance(exc, Exception):
+                    raise BackupError("corrupt or unreadable archive: %s" % exc)
+                raise
 
             age_proc.stdout.close()
             age_rc = age_proc.wait()
             err_thread.join(timeout=5)
             age_proc.stderr.close()
+            _check_interrupted()
             if age_rc != 0:
                 age_err = b"".join(age_err_chunks).decode("utf-8", errors="replace").strip()
                 raise BackupError("age decryption failed (exit %d): %s" % (age_rc, age_err))
@@ -952,27 +1160,32 @@ def restore_backup(state_dir, box_conf, in_file, identities, skip_config):
             os.chmod(os.path.join(stage, "progress"), dir_modes.get("progress", 0o700) | 0o700)
 
             # Transactional commit: stage box.conf in target parent, place without overwrite, rename state subdirs
+            _check_interrupted()
             if restore_conf:
                 staged_conf = os.path.join(stage, "config", "box.conf")
                 conf_mode = extracted_files["config/box.conf"]["mode"]
-                fd, tmp_conf = tempfile.mkstemp(prefix=".box.conf.", suffix=".tmp", dir=os.path.dirname(box_conf_abs))
+                conf_parent = os.path.dirname(box_conf_abs)
                 try:
-                    with open(staged_conf, "rb") as sf, os.fdopen(fd, "wb") as df:
-                        shutil.copyfileobj(sf, df)
-                    os.chmod(tmp_conf, conf_mode)
-                except Exception:
-                    raise
-                _atomic_place_no_overwrite(tmp_conf, box_conf_abs)
-                tmp_conf = None
-                committed_conf = True
+                    with _acquiring():
+                        fd, tmp_conf = tempfile.mkstemp(prefix=".box.conf.", suffix=".tmp", dir=conf_parent)
+                except OSError as exc:
+                    raise BackupError("cannot write config in %s: %s" % (conf_parent, exc))
+                with os.fdopen(fd, "wb") as df, open(staged_conf, "rb") as sf:
+                    shutil.copyfileobj(sf, df)
+                os.chmod(tmp_conf, conf_mode)
+                with _acquiring():
+                    _atomic_place_no_overwrite(tmp_conf, box_conf_abs)
+                    tmp_conf = None
+                    committed_conf = True
 
             for sub in ("vm", "secrets", "progress", "logs", "shots", "serve"):
-                os.rename(os.path.join(stage, sub), os.path.join(state_abs, sub))
-                committed_dirs.append(sub)
+                with _acquiring():
+                    os.rename(os.path.join(stage, sub), os.path.join(state_abs, sub))
+                    committed_dirs.append(sub)
 
             os.chmod(state_abs, 0o700)
             lock.mark_committed()
-        except Exception:
+        except BaseException:
             # Roll back any partial commit
             for sub in reversed(committed_dirs):
                 try:
@@ -986,6 +1199,19 @@ def restore_backup(state_dir, box_conf, in_file, identities, skip_config):
                     pass
             raise
         finally:
+            _terminate_proc(age_proc)
+            if err_thread is not None and err_thread.ident is not None:
+                try:
+                    err_thread.join(timeout=2)
+                except RuntimeError:
+                    pass
+            if age_proc is not None:
+                for stream in (age_proc.stdout, age_proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
             if tmp_conf and os.path.lexists(tmp_conf):
                 try:
                     os.unlink(tmp_conf)
@@ -995,9 +1221,9 @@ def restore_backup(state_dir, box_conf, in_file, identities, skip_config):
 
     if restore_conf:
         _check_restored_box_conf_hints(box_conf_abs, state_abs)
-        print("restored state to %s and config to %s (%d files)" % (state_abs, box_conf_abs, len(extracted_files)))
+        _print_stdout("restored state to %s and config to %s (%d files)" % (state_abs, box_conf_abs, len(extracted_files)))
     else:
-        print("restored state to %s (%d files)" % (state_abs, len(extracted_files)))
+        _print_stdout("restored state to %s (%d files)" % (state_abs, len(extracted_files)))
 
 
 def main(argv):
@@ -1021,7 +1247,14 @@ def main(argv):
     pr.add_argument("--skip-config", action="store_true")
     pr.add_argument("file")
 
+    global _interrupted_sig
     args = p.parse_args(argv)
+    _interrupted_sig = None
+    orig_handlers = {sig: signal.signal(sig, _interrupt) for sig in _SIGNALS}
+    has_unraisablehook = hasattr(sys, "unraisablehook")
+    orig_unraisablehook = getattr(sys, "unraisablehook", None)
+    if has_unraisablehook:
+        sys.unraisablehook = _make_unraisablehook(orig_unraisablehook)
     try:
         if args.cmd == "create":
             create_backup(
@@ -1042,9 +1275,21 @@ def main(argv):
                 identities=args.identity,
                 skip_config=args.skip_config,
             )
+            print("Review %s before running ./vm.sh apply-config or ./vm.sh start." % args.box_conf, file=sys.stderr)
     except BackupError as exc:
+        if _interrupted_sig is not None:
+            print("ERROR: interrupted (signal %d)" % _interrupted_sig, file=sys.stderr)
+            return 128 + _interrupted_sig
         print("ERROR: %s" % exc, file=sys.stderr)
         return 1
+    except _Interrupted as exc:
+        print("ERROR: interrupted (signal %d)" % exc.signum, file=sys.stderr)
+        return 128 + exc.signum
+    finally:
+        if has_unraisablehook:
+            sys.unraisablehook = orig_unraisablehook
+        for sig, handler in orig_handlers.items():
+            signal.signal(sig, handler)
     return 0
 
 

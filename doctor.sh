@@ -44,15 +44,20 @@ fail_c() {
 }
 skip_c() { printf '%s[SKIP]%s %-12s %s\n' "$O_D" "$O_0" "$1" "$2"; }
 
-# Strip ANSI escapes, control chars, emails, URLs and secret-like key=value pairs.
+# Strip ANSI/OSC escapes, control chars, emails, URIs and secret-like key=value pairs.
 sanitize() {
   local s="$1"
-  s="$(printf '%s' "$s" | tr '\r\n\t' '   ' | sed -E \
-    -e $'s/\033\\[[0-9;]*[[:alpha:]]//g' \
-    -e 's#https?://[^[:space:]]+#[redacted-url]#g' \
-    -e 's/([A-Za-z0-9_]*([Pp]assword|PASSWORD|[Tt]oken|TOKEN|[Ss]ecret|SECRET))[=:][^[:space:],;)]+/\1=[redacted]/g' \
+  s="$(printf '%s' "$s" | LC_ALL=C tr '\r\n\t' '   ' | LC_ALL=C sed -E \
+    -e $'s#\033\\][^\007\033]*(\007|\033\\\\)##g' \
+    -e $'s#\033\\[[0-?]*[ -/]*[@-~]##g' \
+    -e 's#[A-Za-z][A-Za-z0-9+.-]*://[^[:space:]]+#[redacted-url]#g' \
+    -e 's/([Bb]earer|[Bb]asic)[[:space:]]+[^[:space:],;)]+/\1 [redacted]/g' \
+    -e 's/(^|[[:space:]])(-u|--user)[[:space:]]+[^[:space:]]+/\1\2 [redacted]/g' \
+    -e 's/([A-Za-z0-9_-]*([Pp]assword|[Pp]asswd|PASSWORD|PASSWD|[Tt]oken|TOKEN|[Ss]ecret|SECRET|[Aa]pi[_-]?[Kk]ey|API[_-]?KEY|[Aa]uthorization|AUTHORIZATION|[Cc]ookie|COOKIE))[[:space:]]*[=:][[:space:]]*[^[:space:],;)]+/\1=[redacted]/g' \
+    -e 's/(^|[^A-Za-z0-9_])(([A-Za-z0-9_-]*[_-])?[Pp][Ww])[[:space:]]*[=:][[:space:]]*[^[:space:],;)]+/\1\2=[redacted]/g' \
     -e 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/[redacted-email]/g' \
-    -e 's/  +/ /g; s/^ //; s/ $//')"
+    | LC_ALL=C tr -d '\000-\037\177' \
+    | LC_ALL=C sed -E 's/  +/ /g; s/^ //; s/ $//')"
   if (( ${#s} > 140 )); then s="${s:0:137}..."; fi
   printf '%s' "$s"
 }
@@ -83,6 +88,7 @@ is_public_ipv4() {
 }
 
 # ------------------------------------------------------------------ status JSON
+ST_OK=0
 ST_EXIT_CODE=""
 ST_VM_RUNNING="" ST_VM_PID="" ST_VM_UPTIME="" ST_VM_RSS_MB="" ST_VM_CPU_PERCENT=""
 ST_DISK_OVERLAY_BYTES="" ST_DISK_BASE_BYTES=""
@@ -167,7 +173,7 @@ collect_status() {
   local raw
   if have python3 && [[ -x "$STATUS_SH" ]]; then
     raw="$(BOX_CONF="$BOX_CONF" STATE_DIR="$STATE_DIR" "$STATUS_SH" --json --fast 2>/dev/null || true)"
-    if [[ -n "$raw" ]] && parse_status_json_py "$raw"; then return 0; fi
+    if [[ -n "$raw" ]] && parse_status_json_py "$raw"; then ST_OK=1; return 0; fi
     fail_c status "could not read box status" "run ./status.sh --json --fast for details"
   else
     fail_c status "python3 or status.sh is missing" "install python3 and check the project checkout"
@@ -555,8 +561,22 @@ check_vm_listener() {
   return 0
 }
 
+is_valid_port() {
+  local var="$1" port="$2"
+  is_uint "$port" || return 1
+  if [[ "$var" == VNC_PORT ]]; then
+    (( port >= 5900 && port <= 5999 ))
+  else
+    (( port >= 1 && port <= 65535 ))
+  fi
+}
+
 check_ports() {
   if [[ "$INSTALL_STATE" == uninstalled && "$PREFLIGHT_RAN" == 1 ]]; then
+    return 0
+  fi
+  if (( ! ST_OK )); then
+    skip_c ports "box status unavailable"
     return 0
   fi
   if ! have ss; then
@@ -564,26 +584,40 @@ check_ports() {
     return 0
   fi
   if [[ "$ST_VM_RUNNING" == true ]]; then
-    local bad=0 st
-    check_vm_listener "$BIND_ADDR" "$BB_PORT"; st=$?
-    if (( st == 1 )); then
-      fail_c ports "VM is running but nothing is listening on $BIND_ADDR:$BB_PORT" "restart the VM (./vm.sh restart)"
-      bad=1
-    elif (( st == 2 )); then
-      fail_c ports "$BIND_ADDR:$BB_PORT is held by another process (not VM pid $ST_VM_PID)" \
-        "stop the conflicting process or change BB_PORT in box.conf"
-      bad=1
+    local bad=0 active_ports=() st
+    if is_valid_port BB_PORT "$BB_PORT"; then
+      check_vm_listener "$BIND_ADDR" "$BB_PORT"; st=$?
+      if (( st == 1 )); then
+        fail_c ports "VM is running but nothing is listening on $BIND_ADDR:$BB_PORT" "restart the VM (./vm.sh restart)"
+        bad=1
+      elif (( st == 2 )); then
+        fail_c ports "$BIND_ADDR:$BB_PORT is held by another process (not VM pid $ST_VM_PID)" \
+          "stop the conflicting process or change BB_PORT in box.conf"
+        bad=1
+      else
+        active_ports+=("$BIND_ADDR:$BB_PORT")
+      fi
     fi
-    check_vm_listener 127.0.0.1 "$SSH_PORT"; st=$?
-    if (( st == 1 )); then
-      fail_c ports "VM is running but nothing is listening on 127.0.0.1:$SSH_PORT" "restart the VM (./vm.sh restart)"
-      bad=1
-    elif (( st == 2 )); then
-      fail_c ports "127.0.0.1:$SSH_PORT is held by another process (not VM pid $ST_VM_PID)" \
-        "stop the conflicting process or change SSH_PORT in box.conf"
-      bad=1
+    if is_valid_port SSH_PORT "$SSH_PORT"; then
+      check_vm_listener 127.0.0.1 "$SSH_PORT"; st=$?
+      if (( st == 1 )); then
+        fail_c ports "VM is running but nothing is listening on 127.0.0.1:$SSH_PORT" "restart the VM (./vm.sh restart)"
+        bad=1
+      elif (( st == 2 )); then
+        fail_c ports "127.0.0.1:$SSH_PORT is held by another process (not VM pid $ST_VM_PID)" \
+          "stop the conflicting process or change SSH_PORT in box.conf"
+        bad=1
+      else
+        active_ports+=("127.0.0.1:$SSH_PORT")
+      fi
     fi
-    (( ! bad )) && pass ports "VM listeners active on $BIND_ADDR:$BB_PORT and 127.0.0.1:$SSH_PORT"
+    if (( ! ${#active_ports[@]} && ! bad )); then
+      skip_c ports "port configuration invalid"
+    elif (( ! bad )); then
+      local joined="${active_ports[0]}"
+      (( ${#active_ports[@]} > 1 )) && joined+=" and ${active_ports[1]}"
+      pass ports "VM listeners active on $joined"
+    fi
     if [[ "$ST_VNC_ENABLED" == true && "$VNC_MODE" == ondemand ]]; then
       warn_c vnc "VNC listener is currently enabled (VNC_MODE=ondemand)" "run ./vm.sh vnc off when finished"
     fi
@@ -601,6 +635,7 @@ check_ports() {
       rest="${entry#*:}"
       addr="${rest%:*}"
       port="${rest##*:}"
+      is_valid_port "$var" "$port" || continue
       checked+=("$port")
       if ! port_free "$addr" "$port"; then
         fail_c ports "port $addr:$port is already in use" \
@@ -608,7 +643,11 @@ check_ports() {
         busy=1
       fi
     done
-    (( ! busy )) && pass ports "required ports free (${checked[*]})"
+    if (( ! ${#checked[@]} )); then
+      skip_c ports "port configuration invalid"
+    elif (( ! busy )); then
+      pass ports "required ports free (${checked[*]})"
+    fi
   fi
 }
 
@@ -616,6 +655,10 @@ check_ports() {
 check_vm_and_service() {
   if [[ "$INSTALL_STATE" == uninstalled ]]; then
     skip_c vm "not installed yet"
+    return 0
+  fi
+  if (( ! ST_OK )); then
+    skip_c vm "box status unavailable"
     return 0
   fi
   if [[ "$ST_VM_RUNNING" == true ]]; then
@@ -647,8 +690,16 @@ check_vm_and_service() {
 
 # ------------------------------------------------------------------ guest SSH (strictly read-only)
 check_guest_ssh() {
+  if (( ! ST_OK )); then
+    skip_c guest-ssh "box status unavailable"
+    return 0
+  fi
   if [[ "$ST_VM_RUNNING" != true ]]; then
     skip_c guest-ssh "VM not running"
+    return 0
+  fi
+  if ! is_valid_port SSH_PORT "$SSH_PORT"; then
+    skip_c guest-ssh "SSH_PORT configuration invalid"
     return 0
   fi
   if [[ "$INSTALL_STATE" == incomplete ]] && ! is_done provisioned; then
@@ -681,7 +732,7 @@ check_guest_ssh() {
     -i "$key"
     -p "$SSH_PORT"
     -o IdentitiesOnly=yes
-    -o UserKnownHostsFile="$SECRETS/guest_known_hosts"
+    -o UserKnownHostsFile="$guest_known_hosts"
     -o GlobalKnownHostsFile=/dev/null
     -o StrictHostKeyChecking=yes
     -o UpdateHostKeys=no
@@ -713,6 +764,12 @@ check_bluebubbles() {
     skip_c api "not installed yet"
     skip_c sign-in "not installed yet"
     skip_c private-api "not installed yet"
+    return 0
+  fi
+  if (( ! ST_OK )); then
+    skip_c api "box status unavailable"
+    skip_c sign-in "box status unavailable"
+    skip_c private-api "box status unavailable"
     return 0
   fi
   if [[ "$ST_VM_RUNNING" != true ]]; then

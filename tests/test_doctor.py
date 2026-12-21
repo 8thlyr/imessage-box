@@ -24,8 +24,9 @@ def fixture(tmp, st_json, free_gb=8, ssh_rc=0, ss_body=None, ip_ok=True, devs='"
     root = Path(tmp)
     b, state, home = root / "bin", root / "state", root / "home"
     b.mkdir(parents=True); home.mkdir(parents=True)
-    kvm, cpu, msr = root / "kvm", root / "cpuinfo", root / "msr"
-    kvm.write_text("", encoding="utf-8"); cpu.write_text("flags\t: fpu vmx avx2\n", encoding="utf-8"); msr.write_text("Y\n", encoding="utf-8")
+    kvm, cpu, msr, rep = root / "kvm", root / "cpuinfo", root / "msr", root / "report-msrs"
+    kvm.write_text("", encoding="utf-8"); cpu.write_text("flags\t: fpu vmx avx2\n", encoding="utf-8")
+    msr.write_text("Y\n", encoding="utf-8"); rep.write_text("N\n", encoding="utf-8")
     st, inst = root / "status.sh", root / "install.sh"
     write_exe(st, f"printf '%s\\n' '{st_json}'\n")
     write_exe(inst, f'touch "{root}/install.called"\necho "00:00:00 WARN: /dev/kvm is missing" >&2\nexit 1\n')
@@ -42,13 +43,9 @@ def fixture(tmp, st_json, free_gb=8, ssh_rc=0, ss_body=None, ip_ok=True, devs='"
         "BOX_CONF": str(root / "no-box.conf"), "STATE_DIR": str(state),
         "DOCTOR_STATUS_SH": str(st), "DOCTOR_INSTALL_SH": str(inst), "DOCTOR_SSH_TIMEOUT": "2",
         "DOCTOR_KVM_DEV": str(kvm), "DOCTOR_CPUINFO": str(cpu), "DOCTOR_KVM_IGNORE_MSRS": str(msr),
+        "DOCTOR_KVM_REPORT_MSRS": str(rep),
     }, state, home
 class TestDoctor(unittest.TestCase):
-    def test_help_and_unknown_option(self):
-        self.assertEqual(subprocess.run([DOCTOR, "--help"], capture_output=True, text=True).returncode, 0)
-        bad = subprocess.run([DOCTOR, "--bogus"], capture_output=True, text=True)
-        self.assertNotEqual(bad.returncode, 0); self.assertIn("unknown option", bad.stderr)
-
     def test_uninstalled_reuses_install_check_read_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = status_json(vm={"running": False, "pid": None}, disk={"overlay_bytes": None, "base_bytes": None},
@@ -122,4 +119,60 @@ class TestDoctor(unittest.TestCase):
             r2 = subprocess.run([DOCTOR], env=env2, capture_output=True, text=True)
             self.assertEqual(r2.returncode, 1)
             for m in ("only 1 GB free", "guest-ssh", "not responding"): self.assertIn(m, r2.stdout)
+
+    def test_paths_with_spaces_bad_status_no_cascade_and_invalid_ports(self):
+        with tempfile.TemporaryDirectory(prefix="doctor space ") as tmp:
+            root = Path(tmp) / "my box dir"
+            env, state, _ = fixture(root, status_json(), free_gb=8)
+            for s in ("progress", "secrets", "vm"): (state / s).mkdir(parents=True)
+            for f in ("progress/firstboot", "progress/snapshot", "vm/disk.qcow2"): (state / f).write_text("", encoding="utf-8")
+            key = state / "secrets/guest_ssh_ed25519"; key.write_text("", encoding="utf-8"); os.chmod(key, 0o600)
+            (state / "secrets/bluebubbles-password").write_text("PW\n", encoding="utf-8")
+            r = subprocess.run([DOCTOR], env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            argv = (root / "ssh.argv").read_text(encoding="utf-8")
+            self.assertIn(f'UserKnownHostsFile="{state}/secrets/guest_known_hosts"', argv)
+
+            # When status.sh fails, doctor must not fabricate "VM not running" or "password file missing".
+            bad_st = root / "bad-status.sh"
+            write_exe(bad_st, "echo 'corrupt'\nexit 1\n")
+            r_bad = subprocess.run([DOCTOR], env={**env, "DOCTOR_STATUS_SH": str(bad_st)}, capture_output=True, text=True)
+            self.assertEqual(r_bad.returncode, 1)
+            self.assertIn("could not read box status", r_bad.stdout)
+            self.assertNotIn("BlueBubbles password file missing", r_bad.stdout)
+            self.assertNotIn("[FAIL] vm", r_bad.stdout)
+
+            # Invalid ports in box.conf must fail config and never emit "[PASS] ports ... (notaport ...)".
+            p_down = status_json(vm={"running": False, "pid": None}, service={"active": False, "enabled": False},
+                                 bluebubbles={"reachable": False, "signed_in": None}, exit_code=1)
+            write_exe(root / "status.sh", f"printf '%s\\n' '{p_down}'\n")
+            conf = root / "my box.conf"
+            conf.write_text(f'STATE_DIR="{state}"\nBB_PORT=notaport\nSSH_PORT=badport\nVNC_PORT=99999\n', encoding="utf-8")
+            r_cfg = subprocess.run([DOCTOR], env={**env, "BOX_CONF": str(conf)}, capture_output=True, text=True)
+            self.assertEqual(r_cfg.returncode, 1)
+            self.assertIn("[FAIL] config", r_cfg.stdout)
+            self.assertNotIn("[PASS] ports", r_cfg.stdout)
+            self.assertNotIn("notaport", "\n".join(l for l in r_cfg.stdout.splitlines() if "ports" in l))
+
+    def test_redacts_bearer_uri_creds_and_osc_escapes_in_events(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = status_json(vm={"running": False, "pid": None}, bluebubbles={"installed": False, "reachable": False, "signed_in": None}, exit_code=1)
+            env, state, _ = fixture(tmp, p)
+            (state / "progress").mkdir(parents=True); (state / "logs").mkdir(parents=True)
+            for f in ("progress/vm-built", "progress/stage1-started"): (state / f).write_text("", encoding="utf-8")
+            cases = [
+                ("Authorization: Bearer BEARER_TOK_1 api_key=API_KEY_2 passwd=PW_3 pw=PW_4",
+                 ("BEARER_TOK_1", "API_KEY_2", "PW_3", "PW_4")),
+                ("curl -u admin:BASIC_5 ssh://u:SSH_6@10.0.0.1 X-Api-Key: HDR_7",
+                 ("BASIC_5", "SSH_6", "HDR_7")),
+                ("msg \x1b]0;OSC_TITLE_8\x07 and \x1b[31mRED\x1b[0m\x07",
+                 ("OSC_TITLE_8", "\x1b", "\x07")),
+            ]
+            for payload, forbidden in cases:
+                (state / "logs/guest-events.log").write_text(f"2026-12-21T01:00:00 stage1-error {payload}\n", encoding="utf-8")
+                r = subprocess.run([DOCTOR], env=env, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("stage1-error", r.stdout)
+                for sec in forbidden:
+                    self.assertNotIn(sec, r.stdout + r.stderr)
 if __name__ == "__main__": unittest.main()

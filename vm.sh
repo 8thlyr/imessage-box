@@ -88,11 +88,40 @@ qemu_args() {
   fi
 }
 
+# Starting the VM must not race an offline backup or a disk replacement.
+# The installer, web console and recovery can already hold install.lock
+# when they start the VM, so use the state directory itself for this gate.
+lock_disks() {
+  exec 8<"$STATE_DIR"
+  flock -n 8 || die "another VM startup, backup or disk operation is in progress"
+}
+
+lock_operation() {
+  umask 077
+  [[ -d "$STATE_DIR" ]] || die "no box to manage; run ./install.sh first"
+  # The web console hands off the already locked open file description.
+  local fd="${BOX_LOCK_FD:-}"
+  if [[ "$fd" =~ ^[0-9]+$ && /proc/$$/fd/$fd -ef "$STATE_DIR/install.lock" ]]; then
+    exec 9>&"$fd"
+    if [[ "$fd" != 9 ]]; then exec {fd}>&-; fi
+  else
+    exec 9>>"$STATE_DIR/install.lock"
+  fi
+  flock -n 9 || die "installation or maintenance is in progress"
+}
+
+lock_maintenance() {
+  lock_operation
+  lock_disks
+}
+
 cmd_start() {
   local mode="${BOOT_MODE:-}" pid
   [[ -n "$mode" ]] || mode="$(cat "$VMD/boot-mode" 2>/dev/null || echo run)"
   if pid="$(vm_pid)"; then log "$VM_NAME already running (pid $pid)"; return 0; fi
   [[ -f "$VMD/disk.qcow2" && -f "$VMD/opencore-$mode.qcow2" ]] || die "VM not built yet; run ./install.sh"
+  lock_disks
+  if vm_running; then return 0; fi
   # A tailnet address may not be up yet at boot.
   local tries=60
   until bind_addr_assigned "$BIND_ADDR"; do
@@ -114,7 +143,7 @@ cmd_start() {
   fi
   local run_nice="$NICE"
   if [[ "$mode" != run || "${INSTALLING:-0}" == 1 ]]; then run_nice=0; fi
-  nice -n "$run_nice" qemu-system-x86_64 "${ARGS[@]}"
+  nice -n "$run_nice" qemu-system-x86_64 "${ARGS[@]}" 8>&- 9>&-
   for _ in $(seq 1 50); do [[ -S "$QMP_SOCK" ]] && break; sleep 0.2; done
   # VNC refuses every client until a password is set.
   if vnc_at_start "$mode"; then
@@ -188,6 +217,7 @@ _COMPACT_SUDO=sudo
 _compact_cleanup() {
   local rc=$?
   rm -f "$VMD/disk.compact.qcow2"
+  exec 8>&-
   if (( _COMPACT_STOPPED )); then
     _COMPACT_STOPPED=0
     if (( rc != 0 )); then
@@ -203,6 +233,7 @@ _compact_cleanup() {
 
 cmd_compact() {
   [[ -f "$VMD/disk.qcow2" ]] || die "no disk image at $VMD/disk.qcow2"
+  lock_maintenance
   local before after backing free_gb need_gb
   _COMPACT_SVC=0
   _COMPACT_WAS_RUNNING=0
@@ -243,12 +274,15 @@ cmd_compact() {
   ok "compacted disk.qcow2: $before -> $after"
   _COMPACT_STOPPED=0
   trap - EXIT INT TERM
+  exec 8>&-
   if (( _COMPACT_SVC )); then $_COMPACT_SUDO systemctl start "$VM_NAME.service"
   elif (( _COMPACT_WAS_RUNNING )); then cmd_start; fi
 }
 
 cmd_reset() {
   [[ -f "$VMD/base.qcow2" ]] || die "no clean base image (SNAPSHOT=0 or install not finished)"
+  lock_maintenance
+  [[ -s "$VMD/OVMF_VARS.base.fd" ]] || die "missing base NVRAM; refusing to replace the disk"
   local svc=0
   if systemctl is-active --quiet "$VM_NAME.service" 2>/dev/null; then svc=1; sudo systemctl stop "$VM_NAME.service"; fi
   cmd_stop
@@ -259,6 +293,7 @@ cmd_reset() {
     mv -f disk.qcow2.new disk.qcow2
   )
   cp "$VMD/OVMF_VARS.base.fd" "$VMD/OVMF_VARS.fd"
+  exec 8>&-
   ok "disk reset to the clean post-install image"
   if (( svc )); then sudo systemctl start "$VM_NAME.service"; else cmd_start; fi
 }
@@ -274,6 +309,7 @@ cmd_apply_config() {
     return 0
   fi
   have systemctl && [[ -d /run/systemd/system ]] || die "systemd is not running on this host"
+  lock_operation
   if [[ -r "$unit" ]]; then cur_unit="$(cat "$unit" 2>/dev/null || true)"
   elif [[ -e "$unit" ]]; then cur_unit="$($sudo_cmd cat "$unit" 2>/dev/null || true)"; fi
   if [[ "$cur_unit" != "$body" || ( -e "$unit" && ! -r "$unit" ) ]]; then
@@ -377,6 +413,7 @@ case "${1:-}" in
   start) cmd_start ;;
   stop) cmd_stop "${2:-150}" ;;
   restart)
+    lock_operation
     if systemctl is-enabled --quiet "$VM_NAME.service" 2>/dev/null; then sudo systemctl restart "$VM_NAME.service"
     else cmd_stop; cmd_start; fi ;;
   ssh) shift; guest_ssh "$@" ;;

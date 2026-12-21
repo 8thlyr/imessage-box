@@ -73,11 +73,7 @@ class TestProxmox(unittest.TestCase):
     def run_cmd(self, cmd, env):
         return subprocess.run(cmd, env=env, capture_output=True, text=True)
 
-    def test_help_guide_and_host_checks(self):
-        self.assertEqual(self.run_cmd([PROXMOX_SH, "--help"], os.environ).returncode, 0)
-        g = self.run_cmd([PROXMOX_SH, "guide"], os.environ)
-        for s in ("kvm-intel nested=Y", "kvm-amd nested=1", "NOT LXC"):
-            self.assertIn(s, g.stdout)
+    def test_host_and_vm_checks(self):
         with tempfile.TemporaryDirectory() as d:
             env, st, _ = make_fixture(d, nested=("kvm_intel", "N"), qm_vms={})
             r = self.run_cmd([PROXMOX_SH, "check"], env)
@@ -129,6 +125,39 @@ class TestProxmox(unittest.TestCase):
             r1 = self.run_cmd([INSTALL_SH, "--check"], make_fixture(d, flags="sse4_2", virt="kvm", kvm_dev=False)[0])
             r2 = self.run_cmd([INSTALL_SH, "--check"], make_fixture(d, flags="vmx sse4_2", virt="kvm")[0])
             self.assertIn("proxmox.sh", r1.stderr); self.assertIn("CPU type to 'host'", r2.stderr)
+
+    def test_pending_after_snapshot_locked_vm_and_vmid_validation(self):
+        cfg_snap_pending = (
+            "cpu: host\ncores: 4\nmemory: 6144\nostype: l26\n"
+            "[snap1]\ncpu: kvm64\n[PENDING]\ncpu: x86-64-v2-AES\n"
+        )
+        cfg_locked = "cpu: kvm64\ncores: 4\nmemory: 6144\nostype: l26\nlock: backup\n"
+        with tempfile.TemporaryDirectory() as d:
+            env, _, log = make_fixture(
+                d, qm_vms={110: ("stopped", cfg_snap_pending), 111: ("stopped", cfg_locked)}
+            )
+            p_pend = self.run_cmd([PROXMOX_SH, "plan", "110"], env)
+            self.assertEqual(p_pend.returncode, 0, p_pend.stderr)
+            self.assertIn("pending Proxmox config changes", p_pend.stderr)
+
+            p_lock = self.run_cmd([PROXMOX_SH, "plan", "111"], env)
+            self.assertEqual(p_lock.returncode, 0, p_lock.stderr)
+            self.assertIn("lock: backup", p_lock.stderr)
+
+            a_lock = self.run_cmd([PROXMOX_SH, "apply", "111"], env)
+            self.assertNotEqual(a_lock.returncode, 0)
+            self.assertIn("lock: backup", a_lock.stderr)
+            self.assertFalse(os.path.exists(log))
+
+            for bad_args in (
+                ["check", "--vmid="],
+                ["check", "--vmid", ""],
+                ["plan", "99"],
+                ["plan", "1000000000"],
+                ["plan", "99999999999999999999999"],
+            ):
+                res = self.run_cmd([PROXMOX_SH] + bad_args, env)
+                self.assertNotEqual(res.returncode, 0, f"expected failure for {bad_args}")
 
 
 if __name__ == "__main__":

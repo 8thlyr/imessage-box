@@ -50,6 +50,8 @@ validate_config() {
   is_pos_int "$RECOVER_BUDGET_WINDOW_S" || die "RECOVER_BUDGET_WINDOW_S must be a positive integer"
   is_nonneg_int "$RECOVER_BB_MAX_ATTEMPTS" || die "RECOVER_BB_MAX_ATTEMPTS must be a non-negative integer"
   is_pos_int "$RECOVER_WATCH_INTERVAL" || die "RECOVER_WATCH_INTERVAL must be a positive integer"
+  is_pos_int "$RECOVER_HTTP_TIMEOUT" || die "RECOVER_HTTP_TIMEOUT must be a positive integer"
+  is_pos_int "$RECOVER_SSH_TIMEOUT" || die "RECOVER_SSH_TIMEOUT must be a positive integer"
 }
 
 audit_log() {
@@ -82,14 +84,14 @@ release_lock() {
   trap - RETURN
 }
 
-# state_ctl OP NOW [ARG1] [ARG2]
-# Outputs tab-separated fields: fails outage_s bb_attempts budget_used cooldown_left last_action last_action_at last_reason
+# state_ctl OP NOW [ARG1] [ARG2] [ARG3]
+# Outputs tab-separated fields: fails outage_s bb_attempts budget_used cooldown_left last_action last_action_at last_reason manual_pending
 state_ctl() {
-  local op="$1" now="$2" a1="${3:-}" a2="${4:-}"
-  python3 - "$RECOVER_STATE" "$op" "$now" "$RECOVER_COOLDOWN_S" "$RECOVER_BUDGET_WINDOW_S" "$a1" "$a2" <<'PY'
+  local op="$1" now="$2" a1="${3:-}" a2="${4:-}" a3="${5:-}"
+  python3 - "$RECOVER_STATE" "$op" "$now" "$RECOVER_COOLDOWN_S" "$RECOVER_BUDGET_WINDOW_S" "$a1" "$a2" "$a3" <<'PY'
 import json, os, sys, tempfile
 
-path, op, now_s, cool_s, win_s, a1, a2 = sys.argv[1:8]
+path, op, now_s, cool_s, win_s, a1, a2, a3 = sys.argv[1:9]
 now, cool, win = int(now_s), int(cool_s), int(win_s)
 default = {
     "consecutive_failures": 0,
@@ -99,8 +101,17 @@ default = {
     "last_action": "",
     "last_action_at": 0,
     "bb_recover_attempts": 0,
+    "manual_restart_pending": False,
     "actions": [],
 }
+
+def as_int(val, fallback=0):
+    if isinstance(val, bool) or not isinstance(val, int):
+        return fallback
+    return val
+
+def as_str(val, fallback=""):
+    return val if isinstance(val, str) else fallback
 
 def load():
     try:
@@ -109,9 +120,13 @@ def load():
         if not isinstance(d, dict):
             return dict(default)
         out = dict(default)
-        out.update(d)
-        if not isinstance(out.get("actions"), list):
-            out["actions"] = []
+        for k in ("consecutive_failures", "first_failure_at", "last_failure_at", "last_action_at", "bb_recover_attempts"):
+            out[k] = max(0, as_int(d.get(k), 0))
+        for k in ("last_reason", "last_action"):
+            out[k] = as_str(d.get(k), "")
+        out["manual_restart_pending"] = bool(d.get("manual_restart_pending")) if isinstance(d.get("manual_restart_pending"), bool) else False
+        raw_actions = d.get("actions")
+        out["actions"] = raw_actions if isinstance(raw_actions, list) else []
         return out
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return dict(default)
@@ -135,25 +150,39 @@ def save(d):
 
 d = load()
 cutoff = now - win
-d["actions"] = [a for a in d["actions"] if isinstance(a, dict) and isinstance(a.get("at"), int) and cutoff <= a["at"] <= now]
+d["actions"] = [
+    a for a in d["actions"]
+    if isinstance(a, dict) and not isinstance(a.get("at"), bool) and isinstance(a.get("at"), int) and cutoff <= a["at"] <= now
+]
 
 dirty = False
 if op == "reset":
     d = dict(default)
     dirty = True
 elif op == "clear":
-    if d["consecutive_failures"] or d["first_failure_at"] or d["bb_recover_attempts"] or d["last_reason"]:
+    clear_manual = (a1 != "keep-manual")
+    if (
+        d["consecutive_failures"]
+        or d["first_failure_at"]
+        or d["bb_recover_attempts"]
+        or d["last_reason"]
+        or (clear_manual and d["manual_restart_pending"])
+    ):
         d["consecutive_failures"] = 0
         d["first_failure_at"] = 0
         d["bb_recover_attempts"] = 0
         d["last_reason"] = ""
+        if clear_manual:
+            d["manual_restart_pending"] = False
         dirty = True
 elif op in ("fail", "peek-fail"):
-    d["consecutive_failures"] = int(d["consecutive_failures"]) + 1
-    if not d["first_failure_at"] or int(d["first_failure_at"]) > now:
+    d["consecutive_failures"] = d["consecutive_failures"] + 1
+    if not d["first_failure_at"] or d["first_failure_at"] > now:
         d["first_failure_at"] = now
     d["last_failure_at"] = now
     d["last_reason"] = a1
+    if a1 != "manual-restart-incomplete":
+        d["manual_restart_pending"] = False
     dirty = (op == "fail")
 elif op == "record-action":
     d["actions"].append({"at": now, "action": a1, "reason": a2})
@@ -161,30 +190,36 @@ elif op == "record-action":
     d["last_action_at"] = now
     d["last_reason"] = a2
     if a1 == "bb-restart":
-        d["bb_recover_attempts"] = int(d["bb_recover_attempts"]) + 1
-    else:
+        d["bb_recover_attempts"] = d["bb_recover_attempts"] + 1
+    elif a1 == "vm-restart" and a3 == "manual":
+        d["manual_restart_pending"] = True
+    dirty = True
+elif op == "action-ok":
+    if a1 == "vm-restart":
         d["bb_recover_attempts"] = 0
         d["consecutive_failures"] = 0
         d["first_failure_at"] = 0
-    dirty = True
+        d["manual_restart_pending"] = False
+        dirty = True
 elif op != "read":
     sys.exit(2)
 
 if dirty:
     save(d)
 
-outage_s = max(0, now - int(d["first_failure_at"])) if d["first_failure_at"] else 0
-last_act_at = int(d["last_action_at"] or 0)
+outage_s = max(0, now - d["first_failure_at"]) if d["first_failure_at"] else 0
+last_act_at = d["last_action_at"]
 cool_left = max(0, cool - (now - last_act_at)) if last_act_at and now >= last_act_at else 0
 fields = [
-    str(int(d["consecutive_failures"])),
+    str(d["consecutive_failures"]),
     str(outage_s),
-    str(int(d["bb_recover_attempts"])),
+    str(d["bb_recover_attempts"]),
     str(len(d["actions"])),
     str(cool_left),
     str(d["last_action"] or "-"),
     str(last_act_at),
     str(d["last_reason"] or "-"),
+    "1" if d["manual_restart_pending"] else "0",
 ]
 print("\t".join(fields))
 PY
@@ -238,6 +273,10 @@ check_host_port_stopped() {
     HOST_PORT_FAULT="port $BIND_ADDR:$BB_PORT is already in use by another process"
     return 1
   fi
+  if [[ "$VNC_MODE" == always ]] && have ss && ! port_free "$BIND_ADDR" "$VNC_PORT"; then
+    HOST_PORT_FAULT="port $BIND_ADDR:$VNC_PORT is already in use by another process"
+    return 1
+  fi
   if have ss && ! port_free 127.0.0.1 "$SSH_PORT"; then
     HOST_PORT_FAULT="port 127.0.0.1:$SSH_PORT is already in use by another process"
     return 1
@@ -252,7 +291,7 @@ bb_http_get() {
   BB_HTTP_CODE="000"
   BB_HTTP_BODY=""
   raw="$(curl -sS -m "$RECOVER_HTTP_TIMEOUT" -G -w $'\n%{http_code}' \
-    "http://$(local_addr):$BB_PORT/api/v1/$endpoint" \
+    "$(local_url)/api/v1/$endpoint" \
     --data-urlencode "password@$SECRETS/bluebubbles-password" 2>/dev/null)" || rc=$?
   (( rc == 0 )) || return "$rc"
   BB_HTTP_CODE="${raw##*$'\n'}"
@@ -283,7 +322,7 @@ guest_probe_bb() {
   local out err_file rc=0 cmd
   err_file="$(mktemp)"
   # shellcheck disable=SC2016
-  cmd='PW="$HOME/Library/Application Support/imessage-box-bb.pw"; [ -r "$PW" ] || { echo PROBE_NOPW; exit 0; }; raw=$(curl -sS -m 5 -G -w "\n%{http_code}" http://127.0.0.1:1234/api/v1/ping --data-urlencode "password@$PW" 2>/dev/null) || { echo PROBE_DOWN; exit 0; }; code=${raw##*$'\''\n'\''}; body=${raw%$'\''\n'\''*}; case "$code" in 200) printf "%s" "$body" | grep -q pong && echo PROBE_UP || echo PROBE_DOWN ;; 401|403) echo PROBE_AUTH ;; *) echo PROBE_DOWN ;; esac'
+  cmd='PW="$HOME/Library/Application Support/imessage-box-bb.pw"; [ -r "$PW" ] || { echo PROBE_NOPW; exit 0; }; raw=$(curl -sS -m 5 -G -w "\n%{http_code}" http://127.0.0.1:1234/api/v1/ping --data-urlencode "password@$PW" 2>/dev/null) || { echo PROBE_DOWN; exit 0; }; code=${raw##*$'\''\n'\''}; body=${raw%$'\''\n'\''*}; case "$code" in 200) printf "%s" "$body" | grep -q pong || { echo PROBE_DOWN; exit 0; } ;; 401|403) echo PROBE_AUTH; exit 0 ;; *) echo PROBE_DOWN; exit 0 ;; esac; raw=$(curl -sS -m 5 -G -w "\n%{http_code}" http://127.0.0.1:1234/api/v1/server/info --data-urlencode "password@$PW" 2>/dev/null) || { echo PROBE_DOWN; exit 0; }; code=${raw##*$'\''\n'\''}; body=${raw%$'\''\n'\''*}; case "$code" in 200) printf "%s" "$body" | grep -q '\''"data"[[:space:]]*:[[:space:]]*{'\'' && echo PROBE_UP || echo PROBE_DOWN ;; 401|403) echo PROBE_AUTH ;; *) echo PROBE_DOWN ;; esac'
   if have timeout; then
     out="$(timeout "$RECOVER_SSH_TIMEOUT" "${GSSH[@]}" "$cmd" 2>"$err_file" 9>&-)" || rc=$?
   else
@@ -367,10 +406,19 @@ restart_vm_manual() {
   "$RECOVER_VM_SH" stop 9>&- && "$RECOVER_VM_SH" start 9>&-
 }
 
+vm_restart_mode() {
+  local svc_active="$1"
+  if [[ "$svc_active" == active || "$svc_active" == failed ]]; then
+    echo systemd
+  else
+    echo manual
+  fi
+}
+
 # run_vm_restart SVC_ACTIVE
 run_vm_restart() {
   local svc_active="$1"
-  if [[ "$svc_active" == active || "$svc_active" == failed ]]; then
+  if [[ "$(vm_restart_mode "$svc_active")" == systemd ]]; then
     restart_vm_systemd
   else
     restart_vm_manual
@@ -378,21 +426,25 @@ run_vm_restart() {
 }
 
 clear_outage() {
-  local now="$1"
+  local now="$1" mode="${2:-}"
   [[ "$DRY_RUN" == 1 ]] && return 0
-  state_ctl clear "$now" >/dev/null
+  state_ctl clear "$now" "$mode" >/dev/null
 }
 
 # Charge the attempt before acting: failures and interrupted restarts count too.
+# Only reset escalation/failure streak after a VM restart actually succeeds.
 attempt_recovery() {
-  local action="$1" why="$2" at="$3"
-  shift 3
+  local action="$1" why="$2" at="$3" mode="${4:-}"
+  shift 4
   if [[ "$DRY_RUN" != 1 ]]; then
-    state_ctl record-action "$at" "$action" "$why" >/dev/null || return 1
+    state_ctl record-action "$at" "$action" "$why" "$mode" >/dev/null || return 1
   fi
   if ! "$@"; then
     audit_log "action-failed action=$action reason=$why"
     return 1
+  fi
+  if [[ "$DRY_RUN" != 1 && "$action" == vm-restart ]]; then
+    state_ctl action-ok "$at" "$action" >/dev/null || true
   fi
   audit_log "action=$action reason=$why"
 }
@@ -401,9 +453,9 @@ handle_outage() {
   local now="$1" reason="$2" svc_active="$3" vm_is_up="$4"
   local op="fail"
   [[ "$DRY_RUN" == 1 ]] && op="peek-fail"
-  local fails outage_s bb_att budget_used cool_left _la _lat _lr
-  IFS=$'\t' read -r fails outage_s bb_att budget_used cool_left _la _lat _lr \
-    <<<"$(state_ctl "$op" "$now" "$reason")"
+  local state_out fails outage_s bb_att budget_used cool_left _la _lat _lr _mp
+  state_out="$(state_ctl "$op" "$now" "$reason")"
+  IFS=$'\t' read -r fails outage_s bb_att budget_used cool_left _la _lat _lr _mp <<<"$state_out"
 
   if (( fails < RECOVER_FAIL_THRESHOLD || outage_s < RECOVER_MIN_OUTAGE_S )); then
     log "outage ($reason): $fails/$RECOVER_FAIL_THRESHOLD checks, ${outage_s}s/${RECOVER_MIN_OUTAGE_S}s min outage; waiting (guest keepalive grace)"
@@ -419,17 +471,26 @@ handle_outage() {
     return 3
   fi
 
+  local rmode target_label
+  rmode="$(vm_restart_mode "$svc_active")"
+  target_label="$VM_NAME"
+  [[ "$rmode" == systemd ]] && target_label="$VM_NAME.service"
+
   if (( ! vm_is_up )); then
-    # Systemd-managed service in failed state; verify host bind/ports before restarting.
+    # Stopped/dead VM under systemd or incomplete manual restart; verify host bind/ports first.
     if ! check_host_port_stopped; then
-      warn "host port fault ($HOST_PORT_FAULT); not restarting $VM_NAME.service"
+      warn "host port fault ($HOST_PORT_FAULT); not restarting $target_label"
       audit_log "host-port-fault detail=$HOST_PORT_FAULT"
-      clear_outage "$now"
+      if [[ "$reason" == manual-restart-incomplete ]]; then
+        clear_outage "$now" keep-manual
+      else
+        clear_outage "$now"
+      fi
       return 3
     fi
-    log "sustained service failure ($fails checks, ${outage_s}s); restarting $VM_NAME.service"
-    attempt_recovery vm-restart "$reason" "$now" run_vm_restart "$svc_active" || return 1
-    [[ "$DRY_RUN" == 1 ]] || ok "restarted $VM_NAME.service"
+    log "sustained outage ($reason, $fails checks, ${outage_s}s); restarting $target_label"
+    attempt_recovery vm-restart "$reason" "$now" "$rmode" run_vm_restart "$svc_active" || return 1
+    [[ "$DRY_RUN" == 1 ]] || ok "restarted $target_label"
     return 0
   fi
 
@@ -439,6 +500,10 @@ handle_outage() {
   gprobe="$(guest_probe_bb)"
   case "$gprobe" in
     guest-bb-up)
+      if [[ "$reason" == bb-info-down ]]; then
+        log "BlueBubbles server/info recovered on guest probe while host ping succeeded; skipping restart"
+        return 0
+      fi
       warn "BlueBubbles is healthy inside guest (127.0.0.1:1234) but unreachable on $(local_addr):$BB_PORT (host port/firewall fault); not restarting"
       audit_log "host-port-fault detail=guest-bb-up-host-unreachable"
       clear_outage "$now"
@@ -459,17 +524,17 @@ handle_outage() {
     guest-bb-down)
       if (( bb_att < RECOVER_BB_MAX_ATTEMPTS )); then
         log "sustained BlueBubbles outage ($fails checks, ${outage_s}s); recovering BlueBubbles via guest SSH (attempt $((bb_att + 1))/$RECOVER_BB_MAX_ATTEMPTS)"
-        attempt_recovery bb-restart "$reason" "$now" recover_bb_ssh || return 1
+        attempt_recovery bb-restart "$reason" "$now" "" recover_bb_ssh || return 1
         [[ "$DRY_RUN" == 1 ]] || ok "restarted BlueBubbles inside guest via SSH"
         return 0
       fi
       log "BlueBubbles still down after $bb_att SSH recovery attempt(s); escalating to VM restart"
-      attempt_recovery vm-restart bb-escalate "$now" run_vm_restart "$svc_active" || return 1
+      attempt_recovery vm-restart bb-escalate "$now" "$rmode" run_vm_restart "$svc_active" || return 1
       return 0
       ;;
     guest-hung)
       log "sustained outage ($fails checks, ${outage_s}s) and guest SSH unreachable; escalating to VM restart"
-      attempt_recovery vm-restart guest-hung "$now" run_vm_restart "$svc_active" || return 1
+      attempt_recovery vm-restart guest-hung "$now" "$rmode" run_vm_restart "$svc_active" || return 1
       return 0
       ;;
   esac
@@ -525,11 +590,24 @@ cmd_check() {
 
   if ! vpid="$(vm_pid)"; then
     if [[ "$svc" == none ]]; then
+      local st_out _f _o _ba _bu _cl _la _lat _lr manual_pending="0"
+      st_out="$(state_ctl read "$now")"
+      IFS=$'\t' read -r _f _o _ba _bu _cl _la _lat _lr manual_pending <<<"$st_out"
+      if [[ "$manual_pending" == 1 ]]; then
+        local rc=0
+        handle_outage "$now" "manual-restart-incomplete" "" 0 || rc=$?
+        return "$rc"
+      fi
       log "VM $VM_NAME is stopped (manual mode); not starting intentionally stopped VM"
       clear_outage "$now"
       return 0
     fi
-    if [[ "$svc_en" == enabled && "$svc_act" == failed ]]; then
+    if [[ "$svc_act" == active ]]; then
+      local rc=0
+      handle_outage "$now" "vm-dead" "$svc_act" 0 || rc=$?
+      return "$rc"
+    fi
+    if [[ ( "$svc_en" == enabled || "$svc_en" == enabled-runtime ) && "$svc_act" == failed ]]; then
       local rc=0
       handle_outage "$now" "service-failed" "$svc_act" 0 || rc=$?
       return "$rc"
@@ -539,7 +617,7 @@ cmd_check() {
     return 0
   fi
 
-  local addr
+  local addr bb_reason="bb-down"
   addr="$(local_addr)"
   if bb_http_get ping; then
     if [[ "$BB_HTTP_CODE" == 401 || "$BB_HTTP_CODE" == 403 ]]; then
@@ -549,6 +627,7 @@ cmd_check() {
       return 3
     fi
     if [[ "$BB_HTTP_CODE" == 200 && "$BB_HTTP_BODY" == *pong* ]]; then
+      bb_reason="bb-info-down"
       if bb_http_get server/info; then
         if [[ "$BB_HTTP_CODE" == 401 || "$BB_HTTP_CODE" == 403 ]]; then
           warn "BlueBubbles server/info rejected credentials (HTTP $BB_HTTP_CODE); not restarting"
@@ -579,7 +658,7 @@ cmd_check() {
   fi
 
   local rc=0
-  handle_outage "$now" "bb-down" "$svc_act" 1 || rc=$?
+  handle_outage "$now" "$bb_reason" "$svc_act" 1 || rc=$?
   return "$rc"
 }
 
@@ -604,7 +683,8 @@ cmd_watch() {
   validate_config
   is_pos_int "$interval" || die_usage "--interval must be a positive integer (got: $interval)"
   is_nonneg_int "$max_runs" || die_usage "--max-runs must be a non-negative integer (got: $max_runs)"
-  trap 'stop=1' INT TERM
+  local sleep_pid=""
+  trap 'stop=1; [[ -n "${sleep_pid:-}" ]] && kill "$sleep_pid" 2>/dev/null || true' INT TERM
   log "watching $VM_NAME every ${interval}s (dry-run=$DRY_RUN)"
   while (( ! stop )); do
     cmd_check || true
@@ -612,8 +692,11 @@ cmd_watch() {
     if (( max_runs > 0 && runs >= max_runs )); then break; fi
     (( stop )) && break
     sleep "$interval" &
-    wait $! 2>/dev/null || true
+    sleep_pid=$!
+    wait "$sleep_pid" 2>/dev/null || true
+    sleep_pid=""
   done
+  trap - INT TERM
   log "watch stopped after $runs check(s)"
 }
 
@@ -626,6 +709,10 @@ guard_unit() {
 }
 
 render_user_service() {
+  local abs_conf abs_state abs_recover
+  abs_conf="$(abs_path "$BOX_CONF")"
+  abs_state="$(abs_path "$STATE_DIR")"
+  abs_recover="$(abs_path "$BOX_DIR/recover.sh")"
   cat <<EOF
 # Generated by imessage-box recover.sh
 [Unit]
@@ -633,9 +720,10 @@ Description=imessage-box host recovery check ($VM_NAME)
 
 [Service]
 Type=oneshot
-Environment=BOX_CONF=$BOX_CONF
-Environment=STATE_DIR=$STATE_DIR
-ExecStart=$BOX_DIR/recover.sh check
+Environment=$(systemd_quote_env "BOX_CONF=$abs_conf")
+Environment=$(systemd_quote_env "STATE_DIR=$abs_state")
+Environment=$(systemd_quote_env "VM_NAME=$VM_NAME")
+ExecStart=$(systemd_quote_exec "$abs_recover") check
 EOF
 }
 
@@ -672,6 +760,7 @@ cmd_enable() {
     shift
   done
   refuse_root "./recover.sh enable"
+  validate_config
   is_pos_int "$interval" || die_usage "--interval must be a positive integer (got: $interval)"
 
   local udir svc_file tmr_file svc_body tmr_body
@@ -719,9 +808,14 @@ cmd_disable() {
   fi
   guard_unit "$svc_file"
   guard_unit "$tmr_file"
-  if have systemctl && [[ -f "$tmr_file" ]]; then
-    systemctl --user disable --now "${VM_NAME}-recover.timer"
+  if have systemctl && [[ -f "$tmr_file" || -f "$svc_file" ]]; then
+    if [[ -f "$tmr_file" ]] && ! systemctl --user disable --now "${VM_NAME}-recover.timer"; then
+      warn "systemctl --user disable failed (no active user systemd session?); removing unit files directly"
+    fi
+    systemctl --user stop "${VM_NAME}-recover.service" >/dev/null 2>&1 || true
   fi
+  local wants_link="$udir/timers.target.wants/${VM_NAME}-recover.timer"
+  [[ -L "$wants_link" ]] && rm -f "$wants_link"
   rm -f "$tmr_file" "$svc_file"
   if have systemctl; then
     systemctl --user daemon-reload >/dev/null 2>&1 || true
@@ -736,14 +830,17 @@ cmd_status() {
     *) die_usage "unknown option for status: $1" ;;
   esac
   validate_config
-  local now fails outage_s bb_att budget_used cool_left la lat lr
+  local now state_out fails outage_s bb_att budget_used cool_left la lat lr mp
   now="$(now_epoch)"
-  IFS=$'\t' read -r fails outage_s bb_att budget_used cool_left la lat lr \
-    <<<"$(state_ctl read "$now")"
+  state_out="$(state_ctl read "$now")"
+  IFS=$'\t' read -r fails outage_s bb_att budget_used cool_left la lat lr mp <<<"$state_out"
   printf 'box          %s (state: %s)\n' "$VM_NAME" "$RECOVER_STATE"
   printf 'failures     %s/%s consecutive (outage %ss/%ss, reason: %s)\n' \
     "$fails" "$RECOVER_FAIL_THRESHOLD" "$outage_s" "$RECOVER_MIN_OUTAGE_S" "$lr"
   printf 'escalation   bb SSH attempts %s/%s before VM restart\n' "$bb_att" "$RECOVER_BB_MAX_ATTEMPTS"
+  if [[ "$mp" == 1 ]]; then
+    printf 'recovery     manual VM restart incomplete (will retry start after cooldown; ./recover.sh reset to cancel)\n'
+  fi
   printf 'cooldown     %ss remaining (last action: %s at %s)\n' "$cool_left" "$la" "$lat"
   printf 'budget       %s/%s actions in last %ss\n' "$budget_used" "$RECOVER_BUDGET_MAX" "$RECOVER_BUDGET_WINDOW_S"
   if have systemctl && systemctl --user cat "${VM_NAME}-recover.timer" >/dev/null 2>&1; then

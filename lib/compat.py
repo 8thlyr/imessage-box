@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -65,13 +66,13 @@ RE_DISTRO_VER = re.compile(r"^(rolling|unknown|[0-9]{1,4}(\.[0-9]{1,4}){0,2})$")
 RE_VER_NUM = re.compile(r"^(unknown|[0-9]{1,2}\.[0-9]{1,3}(\.[0-9]{1,4})?)$")
 RE_SOURCE = re.compile(r"^(REPORT\.md(#[a-z0-9-]+)?|README\.md(#[a-z0-9-]+)?|community-pr)$")
 
-RE_IPV4 = re.compile(r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b")
+RE_IPV4 = re.compile(r"(?<![A-Za-z0-9])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![A-Za-z0-9])")
 RE_UUID = re.compile(
-    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+    r"(?<![A-Za-z0-9])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![A-Za-z0-9])"
 )
-RE_LONG_HEX = re.compile(r"\b[0-9a-fA-F]{12,}\b")
-RE_APPLE_SERIAL = re.compile(r"\bC02[A-Z0-9]{8,}\b")
-RE_MAC = re.compile(r"\b(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}\b")
+RE_LONG_HEX = re.compile(r"(?<![A-Za-z0-9])[0-9a-fA-F]{12,}(?![A-Za-z0-9])")
+RE_APPLE_SERIAL = re.compile(r"(?<![A-Za-z0-9])C02[A-Z0-9]{8,}(?![A-Za-z0-9])")
+RE_MAC = re.compile(r"(?<![A-Za-z0-9])(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}(?![A-Za-z0-9])")
 RE_SENSITIVE_TOKEN = re.compile(r"[/\\@:=]")
 
 
@@ -278,6 +279,8 @@ def infer_stage_from_state(state_dir: Optional[str], status: str) -> str:
 def probe_environment(probe_dir: Optional[str] = None) -> Dict[str, Any]:
     """Read host or fixture directory files cleanly (never touches network)."""
     if probe_dir is not None:
+        if not os.path.isdir(probe_dir):
+            raise ValueError("probe directory does not exist: %s" % probe_dir)
         cpu_txt = _read_text(os.path.join(probe_dir, "cpuinfo"))
         os_txt = _read_text(os.path.join(probe_dir, "os-release"))
         mem_txt = _read_text(os.path.join(probe_dir, "meminfo"))
@@ -468,6 +471,8 @@ def load_json_strict(path: str) -> Tuple[Optional[Dict[str, Any]], List[str]]:
             raw = sys.stdin.buffer.read(MAX_REPORT_BYTES + 1)
         else:
             st = os.stat(path)
+            if not stat.S_ISREG(st.st_mode):
+                return None, ["not a regular file"]
             if st.st_size > MAX_REPORT_BYTES:
                 return None, ["file exceeds %d bytes" % MAX_REPORT_BYTES]
             with open(path, "rb") as f:
@@ -690,7 +695,8 @@ def cmd_collect(args: argparse.Namespace) -> int:
         return 2
 
     payload = format_report_json(report)
-    want_write = bool(args.write or args.output) and not args.preview
+    default_output = args.default_output or os.path.join(args.state_dir, "compat-report.json")
+    want_write = bool(args.write or args.output is not None) and not args.preview
     if not want_write:
         print(
             "Preview of anonymized compatibility report (offline only; nothing written or sent):",
@@ -700,17 +706,39 @@ def cmd_collect(args: argparse.Namespace) -> int:
         if not args.preview:
             print(
                 "To save this file locally, re-run with --write --yes (writes to %s) or --output FILE --yes."
-                % args.default_output,
+                % default_output,
                 file=sys.stderr,
             )
         return 0
 
-    dest = os.path.abspath(args.output or args.default_output)
-    reports_dir = os.path.abspath(args.reports_dir)
-    if os.path.commonpath([dest, reports_dir]) == reports_dir:
+    if args.output is not None:
+        if not args.output or args.output == "-":
+            print("ERROR: --output requires a non-empty file path, not '-'", file=sys.stderr)
+            return 2
+        if args.output.endswith(os.sep) or (os.altsep and args.output.endswith(os.altsep)):
+            print("ERROR: output path must be a file, not a directory: %s" % args.output, file=sys.stderr)
+            return 2
+
+    raw_dest = args.output if args.output is not None else default_output
+    if os.path.lexists(raw_dest):
+        st = os.lstat(raw_dest)
+        if stat.S_ISLNK(st.st_mode):
+            print("ERROR: refusing to write report through symlink: %s" % raw_dest, file=sys.stderr)
+            return 2
+        if stat.S_ISDIR(st.st_mode):
+            print("ERROR: output path is a directory: %s" % raw_dest, file=sys.stderr)
+            return 2
+        if not stat.S_ISREG(st.st_mode):
+            print("ERROR: refusing to write report to non-regular file: %s" % raw_dest, file=sys.stderr)
+            return 2
+
+    dest = os.path.abspath(raw_dest)
+    dest_real = os.path.realpath(dest)
+    reports_real = os.path.realpath(args.reports_dir)
+    if os.path.commonpath([dest_real, reports_real]) == reports_real:
         print(
             "ERROR: collect refuses to write directly into %s; save outside the repo or in STATE_DIR, then use './compat.sh import'"
-            % reports_dir,
+            % reports_real,
             file=sys.stderr,
         )
         return 2
@@ -729,13 +757,14 @@ def cmd_collect(args: argparse.Namespace) -> int:
             print("Aborted; nothing written.", file=sys.stderr)
             return 1
 
-    state = os.path.abspath(args.state_dir)
-    if os.path.commonpath([dest, state]) == state:
+    state_abs = os.path.abspath(args.state_dir)
+    state_real = os.path.realpath(state_abs)
+    if os.path.commonpath([dest_real, state_real]) == state_real:
         if os.geteuid() == 0 and os.getenv("ALLOW_ROOT") != "1":
             print("Run compat.sh collect as your normal user.", file=sys.stderr)
             return 1
-        os.makedirs(state, mode=0o700, exist_ok=True)
-        with open(os.path.join(state, "install.lock"), "a") as lock:
+        os.makedirs(state_abs, mode=0o700, exist_ok=True)
+        with open(os.path.join(state_abs, "install.lock"), "a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -766,9 +795,10 @@ def cmd_validate(args: argparse.Namespace) -> int:
             return
         fp = report_fingerprint(rep)
         if path != "-" and fp in seen_fps:
-            failed += 1
-            print("FAIL %s: duplicate of %s" % (path, seen_fps[fp]), file=sys.stderr)
-            return
+            if os.path.realpath(path) != os.path.realpath(seen_fps[fp]):
+                failed += 1
+                print("FAIL %s: duplicate of %s" % (path, seen_fps[fp]), file=sys.stderr)
+                return
         seen_fps[fp] = path
         if args.verbose:
             print("OK   %s" % path)
@@ -801,27 +831,46 @@ def cmd_import(args: argparse.Namespace) -> int:
         print("FAIL %s: %s" % (args.file, "; ".join(errs)), file=sys.stderr)
         return 1
 
-    existing_valid, existing_invalid = load_database(args.dir) if os.path.exists(args.dir) else ([], [])
-    if existing_invalid:
-        for path, ierrs in existing_invalid:
-            print("ERROR: existing invalid entry %s: %s" % (path, "; ".join(ierrs)), file=sys.stderr)
+    if os.path.exists(args.dir) and not os.path.isdir(args.dir):
+        print("ERROR: destination is not a directory: %s" % args.dir, file=sys.stderr)
         return 1
 
     fp = report_fingerprint(rep)
-    for name, item in existing_valid:
-        if report_fingerprint(item) == fp:
-            print("Already present in %s as %s (exact duplicate skipped)" % (args.dir, name))
-            return 0
-
     dest_name = canonical_filename(rep)
     dest_path = os.path.join(args.dir, dest_name)
     payload = format_report_json(rep)
+
+    def _check_existing() -> Optional[int]:
+        existing_valid, existing_invalid = load_database(args.dir) if os.path.exists(args.dir) else ([], [])
+        if existing_invalid:
+            for path, ierrs in existing_invalid:
+                print("ERROR: existing invalid entry %s: %s" % (path, "; ".join(ierrs)), file=sys.stderr)
+            return 1
+        for name, item in existing_valid:
+            if report_fingerprint(item) == fp:
+                print("Already present in %s as %s (exact duplicate skipped)" % (args.dir, name))
+                return 0
+        return None
+
     if args.dry_run:
+        early = _check_existing()
+        if early is not None:
+            return early
         print("[dry-run] would import to %s" % dest_path)
         sys.stdout.write(payload)
         return 0
 
-    _atomic_write(dest_path, payload, mode=0o644)
+    os.makedirs(args.dir, exist_ok=True)
+    dir_fd = os.open(args.dir, os.O_RDONLY)
+    try:
+        fcntl.flock(dir_fd, fcntl.LOCK_EX)
+        early = _check_existing()
+        if early is not None:
+            return early
+        _atomic_write(dest_path, payload, mode=0o644)
+    finally:
+        os.close(dir_fd)
+
     print("Imported %s" % dest_path)
     return 0
 
@@ -853,7 +902,7 @@ def build_parser(default_reports_dir: str, default_state_dir: str, default_disk_
     pc.add_argument("--probe-dir", help="Read host probe fixtures from directory instead of live host")
     pc.add_argument("--state-dir", default=default_state_dir, help="State dir for stage inference")
     pc.add_argument("--reports-dir", default=default_reports_dir, help=argparse.SUPPRESS)
-    pc.add_argument("--default-output", default=os.path.join(default_state_dir, "compat-report.json"), help=argparse.SUPPRESS)
+    pc.add_argument("--default-output", default=None, help=argparse.SUPPRESS)
     pc.add_argument("--preview", action="store_true", help="Print anonymized JSON preview only (write nothing)")
     pc.add_argument("--write", action="store_true", help="Save anonymized report to STATE_DIR/compat-report.json")
     pc.add_argument("--output", help="Save anonymized report to an explicit file path")
