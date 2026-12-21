@@ -24,14 +24,18 @@ jobs:
       - name: Check scripts and compatibility reports
         run: |
           for script in *.sh lib/*.sh guest/*.sh; do bash -n "$script"; done
-          shellcheck -x ./*.sh ./lib/*.sh ./guest/*.sh
+          curl -fsSL -o "$RUNNER_TEMP/shellcheck.tar.xz" https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz
+          echo "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198  $RUNNER_TEMP/shellcheck.tar.xz" | sha256sum -c -
+          tar -xJ --strip-components=1 -C "$RUNNER_TEMP" shellcheck-v0.11.0/shellcheck < "$RUNNER_TEMP/shellcheck.tar.xz"
+          rm -f "$RUNNER_TEMP/shellcheck.tar.xz"
+          "$RUNNER_TEMP/shellcheck" -x ./*.sh ./lib/*.sh ./guest/*.sh
           node --check web/app.js
           ./compat.sh validate
 
       - name: Install test dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends age qemu-system-x86 qemu-utils qrencode zbar-tools shellcheck
+          sudo apt-get install -y --no-install-recommends age qemu-system-x86 qemu-utils qrencode zbar-tools
 
       - name: Run tests
         run: python3 -m unittest discover -s tests -v
