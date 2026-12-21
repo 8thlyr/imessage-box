@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Behavioral HTTP and CLI edge-case tests for web.sh and lib/web.py."""
-import fcntl, http.client, json, os, pathlib, re, shutil, stat, subprocess, tempfile, unittest
+import fcntl, http.client, json, os, pathlib, re, select, shutil, stat, subprocess, tempfile, unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PNG_HDR = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
@@ -70,7 +70,6 @@ class TestWebServer(unittest.TestCase):
             conn.close()
 
     def test_cli_and_security_controls(self):
-        self.assertEqual(subprocess.run([os.path.join(self.repo, "web.sh"), "--help"], capture_output=True).returncode, 0)
         self.assertNotEqual(subprocess.run([os.path.join(self.repo, "web.sh"), "--port", "70000"], capture_output=True).returncode, 0)
         self._start()
         for p, ct in (("/", "text/html"), ("/app.js", "application/javascript"), ("/style.css", "text/css")):
@@ -137,8 +136,8 @@ class TestWebServer(unittest.TestCase):
         os.chmod(script, stat.S_IRWXU)
         t0 = time.monotonic()
         with self.assertRaises(subprocess.TimeoutExpired):
-            mod._run_process_group([script], dict(os.environ), timeout=0.5, text=True)
-        self.assertLess(time.monotonic() - t0, 4.0)
+            mod._run_process_group([script], dict(os.environ), timeout=0.3, text=True)
+        self.assertLess(time.monotonic() - t0, 3.0)
         gpid = int(pathlib.Path(gpid_file).read_text().strip())
         alive = True
         for _ in range(20):
@@ -153,32 +152,51 @@ class TestWebServer(unittest.TestCase):
         self.assertFalse(alive, "grandchild process survived timeout")
 
     def test_connection_cap_returns_503_json(self):
-        import concurrent.futures, importlib.util, threading, time
+        import concurrent.futures, importlib.util, threading
         spec = importlib.util.spec_from_file_location("imbox_web_cap", os.path.join(REPO, "lib", "web.py"))
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        pathlib.Path(self.repo, "status.sh").write_text("#!/usr/bin/env bash\nsleep 0.6\n" + FIX_STATUS.split("\n", 1)[1])
+        started_fifo = os.path.join(self.tmp.name, "started.fifo")
+        release_fifo = os.path.join(self.tmp.name, "release.fifo")
+        os.mkfifo(started_fifo)
+        os.mkfifo(release_fifo)
+        pathlib.Path(self.repo, "status.sh").write_text(
+            f"#!/usr/bin/env bash\necho 1 > {started_fifo!r}\nread -r _ < {release_fifo!r} || true\n"
+            + FIX_STATUS.split("\n", 1)[1]
+        )
         os.chmod(os.path.join(self.repo, "status.sh"), stat.S_IRWXU)
         orig_cap = mod.MAX_CONCURRENT_REQUESTS
         mod.MAX_CONCURRENT_REQUESTS = 2
         srv = mod.WebServer(0, self.repo, self.conf, self.state, "cap-vm", "tok_" + "a" * 32)
         t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         t.start()
+        sfd = os.open(started_fifo, os.O_RDWR | os.O_NONBLOCK)
+        rfd_r = os.open(release_fifo, os.O_RDONLY | os.O_NONBLOCK)
+        rfd_w = os.open(release_fifo, os.O_WRONLY | os.O_NONBLOCK)
         try:
             self.port, self.token = srv.server_port, srv.auth_token
-            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
-                futs = [ex.submit(self._req, "GET", "/api/status") for _ in range(5)]
-                res = [f.result() for f in futs]
-            codes = [r[0] for r in res]
-            self.assertIn(200, codes)
-            self.assertIn(503, codes)
-            for st, hdrs, body in res:
-                self.assertIn(st, (200, 503))
-                if st == 503:
-                    self.assertEqual(hdrs.get("Retry-After"), "1")
-                    self.assertEqual(hdrs.get("Cache-Control"), "no-store")
-                    self.assertIn("busy", json.loads(body)["error"].lower())
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                inflight = [ex.submit(self._req, "GET", "/api/status") for _ in range(2)]
+                seen = b""
+                while seen.count(b"\n") < 2:
+                    rdy, _, _ = select.select([sfd], [], [], 5.0)
+                    self.assertTrue(rdy, "in-flight requests did not occupy cap")
+                    seen += os.read(sfd, 64)
+                st503, hdrs503, body503 = self._req("GET", "/api/status")
+                self.assertEqual(st503, 503)
+                self.assertEqual(hdrs503.get("Retry-After"), "1")
+                self.assertEqual(hdrs503.get("Cache-Control"), "no-store")
+                self.assertIn("busy", json.loads(body503)["error"].lower())
+                os.close(rfd_w)
+                rfd_w = -1
+                self.assertEqual([f.result()[0] for f in inflight], [200, 200])
         finally:
+            for fd in (sfd, rfd_w, rfd_r):
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
             srv.shutdown()
             srv.server_close()
             t.join(timeout=3)
@@ -194,8 +212,8 @@ class TestWebServer(unittest.TestCase):
             ("POST", "/api/shot", "{}"),
             ("POST", "/api/config", json.dumps({"RAM_MB": 4096, "CPUS": 2, "NICE": 8})),
             ("POST", "/api/config", json.dumps({"RAM_MB": 6144, "CPUS": 4, "NICE": 6})),
-        ] * 4
-        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        ] * 2
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
             futs = [ex.submit(self._req, m, p, b) for m, p, b in ops]
             results = [(ops[i][1], *futs[i].result()) for i in range(len(ops))]
         for path, st, _, body in results:

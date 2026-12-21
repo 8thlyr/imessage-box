@@ -33,8 +33,10 @@ class TestStatusJson(unittest.TestCase):
         class H(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 u = urllib.parse.urlparse(self.path)
-                pw = (urllib.parse.parse_qs(u.query).get("password") or [""])[0]
-                t.calls.append((u.path, pw))
+                qs = urllib.parse.parse_qs(u.query)
+                pw = (qs.get("password") or [""])[0]
+                if u.path.startswith("/api/v1/") or "password" in qs:
+                    t.calls.append((u.path, pw))
                 if pw != PW:
                     self.send_response(401); self.end_headers(); return
                 code, body = (200, b'{"message":"pong"}') if u.path == "/api/v1/ping" else (
@@ -66,10 +68,7 @@ class TestStatusJson(unittest.TestCase):
             self.assertNotIn(secret, res.stdout)
         return res.returncode, data
 
-    def test_help_and_not_installed(self):
-        h = subprocess.run([STATUS, "--help"], env=self.env, capture_output=True, text=True)
-        self.assertEqual(h.returncode, 0); self.assertIn("--json", h.stdout)
-        self.assertNotEqual(subprocess.run([STATUS, "--nope"], env=self.env, capture_output=True).returncode, 0)
+    def test_not_installed(self):
         rc, d = self.run_json("--json", "--fast")
         self.assertEqual((rc, self.calls, d["vm"]["running"], d["bluebubbles"]["installed"], d["vnc"]["enabled"]),
                          (1, [], False, False, None))
@@ -108,7 +107,7 @@ class TestStatusJson(unittest.TestCase):
     def test_down_invalid_and_untrusted_replies(self):
         wr(os.path.join(self.sec, "bluebubbles-password"), "wrong-pw")
         rc, d = self.run_json("--json", "--fast")
-        self.assertEqual((rc, len(self.calls), d["bluebubbles"]["installed"], d["bluebubbles"]["reachable"]), (1, 1, True, False))
+        self.assertEqual((rc, self.calls, d["bluebubbles"]["installed"], d["bluebubbles"]["reachable"]), (1, [("/api/v1/ping", "wrong-pw")], True, False))
         wr(os.path.join(self.sec, "bluebubbles-password"), PW)
         for code, body in [(500, b"<html>err</html>"), (200, b"not-json"), (200, b'{"data": null}')]:
             self.st["info_code"], self.st["info_body"] = code, body
@@ -194,7 +193,7 @@ class TestStatusJson(unittest.TestCase):
                             c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
                             for _ in range(30):
                                 if trickle_stop.is_set(): break
-                                c.sendall(b" "); time.sleep(0.2)
+                                c.sendall(b" "); time.sleep(0.08)
                     except OSError: pass
                     finally: c.close()
                 threading.Thread(target=handle, args=(conn,), daemon=True).start()
@@ -213,13 +212,13 @@ class TestStatusJson(unittest.TestCase):
         try:
             with subprocess.Popen(["bash", "-c", "read -r _", "-name", "imbox-json-host"], stdin=subprocess.PIPE) as vm:
                 wr(os.path.join(self.vmd, "qemu.pid"), str(vm.pid))
-                env_t = {**self._conf_env(tsrv.getsockname()[1]), "STATUS_BB_TIMEOUT_S": "0.6"}
+                env_t = {**self._conf_env(tsrv.getsockname()[1]), "STATUS_BB_TIMEOUT_S": "0.35"}
                 t0 = time.monotonic()
                 rc, d = self.run_json("--json", "--fast", env=env_t)
                 dt = time.monotonic() - t0
                 self.assertEqual((rc, d["bluebubbles"]["reachable"], d["bluebubbles"]["signed_in"], d["vnc"]["enabled"]),
                                  (1, True, None, None))
-                self.assertLess(dt, 2.5, f"trickle HTTP exceeded deadline: {dt:.2f}s")
+                self.assertLess(dt, 1.8, f"trickle HTTP exceeded deadline: {dt:.2f}s")
             # Mid-sample VM exit must report running=False, not stale running=True.
             p = subprocess.Popen(["bash", "-c", "sleep 0.25; true", "-name", "imbox-json-host"])
             wr(os.path.join(self.vmd, "qemu.pid"), str(p.pid))

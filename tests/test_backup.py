@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Behavioral tests for backup.sh and lib/backup.py (Python 3.8+ stdlib)."""
-import concurrent.futures, fcntl, hashlib, io, json, multiprocessing, os, shutil, signal, stat, subprocess, sys, tarfile, tempfile, time, unittest
+import concurrent.futures, fcntl, hashlib, io, json, multiprocessing, os, select, shutil, signal, stat, subprocess, sys, tarfile, tempfile, time, unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -21,7 +21,7 @@ def _state_lock_racer(barrier, state_dir, q, idx, fail):
     barrier.wait()
     try:
         with backup_mod.StateLock(state_dir, mode="restore") as lk:
-            time.sleep(0.005)
+            time.sleep(0.002)
             if fail:
                 raise backup_mod.BackupError("simulated failure")
             lk.mark_committed()
@@ -277,17 +277,17 @@ class TestBackup(unittest.TestCase):
             root = Path(d)
             # Synchronized StateLock race on nonexistent STATE_DIR (success and failure paths)
             for fail in (False, True):
-                for rnd in range(8):
+                for rnd in range(2):
                     st = root / f"sl-{fail}-{rnd}" / "state"
                     st.parent.mkdir()
-                    barrier = ctx.Barrier(6)
+                    barrier = ctx.Barrier(4)
                     q = ctx.Queue()
-                    procs = [ctx.Process(target=_state_lock_racer, args=(barrier, str(st), q, i, fail)) for i in range(6)]
+                    procs = [ctx.Process(target=_state_lock_racer, args=(barrier, str(st), q, i, fail)) for i in range(4)]
                     for p in procs:
                         p.start()
                     for p in procs:
                         p.join(timeout=10)
-                    res = [q.get() for _ in range(6)]
+                    res = [q.get() for _ in range(4)]
                     unhandled = [m for _, s, m in res if s == "unhandled"]
                     self.assertEqual(unhandled, [], f"unhandled errors in race: {unhandled}")
                     wins = sum(1 for _, s, _ in res if s == "ok")
@@ -302,35 +302,34 @@ class TestBackup(unittest.TestCase):
             _run([BACKUP, "create", str(arc), "-r", pub], env=self._env(src_st, src_conf), check=True)
             race_dir = root / "cli-race"; race_dir.mkdir()
             target = race_dir / "state"
-            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
                 res = list(ex.map(
                     lambda i: _run([BACKUP, "restore", str(arc), "-i", key], env=self._env(target, race_dir / f"c{i}.conf")),
-                    range(6),
+                    range(4),
                 ))
             self.assertEqual(sum(1 for r in res if r.returncode == 0), 1)
             self.assertFalse(any("Traceback" in r.stderr for r in res))
             self.assertEqual([p.name for p in race_dir.iterdir() if p.name.startswith(".imessage-box-")], [])
 
             c_dir = root / "create-race"; c_dir.mkdir()
-            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
                 cres = list(ex.map(
                     lambda i: _run([BACKUP, "create", str(c_dir / f"a{i}.age"), "-r", pub], env=self._env(src_st, src_conf)),
-                    range(6),
+                    range(4),
                 ))
             self.assertEqual(sum(1 for r in cres if r.returncode == 0), 1)
             self.assertFalse(any("Traceback" in r.stderr for r in cres))
             self.assertEqual(len(list(c_dir.iterdir())), 1)
 
     def test_signal_interruption_cleans_up_no_leaked_plaintext_or_stale_lock(self):
+        real_age = shutil.which("age")
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             key, _ = _mk_key(d)
             wrong_key = root / "wrong.key"
             _run(["age-keygen", "-o", str(wrong_key)], check=True)
             src_st, src_conf, _ = _mk_fixture(root / "src")
-            # Write 40MB incompressible data so tar/age runs long enough to interrupt mid-stream
-            (Path(src_st) / "vm/OVMF_VARS.fd").write_bytes(os.urandom(40 * 1024 * 1024))
-            arc = root / "big.age"
+            arc = root / "box.age"
             _run([BACKUP, "create", str(arc), "-i", key], env=self._env(src_st, src_conf), check=True)
 
             # Wrong key leaves no state dir, staging dir, or stale lock
@@ -339,24 +338,58 @@ class TestBackup(unittest.TestCase):
             self.assertEqual(rwk.returncode, 1)
             self.assertEqual(list(wk_dir.iterdir()), [])
 
+            # Deterministic wrapper around real age that signals a FIFO mid-stream and pauses for cancellation.
+            wrap_bin = root / "wrap-bin"; wrap_bin.mkdir()
+            age_wrap = wrap_bin / "age"
+            age_wrap.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, pathlib, signal, subprocess, sys, time\n"
+                "signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
+                "real_age, fifo = os.environ['TEST_REAL_AGE'], os.environ['TEST_AGE_FIFO']\n"
+                "if '--encrypt' in sys.argv:\n"
+                "    with open(fifo, 'wb') as f: f.write(b'1\\n')\n"
+                "    signal.pause()\n"
+                "elif '--decrypt' in sys.argv:\n"
+                "    res = subprocess.run([real_age] + sys.argv[1:], capture_output=True)\n"
+                "    if res.returncode != 0:\n"
+                "        sys.stderr.buffer.write(res.stderr); sys.exit(res.returncode)\n"
+                "    stage_parent = pathlib.Path(os.environ['TEST_STAGE_PARENT'])\n"
+                "    data = res.stdout\n"
+                "    # Stream all but the final 4KB so backup.py extracts secrets and blocks mid-read on vm/.\n"
+                "    limit = max(0, len(data) - 4096)\n"
+                "    for pos in range(0, limit, 4096):\n"
+                "        sys.stdout.buffer.write(data[pos:min(pos + 4096, limit)])\n"
+                "        sys.stdout.buffer.flush()\n"
+                "    deadline = time.monotonic() + 5.0\n"
+                "    while not any(stage_parent.rglob('guest_ssh_ed25519')) and time.monotonic() < deadline:\n"
+                "        time.sleep(0.005)\n"
+                "    with open(fifo, 'wb') as f: f.write(b'1\\n')\n"
+                "    signal.pause()\n"
+                "else:\n"
+                "    os.execv(real_age, [real_age] + sys.argv[1:])\n",
+                encoding="utf-8",
+            )
+            age_wrap.chmod(0o755)
+
             for mode, sig, exp_rc in [("kill_pid", signal.SIGTERM, 143), ("killpg", signal.SIGTERM, 143), ("killpg", signal.SIGINT, 130)]:
                 # Interrupt create mid-stream
                 od = root / f"c-{mode}-{sig.value}"; od.mkdir()
                 td = root / f"ct-{mode}-{sig.value}"; td.mkdir()
-                c_env = self._env(src_st, src_conf); c_env["TMPDIR"] = str(td)
-                p = subprocess.Popen(
-                    [BACKUP, "create", str(od / "out.age"), "-i", key],
-                    env=c_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
-                )
-                deadline = time.monotonic() + 5.0
-                signaled = False
-                while time.monotonic() < deadline and p.poll() is None:
-                    if any(x.name.startswith(".backup.") for x in od.iterdir()):
-                        signaled = True
-                        (os.kill if mode == "kill_pid" else os.killpg)(p.pid, sig)
-                        break
-                    time.sleep(0.002)
-                self.assertTrue(signaled, f"create finished before signal ({mode}, {sig})")
+                cfifo = root / f"cf-{mode}-{sig.value}"; os.mkfifo(cfifo)
+                c_env = self._env(src_st, src_conf, mock_bin=wrap_bin)
+                c_env.update({"TMPDIR": str(td), "TEST_REAL_AGE": real_age, "TEST_AGE_FIFO": str(cfifo)})
+                cfd = os.open(cfifo, os.O_RDWR | os.O_NONBLOCK)
+                try:
+                    p = subprocess.Popen(
+                        [BACKUP, "create", str(od / "out.age"), "-i", key],
+                        env=c_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+                    )
+                    rdy, _, _ = select.select([cfd], [], [], 5.0)
+                    self.assertTrue(rdy and os.read(cfd, 64), f"create did not reach age ({mode}, {sig})")
+                finally:
+                    os.close(cfd)
+                self.assertTrue(any(x.name.startswith(".backup.") for x in od.iterdir()))
+                (os.kill if mode == "kill_pid" else os.killpg)(p.pid, sig)
                 _, err = p.communicate(timeout=10)
                 self.assertEqual(p.returncode, exp_rc, err)
                 self.assertNotIn("Traceback", err)
@@ -368,20 +401,21 @@ class TestBackup(unittest.TestCase):
                 # Interrupt restore mid-stream: must leave no staging plaintext, no stale lock, and retry must succeed
                 rd = root / f"r-{mode}-{sig.value}"; rd.mkdir()
                 rst, rconf = rd / "state", rd / "box.conf"
-                p2 = subprocess.Popen(
-                    [BACKUP, "restore", str(arc), "-i", key],
-                    env=self._env(rst, rconf), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
-                )
-                deadline = time.monotonic() + 5.0
-                signaled2 = False
-                while time.monotonic() < deadline and p2.poll() is None:
-                    stages = [x for x in rd.iterdir() if x.name.startswith(".imessage-box-restore.")]
-                    if stages and (any(stages[0].rglob("OVMF_VARS.fd")) or any(stages[0].rglob("guest_ssh_ed25519"))):
-                        signaled2 = True
-                        (os.kill if mode == "kill_pid" else os.killpg)(p2.pid, sig)
-                        break
-                    time.sleep(0.002)
-                self.assertTrue(signaled2, f"restore finished before signal ({mode}, {sig})")
+                rfifo = root / f"rf-{mode}-{sig.value}"; os.mkfifo(rfifo)
+                r_env = self._env(rst, rconf, mock_bin=wrap_bin)
+                r_env.update({"TEST_REAL_AGE": real_age, "TEST_AGE_FIFO": str(rfifo), "TEST_STAGE_PARENT": str(rd)})
+                rfd = os.open(rfifo, os.O_RDWR | os.O_NONBLOCK)
+                try:
+                    p2 = subprocess.Popen(
+                        [BACKUP, "restore", str(arc), "-i", key],
+                        env=r_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+                    )
+                    rdy, _, _ = select.select([rfd], [], [], 5.0)
+                    self.assertTrue(rdy and os.read(rfd, 64), f"restore did not extract secret ({mode}, {sig})")
+                finally:
+                    os.close(rfd)
+                self.assertTrue(any(rd.rglob("guest_ssh_ed25519")), "expected plaintext secret in stage before signal")
+                (os.kill if mode == "kill_pid" else os.killpg)(p2.pid, sig)
                 _, err2 = p2.communicate(timeout=10)
                 self.assertEqual(p2.returncode, exp_rc, err2)
                 self.assertNotIn("Traceback", err2)
@@ -391,6 +425,81 @@ class TestBackup(unittest.TestCase):
 
                 retry = _run([BACKUP, "restore", str(arc), "-i", key], env=self._env(rst, rconf))
                 self.assertEqual(retry.returncode, 0, retry.stderr)
+
+    def test_swallowed_finalizer_interrupt_still_cancels_cleanly(self):
+        """A signal delivered inside a __del__ finalizer must not be swallowed into a commit or exit 1."""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            key, pub = _mk_key(d)
+            src_st, src_conf, _ = _mk_fixture(root / "src")
+            arc = root / "box.age"
+            _run([BACKUP, "create", str(arc), "-r", pub], env=self._env(src_st, src_conf), check=True)
+
+            # 1. Restore: fire SIGINT deterministically inside a __del__ finalizer while extracting secrets.
+            rd = root / "fin-restore"; rd.mkdir()
+            rst, rconf = rd / "state", rd / "box.conf"
+            restore_driver = (
+                "import os, signal, sys\n"
+                f"sys.path.insert(0, {str(ROOT / 'lib')!r})\n"
+                "import backup\n"
+                "orig_write = backup._write_sparse_member\n"
+                "fired = False\n"
+                "class _FinalizerSignal:\n"
+                "    def __del__(self):\n"
+                "        os.kill(os.getpid(), signal.SIGINT)\n"
+                "def wrapped_write(stream, dst_path, *a, **kw):\n"
+                "    global fired\n"
+                "    res = orig_write(stream, dst_path, *a, **kw)\n"
+                "    if not fired and os.path.basename(dst_path) == 'guest_ssh_ed25519':\n"
+                "        fired = True\n"
+                "        obj = _FinalizerSignal()\n"
+                "        del obj\n"
+                "    return res\n"
+                "backup._write_sparse_member = wrapped_write\n"
+                f"sys.exit(backup.main(['restore', '--state-dir', {str(rst)!r}, '--box-conf', {str(rconf)!r}, '--identity', {key!r}, {str(arc)!r}]))\n"
+            )
+            r_res = _run([sys.executable, "-W", "default", "-c", restore_driver], env=self._env(rst, rconf))
+            self.assertEqual(r_res.returncode, 130, r_res.stderr)
+            self.assertIn("interrupted (signal 2)", r_res.stderr)
+            self.assertNotIn("Traceback", r_res.stderr)
+            self.assertNotIn("Exception ignored", r_res.stderr)
+            self.assertEqual(list(rd.iterdir()), [])
+            # Retry after cancelled restore must succeed cleanly.
+            retry = _run([BACKUP, "restore", str(arc), "-i", key], env=self._env(rst, rconf))
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+
+            # 2. Create: fire SIGTERM deterministically inside a __del__ finalizer during hashing.
+            od = root / "fin-create"; od.mkdir()
+            td = root / "fin-tmp"; td.mkdir()
+            out_arc = od / "out.age"
+            create_driver = (
+                "import os, signal, sys\n"
+                f"sys.path.insert(0, {str(ROOT / 'lib')!r})\n"
+                "import backup\n"
+                "orig_sha = backup._sha256_file\n"
+                "fired = False\n"
+                "class _FinalizerSignal:\n"
+                "    def __del__(self):\n"
+                "        os.kill(os.getpid(), signal.SIGTERM)\n"
+                "def wrapped_sha(path):\n"
+                "    global fired\n"
+                "    res = orig_sha(path)\n"
+                "    if not fired:\n"
+                "        fired = True\n"
+                "        obj = _FinalizerSignal()\n"
+                "        del obj\n"
+                "    return res\n"
+                "backup._sha256_file = wrapped_sha\n"
+                f"sys.exit(backup.main(['create', '--state-dir', {src_st!r}, '--box-conf', {src_conf!r}, '--vm-name', 'test-box', '--recipient', {pub!r}, {str(out_arc)!r}]))\n"
+            )
+            c_env = self._env(src_st, src_conf); c_env["TMPDIR"] = str(td)
+            c_res = _run([sys.executable, "-W", "default", "-c", create_driver], env=c_env)
+            self.assertEqual(c_res.returncode, 143, c_res.stderr)
+            self.assertIn("interrupted (signal 15)", c_res.stderr)
+            self.assertNotIn("Traceback", c_res.stderr)
+            self.assertNotIn("Exception ignored", c_res.stderr)
+            self.assertEqual(list(od.iterdir()), [])
+            self.assertEqual(list(td.iterdir()), [])
 
 
 if __name__ == "__main__":

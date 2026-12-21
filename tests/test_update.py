@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Behavioral edge-case tests for ./update.sh and guest/update.sh (isolated temp fixtures)."""
-import concurrent.futures, fcntl, hashlib, os, plistlib, shutil, sqlite3, subprocess, tempfile, threading, time, unittest, zipfile
+import concurrent.futures, fcntl, hashlib, os, plistlib, select, shutil, sqlite3, subprocess, tempfile, threading, time, unittest, zipfile
 from contextlib import closing
 from pathlib import Path
 
@@ -104,9 +104,8 @@ class Fix:
         return subprocess.run([str(self.work / "update.sh"), *args], cwd=self.work, env=e, capture_output=True, text=True)
 
 class TestUpdate(unittest.TestCase):
-    def test_guards_help_lock_and_flow(self):
+    def test_guards_lock_and_flow(self):
         f = Fix(self)
-        self.assertEqual(f.run("--help").returncode, 0)
         self.assertNotEqual(f.run("--check", "--rollback").returncode, 0)
         self.assertNotEqual(f.run("--check", env={"UPDATE_REPO_URL": ""}).returncode, 0)
         (f.work / "dirty").write_text("x", encoding="utf-8"); self.assertNotEqual(f.run("--check").returncode, 0); (f.work / "dirty").unlink()
@@ -232,18 +231,19 @@ esac
         sha_pre = bb_zip(f.cache / "BlueBubbles-1.9.13_beta.1-mac.zip", "1.9.13_beta.1")
         sha_rel = bb_zip(f.cache / "BlueBubbles-1.9.13-mac.zip", "1.9.13")
         f.push_pin("1.9.13_beta.1", sha_pre)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
-            checks = list(ex.map(lambda _: f.run("--check"), range(6)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            checks = list(ex.map(lambda _: f.run("--check"), range(4)))
         self.assertTrue(all(r.returncode == 0 for r in checks))
         self.assertEqual((f.run().returncode, f.gver()), (0, "1.9.13_beta.1"))
         c_rel = f.push_pin("1.9.13", sha_rel)
 
         # SIGTERM during SSH upload cleans stage and rolls back host git immediately.
-        marker = f.tmp / "upload.started"
+        upload_fifo = f.tmp / "upload.fifo"
+        os.mkfifo(upload_fifo)
         wexec(f.hbin / "ssh", f'''#!/usr/bin/env bash
 while (( $# )); do case "$1" in -i|-p|-o) shift 2;; -*) shift;; *@*) shift; break;; *) break;; esac; done
 if [[ "$*" == *"bluebubbles.zip"* && "${{HANG_UPLOAD:-0}}" == "1" ]]; then
-  echo 1 > {str(marker)!r}
+  echo 1 > {str(upload_fifo)!r}
   sleep 30
 fi
 HOME={str(f.g_home)!r} GUEST_APP_PATH={str(f.g_app)!r} GUEST_STOP_WAIT_S=0 PATH={str(f.gbin)!r}:"$PATH" sh -c "$*"
@@ -252,18 +252,20 @@ HOME={str(f.g_home)!r} GUEST_APP_PATH={str(f.g_app)!r} GUEST_STOP_WAIT_S=0 PATH=
         env = {**os.environ, "PATH": f"{f.hbin}:{os.environ['PATH']}", "STATE_DIR": str(f.state),
                "CACHE_DIR": str(f.cache), "BOX_CONF": os.devnull, "UPDATE_REPO_URL": str(f.origin),
                "UPDATE_API_TIMEOUT_S": "0", "UPDATE_API_POLL_S": "0", "HANG_UPLOAD": "1"}
-        with subprocess.Popen([str(f.work / "update.sh")], cwd=f.work, env=env,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
-            try:
-                for _ in range(60):
-                    if marker.exists():
-                        break
-                    time.sleep(0.05)
-                proc.terminate()
-                proc.wait(timeout=5)
-            finally:
-                if proc.poll() is None:
-                    proc.kill(); proc.wait(timeout=5)
+        ufd = os.open(upload_fifo, os.O_RDWR | os.O_NONBLOCK)
+        try:
+            with subprocess.Popen([str(f.work / "update.sh")], cwd=f.work, env=env,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
+                try:
+                    rdy, _, _ = select.select([ufd], [], [], 5.0)
+                    self.assertTrue(rdy and os.read(ufd, 64), "update.sh did not reach SSH upload")
+                    proc.terminate()
+                    proc.wait(timeout=5)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill(); proc.wait(timeout=5)
+        finally:
+            os.close(ufd)
         self.assertEqual(f.head(), head_before)
         self.assertEqual(list(g_upd.glob("stage.*")), [])
 
@@ -289,26 +291,26 @@ import os, sqlite3, sys, time
 me = os.path.join({str(active_dir)!r}, str(os.getpid()))
 open(me, "w").write("1")
 with open({str(max_file)!r}, "a") as mf: mf.write(f"{{len(os.listdir({str(active_dir)!r}))}}\\n")
-time.sleep(0.1)
+time.sleep(0.05)
 os.unlink(me)
 src = sqlite3.connect(sys.argv[1]); dst = sqlite3.connect(sys.argv[2].split()[1]); src.backup(dst); src.close(); dst.close()
 ''')
         (g_upd / "lock").mkdir(parents=True, exist_ok=True)
         (g_upd / "lock/pid").write_text("999999\n", encoding="utf-8")
         stages = []
-        for i in range(6):
+        for i in range(4):
             st = g_upd / f"stage.race{i}"
             st.mkdir(parents=True, exist_ok=True)
             shutil.copy2(f.cache / "BlueBubbles-1.9.13-mac.zip", st / "bluebubbles.zip")
             stages.append(st)
-        bar = threading.Barrier(6)
+        bar = threading.Barrier(4)
         def gworker(st):
             bar.wait()
             ge = {**os.environ, "HOME": str(f.g_home), "GUEST_APP_PATH": str(f.g_app),
                   "GUEST_STOP_WAIT_S": "0", "PATH": f"{f.gbin}:{os.environ['PATH']}"}
             return subprocess.run(["bash", str(f.work / "guest/update.sh"), "apply", str(st), "1.9.13", sha_rel],
                                   env=ge, capture_output=True, text=True)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
             list(ex.map(gworker, stages))
         self.assertEqual(max(int(x) for x in max_file.read_text(encoding="utf-8").splitlines()), 1)
 

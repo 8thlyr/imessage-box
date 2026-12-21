@@ -407,6 +407,14 @@ state/              per-box disks, secrets, logs (gitignored, mode 0700)
 
 </details>
 
+## Running the checks
+
+[CI](.github/workflows/ci.yml) runs on pull requests and pushes to `master`. It checks the
+shell scripts, console JavaScript and hardware reports before installing test dependencies.
+To run the tests locally, use `python3 -m unittest discover -s tests -v` from the repository
+root. The live QMP test starts a temporary diskless QEMU process. You don't need a macOS
+installation or an Apple account. Tests that require unavailable host tools report a skip.
+
 ## Licensing and terms
 
 - **This repository:** MIT (see [LICENSE](LICENSE)). Covers these scripts only.

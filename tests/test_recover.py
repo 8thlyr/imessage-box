@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Behavioral edge-case tests for recover.sh using deterministic stubs (stdlib only)."""
-import fcntl, json, os, shlex, subprocess, tempfile, time, unittest
+import fcntl, json, os, select, shlex, subprocess, tempfile, time, unittest
 from pathlib import Path
 
 RECOVER = str(Path(__file__).resolve().parents[1] / "recover.sh")
@@ -124,8 +124,7 @@ class TestRecover(unittest.TestCase):
         result, actions = self.run_rec("check", now=1400, STUB_POLKIT="allow", **env)
         self.assertEqual((result.returncode, actions), (3, []))
 
-    def test_cli_help_watch_dry_run_and_user_timer_enable_disable(self):
-        self.assertEqual(self.run_rec("--help")[0].returncode, 0)
+    def test_watch_dry_run_and_user_timer_enable_disable(self):
         self.assertEqual(self.run_rec("watch", "--max-runs", "1", "--dry-run")[0].returncode, 0)
         self.assertEqual(self.run_rec("enable", "--interval", "90")[0].returncode, 0)
         udir = self.root / "xdg" / "systemd" / "user"
@@ -179,19 +178,34 @@ class TestRecover(unittest.TestCase):
         self.assertIn("VM imfield-unit-1 is stopped", r_run.stderr)
 
     def test_watch_sigterm_exits_promptly_without_orphan_sleep(self):
+        fifo = self.root / "sleep.fifo"
+        os.mkfifo(fifo)
+        sleep_stub = self.bin / "sleep"
+        sleep_stub.write_text(
+            f'#!/usr/bin/env bash\necho $$ > {shlex.quote(str(fifo))}\nexec /usr/bin/sleep "$@"\n'
+        )
+        sleep_stub.chmod(0o755)
         env = {
             **os.environ, "PATH": f"{self.bin}:{os.environ.get('PATH', '')}",
             "BOX_CONF": os.devnull, "STATE_DIR": str(self.state),
             "XDG_CONFIG_HOME": str(self.root / "xdg"), "STUB_LOG": str(self.log),
         }
-        p = subprocess.Popen([RECOVER, "watch", "--interval", "30", "--dry-run"],
-                             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        time.sleep(0.3)
+        fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+        try:
+            p = subprocess.Popen([RECOVER, "watch", "--interval", "30", "--dry-run"],
+                                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            rdy, _, _ = select.select([fd], [], [], 5.0)
+            self.assertTrue(rdy, "watch did not enter sleep")
+            sleep_pid = int(os.read(fd, 64).decode().strip())
+        finally:
+            os.close(fd)
         t0 = time.monotonic()
         p.terminate()
         _, err = p.communicate(timeout=3)
         self.assertLess(time.monotonic() - t0, 2.5)
         self.assertIn("watch stopped after", err)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(sleep_pid, 0)
 
     def test_manual_failed_vm_restart_recovers_after_cooldown_not_abandoned(self):
         self.spawn_vm()

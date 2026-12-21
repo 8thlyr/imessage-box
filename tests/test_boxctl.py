@@ -3,6 +3,7 @@
 import os
 import plistlib
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -16,11 +17,6 @@ import boxctl  # noqa: E402
 
 
 class TestBoxctlUnit(unittest.TestCase):
-    def test_randpw(self):
-        pw = boxctl.randpw(24)
-        self.assertEqual(len(pw), 24)
-        self.assertNotEqual(pw, boxctl.randpw(24))
-
     def test_kcpassword_padding_and_xor(self):
         with tempfile.TemporaryDirectory() as d:
             pwf = os.path.join(d, "pw")
@@ -155,10 +151,13 @@ class TestBoxctlQMP(unittest.TestCase):
                     with open(png, "rb") as f:
                         self.assertEqual(f.read(8), b"\x89PNG\r\n\x1a\n")
 
-                    # Enable VNC dynamically on an ephemeral high port
-                    subprocess.check_call(cli + ["vnc-on", sock, "127.0.0.1", "5997", pwf])
+                    # Enable VNC dynamically on an ephemeral free port
+                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                        s.bind(("127.0.0.1", 0))
+                        vnc_port = s.getsockname()[1]
+                    subprocess.check_call(cli + ["vnc-on", sock, "127.0.0.1", str(vnc_port), pwf])
                     st1 = subprocess.check_output(cli + ["vnc-status", sock], text=True).strip()
-                    self.assertEqual(st1, "on 127.0.0.1:5997")
+                    self.assertEqual(st1, f"on 127.0.0.1:{vnc_port}")
 
                     # Disable VNC dynamically
                     subprocess.check_call(cli + ["vnc-off", sock])

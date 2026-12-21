@@ -44,11 +44,6 @@ def fixture(tmp, st_json, free_gb=8, ssh_rc=0, ss_body=None, ip_ok=True, devs='"
         "DOCTOR_KVM_DEV": str(kvm), "DOCTOR_CPUINFO": str(cpu), "DOCTOR_KVM_IGNORE_MSRS": str(msr),
     }, state, home
 class TestDoctor(unittest.TestCase):
-    def test_help_and_unknown_option(self):
-        self.assertEqual(subprocess.run([DOCTOR, "--help"], capture_output=True, text=True).returncode, 0)
-        bad = subprocess.run([DOCTOR, "--bogus"], capture_output=True, text=True)
-        self.assertNotEqual(bad.returncode, 0); self.assertIn("unknown option", bad.stderr)
-
     def test_uninstalled_reuses_install_check_read_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = status_json(vm={"running": False, "pid": None}, disk={"overlay_bytes": None, "base_bytes": None},

@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check scripts and compatibility reports
+        run: |
+          for script in *.sh lib/*.sh guest/*.sh; do bash -n "$script"; done
+          shellcheck -x ./*.sh ./lib/*.sh ./guest/*.sh
+          node --check web/app.js
+          ./compat.sh validate
+
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends age qemu-system-x86 qemu-utils qrencode zbar-tools shellcheck
+
+      - name: Run tests
+        run: python3 -m unittest discover -s tests -v

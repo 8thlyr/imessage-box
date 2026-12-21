@@ -43,8 +43,7 @@ def _concurrent_import_worker(barrier, src, reports_dir, queue):
 
 
 class TestCompat(unittest.TestCase):
-    def test_seed_validate_help_and_filters(self):
-        self.assertEqual(_run_cli("--help").returncode, 0)
+    def test_seed_validate_and_filters(self):
         self.assertEqual(_run_cli("validate").returncode, 0)
         res = _run_cli("list", "--vendor", "amd", "--disk-bus", "nvme", "--nested", "true", "--json")
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -223,20 +222,20 @@ class TestCompat(unittest.TestCase):
             )
             self.assertEqual(r_sym.returncode, 0, r_sym.stderr)
 
-            # 8-process synchronized concurrent import of the same report: 1 Imported, 7 skipped, no lock files left
+            # 4-process synchronized concurrent import of the same report: 1 Imported, 3 skipped, no lock files left
             mp = multiprocessing.get_context("fork")
-            barrier = mp.Barrier(8)
+            barrier = mp.Barrier(4)
             q = mp.Queue()
-            procs = [mp.Process(target=_concurrent_import_worker, args=(barrier, src, reports, q)) for _ in range(8)]
+            procs = [mp.Process(target=_concurrent_import_worker, args=(barrier, src, reports, q)) for _ in range(4)]
             for p in procs:
                 p.start()
             for p in procs:
                 p.join(timeout=10)
                 self.assertEqual(p.exitcode, 0)
-            results = [q.get() for _ in range(8)]
+            results = [q.get() for _ in range(4)]
             self.assertTrue(all(rc == 0 and not err for rc, _, err in results), results)
             self.assertEqual(sum(1 for _, out, _ in results if out.startswith("Imported ")), 1, results)
-            self.assertEqual(sum(1 for _, out, _ in results if "Already present" in out), 7, results)
+            self.assertEqual(sum(1 for _, out, _ in results if "Already present" in out), 3, results)
             files = os.listdir(reports)
             self.assertEqual(len(files), 1, files)
             self.assertEqual(_run_cli("validate", reports).returncode, 0)

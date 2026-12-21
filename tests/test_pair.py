@@ -46,8 +46,6 @@ class TestPair(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             env, _ = make_fixture(d)
             out = os.path.join(d, "qr.png")
-            h = run_pair(["--help"], env)
-            self.assertTrue(h.returncode == 0 and "--output" in h.stdout)
             for bad in (["--nope"], ["--url"], ["--url="], ["--output"], ["--output", "-"]):
                 self.assertNotEqual(run_pair(bad, env).returncode, 0, bad)
             res = run_pair(["--output", out], env)

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Behavioral regression tests for install.sh preflight, config persistence, and download resume."""
+"""Behavioral regression tests for install.sh preflight, dry-run, config persistence, and download resume."""
 import hashlib
 import http.server
 import io
 import os
 import shutil
+import socket
 import socketserver
 import stat
 import subprocess
@@ -31,8 +32,22 @@ def write_file(path, text, executable=False):
         os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
+def make_sysroot_install(root):
+    """Return a temp copy of install.sh that honors IMESSAGE_BOX_SYSROOT in non-check modes too."""
+    with open(INSTALL_SH, encoding="utf-8") as f:
+        src = f.read()
+    src = src.replace('"$(dirname "$0")/lib/common.sh"', f'"{REPO}/lib/common.sh"', 1)
+    marker = 'if [[ "$MODE" == check ]]; then sysroot="${IMESSAGE_BOX_SYSROOT:-}"; fi'
+    if marker not in src:
+        raise AssertionError("expected IMESSAGE_BOX_SYSROOT line in install.sh")
+    src = src.replace(marker, 'sysroot="${IMESSAGE_BOX_SYSROOT:-}"', 1)
+    path = os.path.join(root, "install-sysroot.sh")
+    write_file(path, src, executable=True)
+    return path
+
+
 def make_env(root, *, cpuinfo=None, kvm_dev=True, qemu_ok=True, extra_bins=None,
-             minimal_path=False, conf_text=None):
+             stub_ss=True, conf_text=None):
     home = os.path.join(root, "home")
     state = os.path.join(root, "state")
     cache = os.path.join(root, "cache")
@@ -49,18 +64,6 @@ def make_env(root, *, cpuinfo=None, kvm_dev=True, qemu_ok=True, extra_bins=None,
     write_file(os.path.join(sysroot, "etc/os-release"), 'PRETTY_NAME="Debian GNU/Linux 12"\n')
     if kvm_dev:
         write_file(os.path.join(sysroot, "dev/kvm"), "")
-
-    if minimal_path:
-        core = [
-            "bash", "env", "uname", "grep", "cut", "sed", "awk", "cat", "du", "dirname",
-            "date", "id", "tr", "head", "tail", "wc", "mktemp", "chmod", "cp", "mv",
-            "rm", "mkdir", "touch", "python3", "sha256sum", "timeout", "seq", "stat",
-            "readlink", "tee", "flock",
-        ]
-        for tool in core:
-            found = shutil.which(tool)
-            if found:
-                os.symlink(found, os.path.join(bin_dir, tool))
 
     write_file(
         os.path.join(bin_dir, "systemd-detect-virt"),
@@ -93,11 +96,11 @@ def make_env(root, *, cpuinfo=None, kvm_dev=True, qemu_ok=True, extra_bins=None,
             "#!/usr/bin/env bash\necho 'libfoo.so: missing' >&2; exit 127\n",
             executable=True,
         )
-    if not minimal_path:
-        write_file(os.path.join(bin_dir, "qemu-img"), "#!/usr/bin/env bash\nexit 0\n", executable=True)
-        write_file(os.path.join(bin_dir, "mcopy"), "#!/usr/bin/env bash\nexit 0\n", executable=True)
+    write_file(os.path.join(bin_dir, "qemu-img"), "#!/usr/bin/env bash\nexit 0\n", executable=True)
+    write_file(os.path.join(bin_dir, "mcopy"), "#!/usr/bin/env bash\nexit 0\n", executable=True)
+    if stub_ss:
         write_file(os.path.join(bin_dir, "ss"), "#!/usr/bin/env bash\nexit 0\n", executable=True)
-        write_file(os.path.join(bin_dir, "sudo"), "#!/usr/bin/env bash\nexit 77\n", executable=True)
+    write_file(os.path.join(bin_dir, "sudo"), "#!/usr/bin/env bash\nexit 77\n", executable=True)
 
     if extra_bins:
         for name, script in extra_bins.items():
@@ -109,7 +112,6 @@ def make_env(root, *, cpuinfo=None, kvm_dev=True, qemu_ok=True, extra_bins=None,
     if conf_text is not None:
         write_file(conf, conf_text)
 
-    path_val = bin_dir if minimal_path else f"{bin_dir}:{os.environ['PATH']}"
     env = {
         **os.environ,
         "HOME": home,
@@ -118,7 +120,7 @@ def make_env(root, *, cpuinfo=None, kvm_dev=True, qemu_ok=True, extra_bins=None,
         "CACHE_DIR": cache,
         "VM_NAME": "imtest-setup",
         "IMESSAGE_BOX_SYSROOT": sysroot,
-        "PATH": path_val,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "BB_PORT": "19234",
         "VNC_PORT": "5988",
         "SSH_PORT": "19222",
@@ -193,7 +195,7 @@ class TestSetup(unittest.TestCase):
 
     def test_preflight_handles_minimal_cpuinfo_broken_qemu_and_missing_tz(self):
         with tempfile.TemporaryDirectory() as d:
-            # Missing model name in /proc/cpuinfo should still pass --check
+            # Missing model name and missing box.conf should still pass --check read-only
             env, _, state, _, _ = make_env(
                 d,
                 cpuinfo="vendor_id\t: GenuineIntel\nflags\t\t: vmx avx2\n",
@@ -205,6 +207,7 @@ class TestSetup(unittest.TestCase):
             r = self.run_cmd([INSTALL_SH, "--check"], env)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("CPU: unknown", r.stderr)
+            self.assertIn("config: defaults", r.stderr)
             self.assertFalse(os.path.exists(state))
 
         with tempfile.TemporaryDirectory() as d:
@@ -221,7 +224,37 @@ class TestSetup(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("qemu-system-x86_64 failed to run", r.stderr)
 
-    def test_preflight_validates_numeric_config_and_bind_flag(self):
+    def test_preflight_validates_config_busy_port_bind_and_sip_warning(self):
+        # Busy port + invalid enum/range config options caught in one --check pass (using real ss)
+        with tempfile.TemporaryDirectory() as d, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            s.listen(1)
+            busy_port = s.getsockname()[1]
+            conf_text = (
+                "BIND_ADDR=127.0.0.1\n"
+                f"BB_PORT={busy_port}\n"
+                "VNC_PORT=6500\n"
+                "DISK_BUS=ide\n"
+                "VNC_MODE=bogus\n"
+                "SIP=maybe\n"
+                "RAM_MB=1024\n"
+            )
+            env, _, state, _, _ = make_env(d, stub_ss=False, conf_text=conf_text)
+            r = self.run_cmd([INSTALL_SH, "--check"], env)
+            combined = r.stdout + r.stderr
+            self.assertNotEqual(r.returncode, 0)
+            self.assertFalse(os.path.exists(state))
+            for expected in (
+                f"127.0.0.1:{busy_port} is already in use",
+                "VNC_PORT must be 5900-5999",
+                "DISK_BUS must be sata or nvme",
+                "VNC_MODE must be ondemand or always",
+                "SIP must be off or on",
+                "RAM_MB must be >= 2048",
+            ):
+                self.assertIn(expected, combined)
+
+        # Numeric validation edge cases and empty --bind flag
         for bad_conf, expect in [
             ("DISK_GB=64G\n", "DISK_GB must be a positive integer"),
             ("DISK_GB=abc\n", "DISK_GB must be a positive integer"),
@@ -229,6 +262,7 @@ class TestSetup(unittest.TestCase):
             ("BB_PORT=abc\n", "BB_PORT must be 1-65535"),
             ("SSH_PORT=70000\n", "SSH_PORT must be 1-65535"),
             ("PROV_PORT=0\n", "PROV_PORT must be 1-65535"),
+            ("BIND_ADDR=203.0.113.99\n", "BIND_ADDR 203.0.113.99 is not on any local interface"),
         ]:
             with tempfile.TemporaryDirectory() as d:
                 env, *_ = make_env(d, conf_text=bad_conf)
@@ -237,16 +271,35 @@ class TestSetup(unittest.TestCase):
                 self.assertIn(expect, r.stderr)
 
         with tempfile.TemporaryDirectory() as d:
-            env, *_ = make_env(d)
+            env, *_ = make_env(d, conf_text="SIP=on\nPRIVATE_API=1\n")
+            r_sip = self.run_cmd([INSTALL_SH, "--check"], env)
+            self.assertEqual(r_sip.returncode, 0, r_sip.stderr)
+            self.assertIn("PRIVATE_API=1 requires SIP=off", r_sip.stdout + r_sip.stderr)
             for flag in (["--check", "--bind", ""], ["--check", "--bind="]):
                 r = self.run_cmd([INSTALL_SH] + flag, env)
                 self.assertNotEqual(r.returncode, 0, f"{flag} unexpectedly passed")
                 self.assertIn("--bind requires a value", r.stderr)
 
+    def test_dry_run_lean_bind_and_private_api_flags_are_read_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            inst = make_sysroot_install(d)
+            env, conf, state, _, _ = make_env(d)
+            r = self.run_cmd([inst, "--dry-run", "--lean", "--bind", "loopback", "--no-private-api"], env)
+            combined = r.stdout + r.stderr
+            self.assertEqual(r.returncode, 0, combined)
+            self.assertFalse(os.path.exists(conf), "--dry-run must not write box.conf")
+            self.assertFalse(os.path.exists(state), "--dry-run must not create state dir")
+            for expected in ("RAM_MB=3072", "BIND_ADDR=127.0.0.1", "PRIVATE_API=0"):
+                self.assertIn(expected, combined)
+            if os.path.isdir("/run/systemd/system") and shutil.which("systemctl"):
+                for expected in ("MemoryHigh=3584M", "MemoryMax=4096M", "CPUQuota=150%", "OOMScoreAdjust=200"):
+                    self.assertIn(expected, combined)
+
     def test_save_conf_updates_preserves_missing_newline_and_creates_parent_dir(self):
         with tempfile.TemporaryDirectory() as d:
+            inst = make_sysroot_install(d)
             nested_conf = os.path.join(d, "nested/dir/box.conf")
-            # Stop right after save_conf_updates via fake sudo (or fake git/curl)
+            # Stop right after save_conf_updates via fake sudo/git/curl
             env, _, _, _, _ = make_env(
                 d,
                 extra_bins={
@@ -258,7 +311,7 @@ class TestSetup(unittest.TestCase):
             env["BOX_CONF"] = nested_conf
             # Pre-seed an existing config WITHOUT trailing newline
             write_file(nested_conf, "VM_NAME=imtest-setup")
-            self.run_cmd([INSTALL_SH, "--lean", "--bind", "loopback"], env)
+            self.run_cmd([inst, "--lean", "--bind", "loopback"], env)
             with open(nested_conf, encoding="utf-8") as f:
                 lines = f.read().splitlines()
             self.assertIn("VM_NAME=imtest-setup", lines)
@@ -268,7 +321,7 @@ class TestSetup(unittest.TestCase):
             # Brand-new nested parent directory that does not exist yet
             new_conf = os.path.join(d, "brand/new/box.conf")
             env["BOX_CONF"] = new_conf
-            self.run_cmd([INSTALL_SH, "--lean", "--bind", "loopback"], env)
+            self.run_cmd([inst, "--lean", "--bind", "loopback"], env)
             self.assertTrue(os.path.isfile(new_conf))
             with open(new_conf, encoding="utf-8") as f:
                 content = f.read()
@@ -295,10 +348,10 @@ class TestSetup(unittest.TestCase):
         srv.hits = []
         srv.dropped = set()
         port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         try:
             with tempfile.TemporaryDirectory() as d:
+                inst = make_sysroot_install(d)
                 # Redirect GitHub URLs in curl wrapper to our local HTTP server; keep all real curl flags
                 curl_wrapper = (
                     "#!/usr/bin/env bash\n"
@@ -313,7 +366,7 @@ class TestSetup(unittest.TestCase):
                     f"BB_SHA256={bb_sha}\n"
                 )
                 # Stop cleanly right after downloads() in secrets_gen via ssh-keygen stub
-                env, _, state, cache, _ = make_env(
+                env, _, _, cache, _ = make_env(
                     d,
                     conf_text=conf_text,
                     extra_bins={
@@ -334,21 +387,22 @@ class TestSetup(unittest.TestCase):
                     f.write(oc_bytes[: len(oc_bytes) // 2])
                 with open(bb_out + ".part", "wb") as f:
                     f.write(bb_bytes + b"OVERSIZED")
-                r = self.run_cmd([INSTALL_SH], env)
+                r = self.run_cmd([inst], env)
                 self.assertIn("downloads ready", r.stdout + r.stderr)
                 self.assertEqual(sha256_file(oc_out), oc_sha)
                 self.assertEqual(sha256_file(bb_out), bb_sha)
                 self.assertTrue(os.access(os.path.join(cache, "macserial"), os.X_OK))
-                # Verify Range resume happened for oc and 416->full retry happened for bb
                 oc_ranges = [rng for p, rng in srv.hits if p == oc_path]
                 bb_ranges = [rng for p, rng in srv.hits if p == bb_path]
                 self.assertEqual(oc_ranges, [f"bytes={len(oc_bytes) // 2}-"])
                 self.assertEqual(bb_ranges, [f"bytes={len(bb_bytes) + 9}-", None])
 
-                # Case 2: Idempotent re-run makes 0 HTTP requests
+                # Case 2: Idempotent re-run AND already-complete .part make 0 HTTP requests
                 srv.hits.clear()
-                r2 = self.run_cmd([INSTALL_SH], env)
+                os.replace(bb_out, bb_out + ".part")
+                r2 = self.run_cmd([inst], env)
                 self.assertIn("downloads ready", r2.stdout + r2.stderr)
+                self.assertTrue(os.path.isfile(bb_out))
                 self.assertEqual(srv.hits, [])
 
                 # Case 3: Mirror ignores Range (returns 200) + mid-stream drop then resume
@@ -358,13 +412,11 @@ class TestSetup(unittest.TestCase):
                 with open(oc_out + ".part", "wb") as f:
                     f.write(oc_bytes[:50])
                 srv.hits.clear()
-                r3 = self.run_cmd([INSTALL_SH], env)
-                # First run drops bb mid-transfer -> fails cleanly while leaving bb .part and completing oc
+                r3 = self.run_cmd([inst], env)
                 self.assertNotEqual(r3.returncode, 0)
                 self.assertTrue(os.path.isfile(oc_out))
                 self.assertTrue(os.path.isfile(bb_out + ".part"))
-                # Re-run resumes bb from .part with Range 206 and succeeds
-                r4 = self.run_cmd([INSTALL_SH], env)
+                r4 = self.run_cmd([inst], env)
                 self.assertIn("downloads ready", r4.stdout + r4.stderr)
                 self.assertEqual(sha256_file(bb_out), bb_sha)
         finally:

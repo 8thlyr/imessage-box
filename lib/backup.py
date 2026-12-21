@@ -74,16 +74,38 @@ class _Interrupted(BaseException):
 
 _SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 _pending = None
+_interrupted_sig = None
 
 
 def _interrupt(signum, _frame):
+    global _interrupted_sig
     if _pending is not None:
         _pending.append(signum)
         return
+    if _interrupted_sig is None:
+        _interrupted_sig = signum
     # A second signal must not interrupt cleanup.
     for sig in _SIGNALS:
         signal.signal(sig, signal.SIG_IGN)
-    raise _Interrupted(signum)
+    raise _Interrupted(_interrupted_sig)
+
+
+def _check_interrupted():
+    if _interrupted_sig is not None:
+        raise _Interrupted(_interrupted_sig)
+
+
+def _make_unraisablehook(orig_hook):
+    def _hook(unraisable):
+        global _interrupted_sig
+        if unraisable.exc_type is _Interrupted and isinstance(unraisable.exc_value, _Interrupted):
+            if _interrupted_sig is None:
+                _interrupted_sig = unraisable.exc_value.signum
+            return
+        if orig_hook is not None:
+            orig_hook(unraisable)
+
+    return _hook
 
 
 @contextmanager
@@ -352,6 +374,7 @@ def _sha256_file(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
         while True:
+            _check_interrupted()
             buf = f.read(1024 * 1024)
             if not buf:
                 break
@@ -671,6 +694,7 @@ def create_backup(state_dir, box_conf, vm_name, out_file, recipients, recipients
             tar_rc = tar_proc.wait()
             t.join(timeout=5)
             tar_proc.stderr.close()
+            _check_interrupted()
 
             if age_proc.returncode != 0:
                 err = (age_err or b"").decode("utf-8", errors="replace").strip()
@@ -679,6 +703,7 @@ def create_backup(state_dir, box_conf, vm_name, out_file, recipients, recipients
                 err = b"".join(tar_err_chunks).decode("utf-8", errors="replace").strip()
                 raise BackupError("tar failed (exit %d): %s" % (tar_rc, err))
 
+            _check_interrupted()
             os.chmod(tmp_out, 0o600)
             _atomic_place_no_overwrite(tmp_out, out_abs)
             tmp_out = None
@@ -763,6 +788,7 @@ def _write_sparse_member(src_stream, dst_path, expected_size, mode, mtime):
     fd = os.open(dst_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
         while True:
+            _check_interrupted()
             chunk = src_stream.read(CHUNK_SIZE)
             if not chunk:
                 break
@@ -991,6 +1017,7 @@ def restore_backup(state_dir, box_conf, in_file, identities, skip_config):
             try:
                 with tarfile.open(fileobj=age_proc.stdout, mode="r|") as tf:
                     for member in tf:
+                        _check_interrupted()
                         clean, is_dir = _validate_archive_member(member)
                         if clean in seen:
                             raise BackupError("duplicate archive entry: %r" % clean)
@@ -1005,23 +1032,26 @@ def restore_backup(state_dir, box_conf, in_file, identities, skip_config):
                         stream = tf.extractfile(member)
                         if stream is None:
                             raise BackupError("could not read archive entry: %r" % clean)
-                        if clean == "manifest.json":
-                            data = stream.read(MAX_MANIFEST_BYTES + 1)
-                            if len(data) > MAX_MANIFEST_BYTES or len(data) != member.size:
-                                raise BackupError("invalid or truncated manifest.json")
-                            manifest_raw = data
-                            continue
-                        top = clean.split("/", 1)[0]
-                        top_dir = os.path.join(stage, top)
-                        if not os.path.isdir(top_dir):
-                            os.mkdir(top_dir, 0o700)
-                        dst_path = os.path.join(stage, clean)
-                        size, digest = _write_sparse_member(stream, dst_path, member.size, mode, member.mtime)
-                        extracted_files[clean] = {"size": size, "mode": mode, "sha256": digest}
+                        with stream:
+                            if clean == "manifest.json":
+                                data = stream.read(MAX_MANIFEST_BYTES + 1)
+                                if len(data) > MAX_MANIFEST_BYTES or len(data) != member.size:
+                                    raise BackupError("invalid or truncated manifest.json")
+                                manifest_raw = data
+                            else:
+                                top = clean.split("/", 1)[0]
+                                top_dir = os.path.join(stage, top)
+                                if not os.path.isdir(top_dir):
+                                    os.mkdir(top_dir, 0o700)
+                                dst_path = os.path.join(stage, clean)
+                                size, digest = _write_sparse_member(stream, dst_path, member.size, mode, member.mtime)
+                                extracted_files[clean] = {"size": size, "mode": mode, "sha256": digest}
+                        _check_interrupted()
 
                 # Drain trailing tar zero-padding so age finishes authenticating the final AEAD chunk.
                 trailing = 0
                 while True:
+                    _check_interrupted()
                     extra = age_proc.stdout.read(CHUNK_SIZE)
                     if not extra:
                         break
@@ -1045,6 +1075,7 @@ def restore_backup(state_dir, box_conf, in_file, identities, skip_config):
                     pass
                 if isinstance(exc, _Interrupted):
                     raise
+                _check_interrupted()
                 age_err = b"".join(age_err_chunks).decode("utf-8", errors="replace").strip()
                 if age_proc.returncode not in (0, -15) and age_err:
                     raise BackupError("age decryption failed: %s" % age_err)
@@ -1058,6 +1089,7 @@ def restore_backup(state_dir, box_conf, in_file, identities, skip_config):
             age_rc = age_proc.wait()
             err_thread.join(timeout=5)
             age_proc.stderr.close()
+            _check_interrupted()
             if age_rc != 0:
                 age_err = b"".join(age_err_chunks).decode("utf-8", errors="replace").strip()
                 raise BackupError("age decryption failed (exit %d): %s" % (age_rc, age_err))
@@ -1128,6 +1160,7 @@ def restore_backup(state_dir, box_conf, in_file, identities, skip_config):
             os.chmod(os.path.join(stage, "progress"), dir_modes.get("progress", 0o700) | 0o700)
 
             # Transactional commit: stage box.conf in target parent, place without overwrite, rename state subdirs
+            _check_interrupted()
             if restore_conf:
                 staged_conf = os.path.join(stage, "config", "box.conf")
                 conf_mode = extracted_files["config/box.conf"]["mode"]
@@ -1214,9 +1247,14 @@ def main(argv):
     pr.add_argument("--skip-config", action="store_true")
     pr.add_argument("file")
 
+    global _interrupted_sig
     args = p.parse_args(argv)
-    for sig in _SIGNALS:
-        signal.signal(sig, _interrupt)
+    _interrupted_sig = None
+    orig_handlers = {sig: signal.signal(sig, _interrupt) for sig in _SIGNALS}
+    has_unraisablehook = hasattr(sys, "unraisablehook")
+    orig_unraisablehook = getattr(sys, "unraisablehook", None)
+    if has_unraisablehook:
+        sys.unraisablehook = _make_unraisablehook(orig_unraisablehook)
     try:
         if args.cmd == "create":
             create_backup(
@@ -1239,11 +1277,19 @@ def main(argv):
             )
             print("Review %s before running ./vm.sh apply-config or ./vm.sh start." % args.box_conf, file=sys.stderr)
     except BackupError as exc:
+        if _interrupted_sig is not None:
+            print("ERROR: interrupted (signal %d)" % _interrupted_sig, file=sys.stderr)
+            return 128 + _interrupted_sig
         print("ERROR: %s" % exc, file=sys.stderr)
         return 1
     except _Interrupted as exc:
         print("ERROR: interrupted (signal %d)" % exc.signum, file=sys.stderr)
         return 128 + exc.signum
+    finally:
+        if has_unraisablehook:
+            sys.unraisablehook = orig_unraisablehook
+        for sig, handler in orig_handlers.items():
+            signal.signal(sig, handler)
     return 0
 
 

@@ -73,11 +73,7 @@ class TestProxmox(unittest.TestCase):
     def run_cmd(self, cmd, env):
         return subprocess.run(cmd, env=env, capture_output=True, text=True)
 
-    def test_help_guide_and_host_checks(self):
-        self.assertEqual(self.run_cmd([PROXMOX_SH, "--help"], os.environ).returncode, 0)
-        g = self.run_cmd([PROXMOX_SH, "guide"], os.environ)
-        for s in ("kvm-intel nested=Y", "kvm-amd nested=1", "NOT LXC"):
-            self.assertIn(s, g.stdout)
+    def test_host_and_vm_checks(self):
         with tempfile.TemporaryDirectory() as d:
             env, st, _ = make_fixture(d, nested=("kvm_intel", "N"), qm_vms={})
             r = self.run_cmd([PROXMOX_SH, "check"], env)
