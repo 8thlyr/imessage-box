@@ -12,6 +12,7 @@ import tempfile
 import threading
 import unittest
 import urllib.parse
+import urllib.request
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -34,6 +35,92 @@ def pick_temp_parent(min_gb=46):
 
 
 class TestTraceRegressions(unittest.TestCase):
+    def test_provision_files_and_events(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = os.path.join(d, "serve")
+            os.mkdir(root)
+            events = os.path.join(d, "events")
+            archive = os.path.join(d, "archive")
+            payload = bytes(range(256)) * 4097
+            with open(archive, "wb") as f:
+                f.write(payload)
+            os.symlink(archive, os.path.join(root, "bluebubbles.zip"))
+            with open(events, "w") as f:
+                f.write("previous stage1-done\n")
+            server = subprocess.Popen(
+                ["python3", os.path.join(REPO, "lib", "boxctl.py"), "serve", root, "0", "token", events],
+                stdout=subprocess.PIPE, text=True,
+            )
+            try:
+                address = server.stdout.readline().strip().split()[-1]
+                url = f"http://{address}/token"
+                with urllib.request.urlopen(url + "/f/bluebubbles.zip", timeout=3) as response:
+                    self.assertEqual(response.read(), payload)
+                with self.assertRaises(urllib.error.HTTPError) as denied:
+                    urllib.request.urlopen(f"http://{address}/wrong/f/bluebubbles.zip", timeout=3)
+                with denied.exception as error:
+                    self.assertEqual(error.code, 404)
+
+                def wait_event():
+                    return subprocess.run(
+                        ["bash", "-c", '. ./lib/common.sh; EVENTS="$1"; wait_event stage1-done 0 1 stage1-error',
+                         "_", events], cwd=REPO, env={**os.environ, "BOX_CONF": os.devnull},
+                        capture_output=True, text=True,
+                    )
+
+                self.assertEqual(wait_event().returncode, 1)
+                for event, expected in [("stage1-error", 2), ("stage1-done", 0)]:
+                    with urllib.request.urlopen(url + "/report?s=" + event, timeout=3) as response:
+                        self.assertEqual(response.read(), b"ok\n")
+                    result = wait_event()
+                    self.assertEqual(result.returncode, expected, result.stderr)
+            finally:
+                server.terminate()
+                server.wait(timeout=3)
+                server.stdout.close()
+
+    def test_download_resume_rejected_or_already_complete(self):
+        src = read_repo_file("install.sh")
+        fetch = src[src.index("fetch() {"):src.index("downloads() {")]
+        script = r"""
+set -euo pipefail
+. ./lib/common.sh
+curl() {
+    if [[ " $* " == *" -C - "* ]]; then
+        echo 416
+        return 22
+    fi
+    printf verified > "$out.part"
+}
+""" + fetch + r"""
+sha="$(printf verified | sha256sum | cut -d' ' -f1)"
+printf partial > "$1.part"
+fetch mirror "$1" "$sha"
+curl() { echo 'unexpected network request' >&2; return 1; }
+mv "$1" "$1.part"
+fetch mirror "$1" "$sha"
+"""
+        with tempfile.TemporaryDirectory() as d:
+            target = os.path.join(d, "archive")
+            subprocess.run(["bash", "-c", script, "_", target], cwd=REPO, check=True, capture_output=True,
+                           env={**os.environ, "BOX_CONF": os.devnull, "DRY_RUN": "0"})
+            with open(target, "rb") as f:
+                self.assertEqual(f.read(), b"verified")
+
+    def test_local_address_on_many_interfaces(self):
+        script = r"""
+set -euo pipefail
+. ./lib/common.sh
+ip() {
+    echo '1: tun0 inet 10.1.1.2 peer 10.1.1.1/32'
+    awk 'BEGIN {for (i=2;i<10000;i++) print i ": eth0 inet 10.1.1.10/24"}'
+}
+bind_addr_assigned 10.1.1.2
+if bind_addr_assigned 10.1.1.1; then exit 1; fi
+"""
+        subprocess.run(["bash", "-c", script], cwd=REPO, check=True,
+                       env={**os.environ, "BOX_CONF": os.devnull})
+
     def test_all_shell_scripts_pass_bash_n(self):
         scripts = sorted(
             glob.glob(os.path.join(REPO, "*.sh"))
@@ -522,6 +609,22 @@ class TestTraceRegressions(unittest.TestCase):
                 self.assertNotIn("Traceback", res_ok.stdout + res_ok.stderr)
                 self.assertIn("server 1.9.12 on macOS 13.6", res_ok.stdout)
                 self.assertIn("signed in as test@example.com", res_ok.stdout)
+
+                # A running VM should report lifetime CPU in fast mode, not a live sample.
+                vmd = os.path.join(env["STATE_DIR"], "vm")
+                os.makedirs(vmd)
+                with subprocess.Popen(["bash", "-c", "read -r _", "-name", env["VM_NAME"]],
+                                      stdin=subprocess.PIPE) as vm:
+                    with open(os.path.join(vmd, "qemu.pid"), "w") as f:
+                        f.write(str(vm.pid))
+                    for args, average in [([], False), (["--fast"], True)]:
+                        status = subprocess.run(
+                            [os.path.join(REPO, "status.sh"), *args],
+                            env={**env, "STATUS_CPU_SAMPLE_S": "0.05"}, capture_output=True, text=True,
+                        )
+                        self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
+                        self.assertEqual("ps avg" in status.stdout, average)
+                        self.assertIn("signed in as test@example.com", status.stdout)
 
                 res_vm_ok = subprocess.run(
                     ["bash", vm_harness],

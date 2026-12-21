@@ -194,7 +194,7 @@ Full test logs and run-by-run timings live in [REPORT.md](REPORT.md).
 | Command | What it does |
 |---|---|
 | `./install.sh [--lean] [--bind tailscale\|lan\|IP]` | Install or resume. CLI flags persist to `box.conf`. `--check` and `--dry-run` change nothing. |
-| `./status.sh` | VM state, live CPU %, RSS, disk sizes, systemd unit, VNC, BlueBubbles, Private API helper and account. Exit `0` = ready, `2` = not signed in. |
+| `./status.sh [--fast]` | VM state, CPU, RSS, disk sizes, systemd unit, VNC, BlueBubbles, Private API helper and account. For polling, `--fast` shows average CPU since VM start instead of taking a half-second live sample. Exit `0` = ready, `1` = VM or server down, `2` = not signed in. |
 | `./signin.sh [--force]` | Sign in to iMessage over QMP (Apple ID + 6-digit phone code). Nothing stored or logged. |
 | `./vm.sh start\|stop\|restart` | Start/stop (or `sudo systemctl restart imessage-box` when the unit is installed). |
 | `./vm.sh apply-config [--dry-run]` | Sync systemd cgroup limits and config from `box.conf` and restart if running. |
@@ -224,7 +224,8 @@ runs, and QEMU daemonizes so the install survives SSH disconnects. Logs live in
    `/etc/modprobe.d/imessage-box-kvm.conf`.
 3. **Parallel downloads** (cached in `~/.cache/imessage-box`, SHA-256 verified): pinned OSX-KVM,
    OpenCore 1.0.8 (`macserial`), BlueBubbles 1.9.12, and macOS Ventura recovery from Apple
-   (chunklist-verified).
+   (chunklist-verified). Recovery starts downloading as soon as OSX-KVM is ready. If a mirror
+   rejects a partial OpenCore or BlueBubbles download, the installer retries the full archive.
 4. **Identity & secrets:** generates a unique `iMacPro1,1` serial, MLB, UUID and NIC MAC via
    `macserial`, plus random passwords and an ed25519 SSH key in `state/secrets/` (mode `0600`).
 5. **OpenCore:** builds three boot images differing only in `ScanPolicy` (`install`, `recovery`,
@@ -304,7 +305,7 @@ lib/boxctl.py       QMP control, screen/keyboard automation, install server, Ope
 guest/stage1.sh     Recovery: disk erase + startosinstall
 guest/stage2.sh     Recovery: offline dscl user, auto-login, ssh, first-boot payload
 guest/firstboot.sh  first boot: guest trimming, BlueBubbles, Private API, keepalive, TCC
-tests/              24 stdlib unit, live-QMP and trace-regression tests
+tests/              stdlib unit, live-QMP and trace-regression tests
 state/              per-box disks, secrets, logs (gitignored, mode 0700)
 ```
 

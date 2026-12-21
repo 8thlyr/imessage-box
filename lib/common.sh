@@ -150,6 +150,18 @@ resolve_bind_addr() {
   esac
 }
 
+# Match the local address, not the peer or broadcast. Drain ip's output under pipefail.
+bind_addr_assigned() {
+  [[ "$1" == 127.0.0.1 || "$1" == 0.0.0.0 ]] && return 0
+  ip -o addr show to "$1" 2>/dev/null | awk -v target="$1" '
+    $3 == "inet" || $3 == "inet6" {
+      sub(/\/.*/, "", $4)
+      if ($4 == target) found = 1
+    }
+    END { exit !found }
+  '
+}
+
 # render_systemd_unit: print the systemd unit body for the current config.
 render_systemd_unit() {
   local after="network-online.target" limits=""
@@ -219,18 +231,52 @@ guest_ssh() { "${GSSH[@]}" "$@"; }
 # wait_event STEP TIMEOUT_S [FROM_LINE] [FAIL_REGEX]: wait for a guest report line after FROM_LINE.
 # Returns 0 found, 1 timeout, 2 FAIL_REGEX seen. (The install server prints reports as they arrive.)
 wait_event() {
-  local stepname="$1" timeout="$2" from="${3:-0}" fail="${4:-}" t=0 tailtxt
-  while :; do
-    if [[ -f "$EVENTS" ]]; then
-      tailtxt="$(tail -n +"$((from + 1))" "$EVENTS")"
-      if grep -qE "^[^ ]+ $stepname( |$)" <<<"$tailtxt"; then return 0; fi
-      if [[ -n "$fail" ]] && grep -qE "^[^ ]+ ($fail)( |$)" <<<"$tailtxt"; then
-        warn "guest reported: $(grep -E "^[^ ]+ ($fail)( |$)" <<<"$tailtxt" | tail -1)"
-        return 2
-      fi
-    fi
-    (( t >= timeout )) && return 1
-    sleep 5; t=$((t + 5))
-  done
+  local rc=0 message
+  # Guest reports are appended to one log. Read only the new bytes on each wake.
+  message="$(python3 - "$EVENTS" "$1" "$2" "${3:-0}" "${4:-}" <<'PY'
+import os, re, sys, time
+
+path, step, timeout, skip, fail = sys.argv[1:]
+skip = int(skip)
+deadline = time.monotonic() + float(timeout)
+failure = re.compile(fail) if fail else None
+line_no = offset = 0
+inode = None
+while True:
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        st = None
+    if st and (st.st_ino != inode or st.st_size != offset):
+        if st.st_ino != inode or st.st_size < offset:
+            line_no = offset = 0
+            inode = st.st_ino
+        error = None
+        with open(path, "rb") as log:
+            log.seek(offset)
+            for raw in log:
+                if not raw.endswith(b"\n") and time.monotonic() < deadline:
+                    break
+                offset += len(raw)
+                line_no += 1
+                if line_no <= skip:
+                    continue
+                line = raw.decode(errors="replace").rstrip()
+                event = line.partition(" ")[2].partition(" ")[0]
+                if event == step:
+                    sys.exit(0)
+                if failure and failure.fullmatch(event):
+                    error = line
+        if error:
+            print(error)
+            sys.exit(2)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        sys.exit(1)
+    time.sleep(min(0.25, remaining))
+PY
+)" || rc=$?
+  if (( rc == 2 )); then warn "guest reported: $message"; fi
+  return "$rc"
 }
 event_lines() { if [[ -f "$EVENTS" ]]; then wc -l < "$EVENTS"; else echo 0; fi; }

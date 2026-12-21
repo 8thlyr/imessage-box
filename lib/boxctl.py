@@ -18,7 +18,7 @@ Secrets are read from files or stdin and never printed.
   boxctl.py type SOCK TEXT                     type ASCII text
   boxctl.py type-stdin SOCK                    type one line read from stdin (no echo)
   boxctl.py click SOCK X Y
-  boxctl.py serve DIR PORT TOKEN EVENTS        install-time HTTP server on 127.0.0.1
+  boxctl.py serve DIR PORT TOKEN EVENTS [READY] install-time HTTP server on 127.0.0.1
   boxctl.py opencore SRC DST MODE SECRETS SIP  write a patched config.plist
   boxctl.py smbios MACSERIAL MODEL SECRETS     generate serial/MLB/UUID/ROM into SECRETS
   boxctl.py kcpassword PWFILE OUT              macOS auto-login file
@@ -27,17 +27,12 @@ Secrets are read from files or stdin and never printed.
 import hashlib
 import json
 import os
-import plistlib
-import random
 import re
-import secrets
 import socket
 import struct
-import subprocess
 import sys
 import tempfile
 import time
-import uuid
 import zlib
 
 
@@ -98,37 +93,43 @@ def screendump(q):
         os.chmod(ppm, 0o600)
         q.run("screendump", filename=ppm)
         with open(ppm, "rb") as f:
-            data = f.read()
+            # QEMU writes a P6 header and one separator before the RGB bytes.
+            # A pixel can itself be whitespace. Don't strip it.
+            header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", f.peek(128)[:128])
+            if not header:
+                raise RuntimeError("invalid QEMU screendump header")
+            w, h = map(int, header.groups())
+            f.seek(header.end())
+            pixels = f.read()
+            if not w or not h or len(pixels) != w * h * 3:
+                raise RuntimeError("invalid QEMU screendump size")
+            return w, h, pixels
     finally:
         os.unlink(ppm)
-    parts, idx = [], 0
-    while len(parts) < 4:
-        while data[idx:idx + 1].isspace():
-            idx += 1
-        st = idx
-        while not data[idx:idx + 1].isspace():
-            idx += 1
-        parts.append(data[st:idx])
-    idx += 1
-    w, h = int(parts[1]), int(parts[2])
-    return w, h, data[idx:idx + w * h * 3]
 
 
 def write_png(path, w, h, px):
-    raw = b"".join(b"\x00" + px[y * w * 3:(y + 1) * w * 3] for y in range(h))
+    # Stream scanlines so a screenshot never needs a second frame-sized buffer.
+    stride = w * 3
+    pixels = memoryview(px)
+    with open(path, "wb", opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
+        def chunk(tag, data):
+            f.write(struct.pack(">I4s", len(data), tag))
+            f.write(data)
+            f.write(struct.pack(">I", zlib.crc32(data, zlib.crc32(tag))))
 
-    def chunk(t, d):
-        c = struct.pack(">I", len(d)) + t + d
-        return c + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
-
-    out = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
-           + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
-    old = os.umask(0o077)
-    try:
-        with open(path, "wb") as f:
-            f.write(out)
-    finally:
-        os.umask(old)
+        f.write(b"\x89PNG\r\n\x1a\n")
+        chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+        compressor = zlib.compressobj(6)
+        pending = bytearray()
+        for i in range(0, h * stride, stride):
+            pending.extend(compressor.compress(b"\x00" + pixels[i:i + stride]))
+            if len(pending) >= 65536:
+                chunk(b"IDAT", pending)
+                pending.clear()
+        pending.extend(compressor.flush())
+        chunk(b"IDAT", pending)
+        chunk(b"IEND", b"")
 
 
 def screen_stats(q):
@@ -136,17 +137,21 @@ def screen_stats(q):
     w, h, px = screendump(q)
     tot = sat = n = 0
     coarse = bytearray()
+    stride = w * 3
     for y in range(0, h, 8):
-        row = y * w * 3
-        for x in range(0, w, 8):
-            i = row + x * 3
-            r, g, b = px[i], px[i + 1], px[i + 2]
-            tot += r + g + b
-            sat += max(r, g, b) - min(r, g, b)
-            n += 1
-            if y % 32 == 0 and x % 32 == 0:
-                coarse.append((r + g + b) // 48)
-    return tot / (3 * n), sat / n, hashlib.sha1(bytes(coarse)).hexdigest()[:10]
+        start = y * stride
+        end = start + stride
+        # Sample every eighth RGB pixel, then every fourth sample for stillness.
+        red = px[start:end:24]
+        green = px[start + 1:end:24]
+        blue = px[start + 2:end:24]
+        n += len(red)
+        tot += sum(red) + sum(green) + sum(blue)
+        if not red == green == blue:
+            sat += sum(map(max, red, green, blue)) - sum(map(min, red, green, blue))
+        if y % 32 == 0:
+            coarse.extend((r + g + b) // 48 for r, g, b in zip(red[::4], green[::4], blue[::4]))
+    return tot / (3 * n), sat / n, hashlib.sha1(coarse).hexdigest()[:10]
 
 
 def wait_screen(sock, lo, hi, stable, timeout, min_sat=None, max_sat=None, still=True, wake=0):
@@ -242,8 +247,9 @@ def click(q, x, y):
 
 
 # ---------------------------------------------------------------- install-time file server
-def serve(root, port, token, events):
+def serve(root, port, token, events, ready_file=None):
     import http.server
+    import stat
     import urllib.parse
 
     root = os.path.abspath(root)
@@ -273,19 +279,26 @@ def serve(root, port, token, events):
                 return self._report(urllib.parse.parse_qs(u.query))
             if rest.startswith("f/"):
                 name = rest[2:]
-                if "/" in name or name.startswith(".") or name not in os.listdir(root):
+                if not name or "/" in name or "\\" in name or "\x00" in name or name.startswith("."):
                     return self.send_error(404)
                 path = os.path.join(root, name)
-                self.send_response(200)
-                self.send_header("Content-Type", "application/octet-stream")
-                self.send_header("Content-Length", str(os.path.getsize(path)))
-                self.end_headers()
-                with open(path, "rb") as f:
-                    while True:
-                        b = f.read(1 << 20)
-                        if not b:
-                            break
-                        self.wfile.write(b)
+                # The archive is a symlink into the cache. Don't block if it points to a FIFO.
+                try:
+                    f = open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK))
+                except OSError:
+                    return self.send_error(404)
+                with f:
+                    st = os.fstat(f.fileno())
+                    if not stat.S_ISREG(st.st_mode):
+                        return self.send_error(404)
+                    size = st.st_size
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(size))
+                    self.end_headers()
+                    self.wfile.flush()
+                    if size:
+                        self.connection.sendfile(f, count=size)
                 return None
             return self.send_error(404)
 
@@ -294,7 +307,9 @@ def serve(root, port, token, events):
             pass  # stray non-HTTP probes from the guest network are not worth a traceback
 
     srv = Server(("127.0.0.1", port), H)
-    print("provision server on 127.0.0.1:%d" % port, flush=True)
+    if ready_file:
+        open(ready_file, "w").close()
+    print("provision server on 127.0.0.1:%d" % srv.server_port, flush=True)
     srv.serve_forever()
 
 
@@ -311,6 +326,7 @@ NV_APPLE = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
 
 
 def opencore(src, dst, mode, secdir, sip):
+    import plistlib
     with open(src, "rb") as f:
         d = plistlib.load(f)
 
@@ -350,6 +366,9 @@ def opencore(src, dst, mode, secdir, sip):
 
 
 def smbios(macserial, model, secdir):
+    import random
+    import subprocess
+    import uuid
     out = subprocess.run([macserial, "-m", model, "-g", "-n", "1"], capture_output=True, text=True, check=True).stdout
     m = re.search(r"^\s*([A-Z0-9]{12})\s*\|\s*([A-Z0-9]{17})\s*$", out, re.M)
     if not m:
@@ -392,6 +411,7 @@ def fetch_macos(script, shortname, outdir):
 
 
 def randpw(n):
+    import secrets
     a = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
     return "".join(secrets.choice(a) for _ in range(n))
 
@@ -475,7 +495,7 @@ def main(argv):
         with QMP(argv[2]) as q:
             click(q, int(argv[3]), int(argv[4]))
     elif a == "serve":
-        serve(argv[2], int(argv[3]), argv[4], argv[5])
+        serve(argv[2], int(argv[3]), argv[4], argv[5], argv[6] if len(argv) > 6 else None)
     elif a == "opencore":
         opencore(argv[2], argv[3], argv[4], argv[5], argv[6])
     elif a == "smbios":
