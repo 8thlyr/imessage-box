@@ -24,8 +24,9 @@ def fixture(tmp, st_json, free_gb=8, ssh_rc=0, ss_body=None, ip_ok=True, devs='"
     root = Path(tmp)
     b, state, home = root / "bin", root / "state", root / "home"
     b.mkdir(parents=True); home.mkdir(parents=True)
-    kvm, cpu, msr = root / "kvm", root / "cpuinfo", root / "msr"
-    kvm.write_text("", encoding="utf-8"); cpu.write_text("flags\t: fpu vmx avx2\n", encoding="utf-8"); msr.write_text("Y\n", encoding="utf-8")
+    kvm, cpu, msr, rep = root / "kvm", root / "cpuinfo", root / "msr", root / "report-msrs"
+    kvm.write_text("", encoding="utf-8"); cpu.write_text("flags\t: fpu vmx avx2\n", encoding="utf-8")
+    msr.write_text("Y\n", encoding="utf-8"); rep.write_text("N\n", encoding="utf-8")
     st, inst = root / "status.sh", root / "install.sh"
     write_exe(st, f"printf '%s\\n' '{st_json}'\n")
     write_exe(inst, f'touch "{root}/install.called"\necho "00:00:00 WARN: /dev/kvm is missing" >&2\nexit 1\n')
@@ -42,6 +43,7 @@ def fixture(tmp, st_json, free_gb=8, ssh_rc=0, ss_body=None, ip_ok=True, devs='"
         "BOX_CONF": str(root / "no-box.conf"), "STATE_DIR": str(state),
         "DOCTOR_STATUS_SH": str(st), "DOCTOR_INSTALL_SH": str(inst), "DOCTOR_SSH_TIMEOUT": "2",
         "DOCTOR_KVM_DEV": str(kvm), "DOCTOR_CPUINFO": str(cpu), "DOCTOR_KVM_IGNORE_MSRS": str(msr),
+        "DOCTOR_KVM_REPORT_MSRS": str(rep),
     }, state, home
 class TestDoctor(unittest.TestCase):
     def test_uninstalled_reuses_install_check_read_only(self):
