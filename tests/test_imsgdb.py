@@ -1,0 +1,648 @@
+#!/usr/bin/env python3
+"""Offline unit and mock-server integration tests for lib/imsgdb.py and db.sh (stdlib only)."""
+import http.server
+import json
+import os
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO, "lib"))
+import imsgdb  # noqa: E402
+
+
+SECRET_PW = "s3cr3t-BB-pass-DO-NOT-LEAK-98765"
+
+# Base timestamps (Unix ms) around 2026-12-20T12:00:00Z
+T0 = 1797768000000
+
+
+def make_fixture_state():
+    alice = {
+        "originalROWID": 1,
+        "address": "+15551112222",
+        "service": "iMessage",
+        "country": "US",
+        "uncanonicalizedId": None,
+    }
+    bob = {
+        "originalROWID": 2,
+        "address": "bob@example.com",
+        "service": "iMessage",
+        "country": "US",
+        "uncanonicalizedId": None,
+    }
+    contacts = [
+        {
+            "id": 101,
+            "firstName": "Alice",
+            "lastName": "Example",
+            "displayName": "Alice Example",
+            "nickname": "",
+            "sourceType": "db",
+            "phoneNumbers": [{"id": 1, "address": "(555) 111-2222"}],
+            "emails": [],
+            "avatar": "base64-not-stored",
+        },
+        {
+            "id": 102,
+            "firstName": "Bob",
+            "lastName": "Builder",
+            "displayName": "Bob Builder",
+            "nickname": "Bobby",
+            "sourceType": "db",
+            "phoneNumbers": [],
+            "emails": [{"id": 2, "address": "BOB@example.com"}],
+        },
+    ]
+    dm_chat = {
+        "originalROWID": 10,
+        "guid": "iMessage;-;+15551112222",
+        "style": 45,
+        "chatIdentifier": "+15551112222",
+        "isArchived": False,
+        "isFiltered": False,
+        "displayName": "",
+        "groupId": "grp-dm-1",
+        "lastAddressedHandle": "+15550009999",
+        "participants": [alice],
+        "messages": [],
+    }
+    group_chat = {
+        "originalROWID": 11,
+        "guid": "iMessage;+;chat987654321",
+        "style": 43,
+        "chatIdentifier": "chat987654321",
+        "isArchived": False,
+        "isFiltered": False,
+        "displayName": "Project Alpha",
+        "groupId": "grp-proj-alpha",
+        "lastAddressedHandle": "+15550009999",
+        "participants": [alice, bob],
+        "messages": [],
+    }
+    messages = [
+        {
+            "originalROWID": 100,
+            "guid": "msg-100",
+            "text": "Hey, did the foo-bar deploy finish?",
+            "attributedBody": None,
+            "handle": alice,
+            "handleId": 1,
+            "attachments": [],
+            "subject": "Deploy Check",
+            "error": 0,
+            "dateCreated": T0,
+            "dateRead": T0 + 5000,
+            "dateDelivered": None,
+            "isDelivered": False,
+            "isFromMe": False,
+            "isArchived": False,
+            "isSpam": False,
+            "isSystemMessage": False,
+            "isServiceMessage": False,
+            "isAudioMessage": False,
+            "itemType": 0,
+            "groupActionType": 0,
+            "associatedMessageGuid": None,
+            "associatedMessageType": None,
+            "replyToGuid": None,
+            "threadOriginatorGuid": None,
+            "chats": [dm_chat],
+            "dateEdited": None,
+            "dateRetracted": None,
+            "partCount": 1,
+        },
+        {
+            "originalROWID": 101,
+            "guid": "msg-101",
+            "text": "",
+            "attributedBody": [{"string": "Yep, shipped v2.4 and uploaded report.pdf!", "runs": []}],
+            "handle": None,
+            "handleId": 0,
+            "attachments": [
+                {
+                    "originalROWID": 501,
+                    "guid": "att-501",
+                    "uti": "com.adobe.pdf",
+                    "mimeType": "application/pdf",
+                    "transferName": "report.pdf",
+                    "totalBytes": 42000,
+                    "transferState": 5,
+                    "isOutgoing": True,
+                    "hideAttachment": False,
+                    "isSticker": False,
+                    "hasLivePhoto": False,
+                    "originalGuid": "att-501",
+                }
+            ],
+            "subject": None,
+            "error": 0,
+            "dateCreated": T0 + 60_000,
+            "dateRead": None,
+            "dateDelivered": T0 + 61_000,
+            "isDelivered": True,
+            "isFromMe": True,
+            "isArchived": False,
+            "isSpam": False,
+            "isSystemMessage": False,
+            "isServiceMessage": False,
+            "isAudioMessage": False,
+            "itemType": 0,
+            "groupActionType": 0,
+            "associatedMessageGuid": None,
+            "associatedMessageType": None,
+            "replyToGuid": "msg-100",
+            "threadOriginatorGuid": "msg-100",
+            "chats": [dm_chat],
+            "dateEdited": None,
+            "dateRetracted": None,
+            "partCount": 2,
+        },
+        {
+            "originalROWID": 102,
+            "guid": "msg-102",
+            "text": 'Liked "Yep, shipped v2.4 and uploaded report.pdf!"',
+            "attributedBody": None,
+            "handle": alice,
+            "handleId": 1,
+            "attachments": [],
+            "subject": None,
+            "error": 0,
+            "dateCreated": T0 + 90_000,
+            "dateRead": None,
+            "dateDelivered": None,
+            "isDelivered": False,
+            "isFromMe": False,
+            "associatedMessageGuid": "p:0/msg-101",
+            "associatedMessageType": "like",
+            "chats": [dm_chat],
+            "dateEdited": None,
+            "dateRetracted": None,
+            "partCount": 1,
+        },
+        {
+            "originalROWID": 103,
+            "guid": "msg-103",
+            "text": "Coffee at 3pm? Email bob@example.com if late.",
+            "attributedBody": None,
+            "handle": bob,
+            "handleId": 2,
+            "attachments": [],
+            "subject": None,
+            "error": 0,
+            "dateCreated": T0 + 120_000,
+            "dateRead": None,  # Unread inbound!
+            "dateDelivered": None,
+            "isDelivered": False,
+            "isFromMe": False,
+            "associatedMessageGuid": None,
+            "associatedMessageType": None,
+            "chats": [group_chat],
+            "dateEdited": None,
+            "dateRetracted": None,
+            "partCount": 1,
+        },
+    ]
+    dm_chat["lastMessage"] = {**messages[2], "chats": []}
+    group_chat["lastMessage"] = {**messages[3], "chats": []}
+    return {
+        "password": SECRET_PW,
+        "handles": [alice, bob],
+        "contacts": contacts,
+        "chats": [dm_chat, group_chat],
+        "messages": messages,
+        "fail_contacts": False,
+        "fail_server_info": False,
+        "requests": [],
+    }
+
+
+class MockBlueBubblesServer:
+    def __init__(self, state):
+        self.state = state
+        self.server = imsgdb.ThreadingHTTPServer(("127.0.0.1", 0), self._make_handler())
+        self.port = self.server.server_address[1]
+        self.url = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def _make_handler(self):
+        state = self.state
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _send(self, code, payload):
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _check_auth(self):
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                if (qs.get("password", [""])[0] or "").strip() != state["password"]:
+                    self._send(401, {"status": 401, "message": "Unauthorized"})
+                    return False
+                return True
+
+            def do_GET(self):
+                if not self._check_auth():
+                    return
+                path = urllib.parse.urlsplit(self.path).path
+                state["requests"].append(("GET", path, None))
+                if path == "/api/v1/ping":
+                    self._send(200, {"status": 200, "message": "pong", "data": "pong"})
+                elif path == "/api/v1/server/info":
+                    if state["fail_server_info"]:
+                        self._send(500, {"status": 500, "message": f"boom with {state['password']}"})
+                        return
+                    self._send(
+                        200,
+                        {
+                            "status": 200,
+                            "data": {
+                                "server_version": "1.9.12",
+                                "os_version": "13.7.8",
+                                "detected_imessage": "tester@example.com",
+                                "private_api": True,
+                                "helper_connected": True,
+                            },
+                        },
+                    )
+                elif path == "/api/v1/contact":
+                    if state["fail_contacts"]:
+                        self._send(500, {"status": 500, "message": "Contacts unavailable"})
+                        return
+                    self._send(200, {"status": 200, "data": state["contacts"]})
+                else:
+                    self._send(404, {"status": 404, "message": "Not Found"})
+
+            def do_POST(self):
+                if not self._check_auth():
+                    return
+                path = urllib.parse.urlsplit(self.path).path
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                state["requests"].append(("POST", path, body))
+                limit = int(body.get("limit", 100))
+                offset = int(body.get("offset", 0))
+
+                if path == "/api/v1/handle/query":
+                    items = state["handles"]
+                    page = items[offset : offset + limit]
+                    self._send(
+                        200,
+                        {"status": 200, "data": page, "metadata": {"total": len(items), "offset": offset, "limit": limit}},
+                    )
+                elif path == "/api/v1/chat/query":
+                    items = state["chats"]
+                    page = items[offset : offset + limit]
+                    self._send(
+                        200,
+                        {"status": 200, "data": page, "metadata": {"total": len(items), "offset": offset, "limit": limit}},
+                    )
+                elif path == "/api/v1/message/query":
+                    items = list(state["messages"])
+                    after = body.get("after")
+                    if after is not None:
+                        items = [m for m in items if (m.get("dateCreated") or 0) >= int(after)]
+                    for clause in body.get("where") or []:
+                        stmt = clause.get("statement", "")
+                        args = clause.get("args") or {}
+                        if "message.ROWID > :rid" in stmt:
+                            rid = int(args["rid"])
+                            items = [m for m in items if (m.get("originalROWID") or 0) > rid]
+                        elif "message.dateRead >= :ns" in stmt:
+                            ns = int(args["ns"])
+                            matched = []
+                            for m in items:
+                                for f in ("dateRead", "dateDelivered", "dateEdited", "dateRetracted"):
+                                    v = m.get(f)
+                                    if v and imsgdb.ms_to_apple_ns(v) >= ns:
+                                        matched.append(m)
+                                        break
+                            items = matched
+                    reverse = str(body.get("sort", "ASC")).upper() == "DESC"
+                    items.sort(key=lambda m: (m.get("dateCreated") or 0, m.get("originalROWID") or 0), reverse=reverse)
+                    page = items[offset : offset + limit]
+                    self._send(
+                        200,
+                        {"status": 200, "data": page, "metadata": {"total": len(items), "offset": offset, "limit": limit}},
+                    )
+                else:
+                    self._send(404, {"status": 404, "message": "Not Found"})
+
+        return Handler
+
+
+class TestImsgDBUnit(unittest.TestCase):
+    def test_normalize_address(self):
+        self.assertEqual(imsgdb.normalize_address("(555) 111-2222"), "+15551112222")
+        self.assertEqual(imsgdb.normalize_address("+1 555-111-2222"), "+15551112222")
+        self.assertEqual(imsgdb.normalize_address("1-555-111-2222"), "+15551112222")
+        self.assertEqual(imsgdb.normalize_address("+44 20 7946 0958"), "+442079460958")
+        self.assertEqual(imsgdb.normalize_address("  BOB@Example.COM "), "bob@example.com")
+
+    def test_extract_effective_text(self):
+        self.assertEqual(imsgdb.extract_effective_text("hello", None), "hello")
+        self.assertEqual(
+            imsgdb.extract_effective_text("", [{"string": "from attr"}]),
+            "from attr",
+        )
+        self.assertEqual(
+            imsgdb.extract_effective_text("\ufffc", [{"string": "rich caption"}]),
+            "rich caption",
+        )
+
+    def test_safe_fts_query(self):
+        self.assertEqual(imsgdb.safe_fts_query("foo-bar bob@example.com"), '"foo-bar" "bob@example.com"')
+        self.assertEqual(imsgdb.safe_fts_query('"exact phrase" c++'), '"exact phrase" "c++"')
+        self.assertEqual(imsgdb.safe_fts_query("deploy NEAR/3 finish", raw=True), "deploy NEAR/3 finish")
+        with self.assertRaises(ValueError):
+            imsgdb.safe_fts_query("   ")
+
+    def test_parse_time_spec(self):
+        self.assertEqual(imsgdb.parse_time_spec("2026-12-20T00:00:00Z"), 1797724800000)
+        rel = imsgdb.parse_time_spec("24h")
+        self.assertAlmostEqual(rel, imsgdb.now_ms() - 86400 * 1000, delta=5000)
+        with self.assertRaises(ValueError):
+            imsgdb.parse_time_spec("not-a-date")
+
+
+class TestImsgDBIntegration(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+        self.state_dir = os.path.join(self.dir, "state")
+        self.secrets_dir = os.path.join(self.state_dir, "secrets")
+        os.makedirs(self.secrets_dir, mode=0o700)
+        self.pw_file = os.path.join(self.secrets_dir, "bluebubbles-password")
+        with open(self.pw_file, "w", encoding="utf-8") as f:
+            f.write(SECRET_PW + "\n")
+        os.chmod(self.pw_file, 0o600)
+        self.db_path = os.path.join(self.state_dir, "db", "imessage.sqlite3")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _box_env(self, port):
+        conf = os.path.join(self.dir, "box.conf")
+        with open(conf, "w", encoding="utf-8") as f:
+            f.write(f"BIND_ADDR=127.0.0.1\nBB_PORT={port}\nSTATE_DIR={self.state_dir}\n")
+        env = os.environ.copy()
+        env["BOX_CONF"] = conf
+        return env
+
+    def test_backfill_incremental_sync_and_secret_hygiene(self):
+        state = make_fixture_state()
+        with MockBlueBubblesServer(state) as srv:
+            client = imsgdb.BlueBubblesClient(srv.url, self.pw_file)
+
+            # 1. Initial full backfill with small page_size=2 to exercise pagination
+            r1 = imsgdb.run_sync(self.db_path, client, page_size=2)
+            self.assertEqual(r1["mode"], "full")
+            self.assertEqual(r1["chats"], 2)
+            self.assertEqual(r1["handles"], 2)
+            self.assertEqual(r1["contacts"], 2)
+            self.assertEqual(r1["messages"], 4)
+            self.assertEqual(r1["attachments"], 1)
+
+            # Verify 0700 dir and 0600 db file permissions
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(self.db_path)).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.stat(self.db_path).st_mode), 0o600)
+
+            # Verify password never written to DB bytes
+            with open(self.db_path, "rb") as f:
+                self.assertNotIn(SECRET_PW.encode("utf-8"), f.read())
+
+            conn = imsgdb.open_db(self.db_path, read_only=True)
+            try:
+                st = imsgdb.query_stats(conn, self.db_path)
+                self.assertEqual(st["counts"]["messages"], 4)
+                self.assertEqual(st["counts"]["unread"], 1)  # msg-103 (reaction msg-102 excluded)
+                self.assertEqual(st["counts"]["attachments"], 1)
+                self.assertEqual(st["sync_state"]["detected_imessage"], "tester@example.com")
+
+                # Contact name resolved through normalized phone number
+                msgs = imsgdb.query_messages(conn, chat="Alice", order="asc")
+                self.assertEqual(len(msgs), 3)
+                self.assertEqual(msgs[0]["sender_name"], "Alice Example")
+                self.assertEqual(msgs[1]["effective_text"], "Yep, shipped v2.4 and uploaded report.pdf!")
+                self.assertEqual(msgs[1]["attachment_count"], 1)
+
+                # FTS5 punctuation-safe search
+                hits = imsgdb.query_search(conn, "foo-bar")
+                self.assertEqual([h["guid"] for h in hits], ["msg-100"])
+                hits_email = imsgdb.query_search(conn, "bob@example.com")
+                self.assertEqual([h["guid"] for h in hits_email], ["msg-103"])
+            finally:
+                conn.close()
+
+            # 2. Mutate mock server: mark msg-103 read, edit msg-100, add msg-104
+            now = imsgdb.now_ms()
+            state["messages"][3]["dateRead"] = now
+            state["messages"][0]["text"] = "Hey, did the foo-bar deploy finish? (edited-zeta)"
+            state["messages"][0]["dateEdited"] = now
+            state["messages"].append(
+                {
+                    "originalROWID": 104,
+                    "guid": "msg-104",
+                    "text": "On my way now!",
+                    "attributedBody": None,
+                    "handle": None,
+                    "attachments": [],
+                    "dateCreated": T0 + 180_000,
+                    "isDelivered": True,
+                    "isFromMe": True,
+                    "chats": [state["chats"][1]],
+                }
+            )
+            state["requests"].clear()
+
+            r2 = imsgdb.run_sync(self.db_path, client, page_size=2)
+            self.assertEqual(r2["mode"], "incremental")
+            # Should ingest msg-104 (new), msg-103 (recent/read update), msg-100 (edited), not full history
+            self.assertGreaterEqual(r2["messages"], 3)
+
+            conn = imsgdb.open_db(self.db_path, read_only=True)
+            try:
+                st2 = imsgdb.query_stats(conn, self.db_path)
+                self.assertEqual(st2["counts"]["messages"], 5)
+                self.assertEqual(st2["counts"]["unread"], 0)  # msg-103 now read!
+                edited = imsgdb.query_search(conn, "edited-zeta")
+                self.assertEqual([h["guid"] for h in edited], ["msg-100"])
+                self.assertEqual(edited[0]["is_edited"], 1)
+                new_hit = imsgdb.query_search(conn, "On my way")
+                self.assertEqual([h["guid"] for h in new_hit], ["msg-104"])
+            finally:
+                conn.close()
+
+    def test_contacts_failure_is_non_fatal_and_errors_never_leak_secret(self):
+        state = make_fixture_state()
+        state["fail_contacts"] = True
+        with MockBlueBubblesServer(state) as srv:
+            client = imsgdb.BlueBubblesClient(srv.url, self.pw_file)
+            res = imsgdb.run_sync(self.db_path, client)
+            self.assertEqual(res["messages"], 4)
+            self.assertTrue(any("contacts skipped" in w for w in res["warnings"]))
+
+            state["fail_server_info"] = True
+            with self.assertRaises(imsgdb.BlueBubblesError) as ctx:
+                client.server_info()
+            self.assertNotIn(SECRET_PW, str(ctx.exception))
+            self.assertIn("[REDACTED]", str(ctx.exception))
+
+    def test_db_sh_cli_and_read_only_sql(self):
+        state = make_fixture_state()
+        with MockBlueBubblesServer(state) as srv:
+            env = self._box_env(srv.port)
+            db_sh = os.path.join(REPO, "db.sh")
+
+            # Sync via db.sh
+            sync_res = subprocess.run([db_sh, "sync", "--json"], env=env, capture_output=True, text=True)
+            self.assertEqual(sync_res.returncode, 0, sync_res.stderr)
+            self.assertNotIn(SECRET_PW, sync_res.stdout + sync_res.stderr)
+            payload = json.loads(sync_res.stdout)
+            self.assertEqual(payload["messages"], 4)
+
+            # Query subcommands via db.sh
+            for subcmd in (
+                ["stats", "--json"],
+                ["chats", "--unread", "--json"],
+                ["chats", "--groups-only", "--json"],
+                ["messages", "--has-attachments", "--json"],
+                ["messages", "--no-reactions", "--json"],
+                ["thread", "Project Alpha", "--json"],
+                ["search", "report.pdf", "--no-reactions", "--json"],
+                ["attachments", "--mime", "application/pdf", "--json"],
+                ["contacts", "--search", "Alice", "--json"],
+                ["sql", "SELECT COUNT(*) AS n FROM messages", "--json"],
+            ):
+                r = subprocess.run([db_sh] + subcmd, env=env, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, f"{subcmd} failed: {r.stderr}")
+                self.assertNotIn(SECRET_PW, r.stdout + r.stderr)
+                parsed = json.loads(r.stdout)
+                if subcmd[0] == "sql":
+                    self.assertEqual(parsed, [{"n": 4}])
+                elif subcmd[0] == "attachments":
+                    self.assertEqual(len(parsed), 1)
+                    self.assertEqual(parsed[0]["transfer_name"], "report.pdf")
+                elif subcmd[0] == "search":
+                    self.assertEqual(len(parsed), 1)
+                    self.assertEqual(parsed[0]["guid"], "msg-101")
+
+            # Read-only enforcement on `sql`
+            bad_sql = subprocess.run(
+                [db_sh, "sql", "DELETE FROM messages"], env=env, capture_output=True, text=True
+            )
+            self.assertNotEqual(bad_sql.returncode, 0)
+
+            # render-systemd prints templates without touching /etc/systemd/system
+            units = subprocess.run(
+                [db_sh, "render-systemd", "--sync-interval", "5min", "--with-http"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(units.returncode, 0, units.stderr)
+            self.assertIn("OnUnitActiveSec=5min", units.stdout)
+            self.assertIn("db.sh sync", units.stdout)
+            self.assertIn("db.sh serve", units.stdout)
+
+    def test_readonly_http_api(self):
+        state = make_fixture_state()
+        with MockBlueBubblesServer(state) as mock_bb:
+            client = imsgdb.BlueBubblesClient(mock_bb.url, self.pw_file)
+            imsgdb.run_sync(self.db_path, client)
+
+        api = imsgdb.ThreadingHTTPServer(("127.0.0.1", 0), imsgdb.make_http_handler(self.db_path))
+        port = api.server_address[1]
+        t = threading.Thread(target=api.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+
+            def get_json(path):
+                with urllib.request.urlopen(base + path, timeout=5) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+
+            st, health = get_json("/health")
+            self.assertEqual(st, 200)
+            self.assertTrue(health["read_only"])
+
+            st, stats = get_json("/api/stats")
+            self.assertEqual(st, 200)
+            self.assertEqual(stats["counts"]["messages"], 4)
+
+            st, chats = get_json("/api/chats?unread=1")
+            self.assertEqual(st, 200)
+            self.assertEqual(chats["count"], 1)
+            self.assertEqual(chats["data"][0]["display_name"], "Project Alpha")
+
+            chat_guid = urllib.parse.quote("iMessage;-;+15551112222", safe="")
+            st, thread = get_json(f"/api/chats/{chat_guid}/messages?order=asc")
+            self.assertEqual(st, 200)
+            self.assertEqual(thread["count"], 3)
+            self.assertEqual(thread["data"][0]["guid"], "msg-100")
+
+            st, search = get_json("/api/search?q=report.pdf")
+            self.assertEqual(st, 200)
+            self.assertEqual(search["count"], 2)
+
+            st, search_nr = get_json("/api/search?q=report.pdf&no_reactions=1")
+            self.assertEqual(st, 200)
+            self.assertEqual(search_nr["count"], 1)
+            self.assertEqual(search_nr["data"][0]["guid"], "msg-101")
+
+            st, atts = get_json("/api/attachments?mime=application/pdf")
+            self.assertEqual(st, 200)
+            self.assertEqual(atts["count"], 1)
+
+            st, contacts = get_json("/api/contacts?search=Bob")
+            self.assertEqual(st, 200)
+            self.assertEqual(contacts["count"], 1)
+
+            # Missing q -> 400
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(base + "/api/search", timeout=5)
+            self.assertEqual(ctx.exception.code, 400)
+            ctx.exception.close()
+
+            # Unknown route -> 404
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(base + "/api/nope", timeout=5)
+            self.assertEqual(ctx.exception.code, 404)
+            ctx.exception.close()
+
+            # Write methods -> 405
+            req = urllib.request.Request(base + "/api/messages", data=b"{}", method="POST")
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=5)
+            self.assertEqual(ctx.exception.code, 405)
+            ctx.exception.close()
+        finally:
+            api.shutdown()
+            api.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

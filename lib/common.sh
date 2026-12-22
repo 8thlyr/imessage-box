@@ -76,6 +76,11 @@ BB_VERSION="${BB_VERSION:-1.9.12}"
 BB_SHA256="${BB_SHA256:-7078ea4302b4df6ab4b236bdaea84440aabf95b2a07b281919fd0ef8822e958c}"
 
 VMD="$STATE_DIR/vm"
+DBD="$STATE_DIR/db"
+DB_PATH="${DB_PATH:-$DBD/imessage.sqlite3}"
+DB_HTTP_HOST="${DB_HTTP_HOST:-127.0.0.1}"
+DB_HTTP_PORT="${DB_HTTP_PORT:-1235}"
+DB_SYNC_INTERVAL="${DB_SYNC_INTERVAL:-2min}"
 SECRETS="$STATE_DIR/secrets"
 LOGS="$STATE_DIR/logs"
 SHOTS="$STATE_DIR/shots"
@@ -108,8 +113,8 @@ boxctl() { python3 "$LIB/boxctl.py" "$@"; }
 
 ensure_state_dirs() {
   umask 077
-  mkdir -p "$STATE_DIR" "$VMD" "$SECRETS" "$LOGS" "$SHOTS" "$PROGRESS" "$SERVE" "$CACHE_DIR"
-  chmod 700 "$STATE_DIR" "$SECRETS" "$SERVE"
+  mkdir -p "$STATE_DIR" "$VMD" "$DBD" "$SECRETS" "$LOGS" "$SHOTS" "$PROGRESS" "$SERVE" "$CACHE_DIR"
+  chmod 700 "$STATE_DIR" "$DBD" "$SECRETS" "$SERVE"
 }
 
 # Refuse running host-state/unit creation as root unless ALLOW_ROOT=1:
@@ -280,6 +285,80 @@ if [[ "$guest_known_hosts" == *[[:space:]\"\\]* ]]; then
   guest_known_hosts="${guest_known_hosts//\\/\\\\}"
   guest_known_hosts="\"${guest_known_hosts//\"/\\\"}\""
 fi
+# bb_api_post PATH JSON_BODY: POST JSON to the BlueBubbles REST API using the stored password.
+bb_api_post() {
+  local path="${1:?missing api path}" body="${2:-{}}"
+  python3 - "$SECRETS/bluebubbles-password" "http://$(local_addr):$BB_PORT/api/v1/$path" <<'EOF' | \
+    curl -fsS -m 30 -K - -X POST -H 'Content-Type: application/json' --data-binary "$body"
+import sys, urllib.parse
+with open(sys.argv[1], encoding="utf-8") as f:
+    pw = f.read().strip()
+print(f'url = "{sys.argv[2]}?password={urllib.parse.quote(pw, safe="")}"')
+EOF
+}
+
+# render_db_sync_service: print a oneshot systemd service that runs incremental DB sync.
+render_db_sync_service() {
+  cat <<EOF
+[Unit]
+Description=imessage-box SQLite sync ($VM_NAME)
+After=network-online.target $VM_NAME.service
+Wants=$VM_NAME.service
+
+[Service]
+Type=oneshot
+User=$(id -un)
+Group=$(id -gn)
+UMask=0077
+Environment=BOX_CONF=$BOX_CONF
+ExecStart=$BOX_DIR/db.sh sync
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+EOF
+}
+
+# render_db_sync_timer [INTERVAL]: print a systemd timer that triggers incremental DB sync.
+render_db_sync_timer() {
+  local interval="${1:-$DB_SYNC_INTERVAL}"
+  cat <<EOF
+[Unit]
+Description=Periodic imessage-box SQLite sync ($VM_NAME)
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=$interval
+AccuracySec=15s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+}
+
+# render_db_http_service: print a systemd service for the read-only local query HTTP API.
+render_db_http_service() {
+  cat <<EOF
+[Unit]
+Description=imessage-box SQLite read-only HTTP API ($VM_NAME)
+After=network-online.target $VM_NAME.service
+
+[Service]
+Type=simple
+User=$(id -un)
+Group=$(id -gn)
+UMask=0077
+Environment=BOX_CONF=$BOX_CONF
+ExecStart=$BOX_DIR/db.sh serve --host $DB_HTTP_HOST --port $DB_HTTP_PORT
+Restart=on-failure
+RestartSec=10
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
 GSSH=(ssh -i "$SECRETS/guest_ssh_ed25519" -p "$SSH_PORT" -o IdentitiesOnly=yes
   -o UserKnownHostsFile="$guest_known_hosts" -o StrictHostKeyChecking=accept-new
   -o ConnectTimeout=10 -o BatchMode=yes -o LogLevel=ERROR "$GUEST_USER@127.0.0.1")

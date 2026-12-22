@@ -298,7 +298,30 @@ restart doesn't cancel the restart. Wait for it to finish before starting mainte
 | `./vm.sh shot [name]` | Capture a `0600` screenshot to `state/shots/`. |
 | `./vm.sh compact` | Stop the VM, reclaim sparse/zeroed space in `disk.qcow2`, and restart. |
 | `./vm.sh reset` | Revert to the clean 11 GB base image in seconds (signs iMessage out; keeps SMBIOS). |
+| `./db.sh sync\|stats\|chats\|messages\|thread\|search\|serve` | Sync and query the host-side SQLite database (with FTS5 search and optional read-only HTTP API). |
 | `./uninstall.sh [--yes] [--purge-cache]` | Stop and delete the VM, systemd unit and `state/` (`--purge-cache` removes cached downloads too). |
+
+## Local SQLite database (`./db.sh`)
+
+Keep a fast, queryable copy of your iMessage history right on the Linux host in
+`state/db/imessage.sqlite3` (mode `0600`, SQLite WAL + FTS5 full-text search). `./db.sh` reuses
+`box.conf` and `state/secrets/bluebubbles-password` via `lib/common.sh` and reads only from the
+BlueBubbles REST API without touching the VM disk.
+
+```sh
+./db.sh sync                                  # first run backfills; later runs sync incrementally
+./db.sh stats                                 # counts, date range, DB size and last sync
+./db.sh chats --unread                        # chats with unread inbound messages
+./db.sh thread "Alice" --limit 30             # read a conversation chronologically
+./db.sh search "flight confirmation"          # FTS5 full-text search
+./db.sh messages --since 24h --json           # structured JSON for scripts and AI agents
+./db.sh sql "SELECT COUNT(*) FROM messages"   # read-only SQL (mode=ro, query_only=ON)
+./db.sh serve --host 127.0.0.1 --port 1235    # optional local read-only HTTP JSON API
+./db.sh render-systemd --with-http            # print systemd sync timer & HTTP service units
+```
+
+Full schema documentation, HTTP endpoints, and systemd timer installation steps live in
+[docs/database.md](docs/database.md).
 
 ## Deep dive
 
@@ -394,15 +417,18 @@ Key variables:
 
 ```text
 *.sh                installer, VM and management commands
+install.sh signin.sh status.sh uninstall.sh vm.sh db.sh   entry points
 web/                local management console
 compatibility/      hardware reports and contribution instructions
-lib/common.sh       defaults, bind resolver, systemd unit renderer, helpers
+lib/common.sh       defaults, bind resolver, BlueBubbles API & systemd unit renderers, helpers
 lib/boxctl.py       QMP control, screen/keyboard automation, install server, OpenCore/SMBIOS
+lib/imsgdb.py       host-side SQLite schema, FTS5, incremental BlueBubbles sync, CLI & read-only HTTP API
+docs/database.md    SQLite schema reference, query examples and systemd timer setup
 guest/stage1.sh     Recovery: disk erase + startosinstall
 guest/stage2.sh     Recovery: offline dscl user, auto-login, ssh, first-boot payload
 guest/firstboot.sh  first boot: guest trimming, BlueBubbles, Private API, keepalive, TCC
-tests/              stdlib unit, live-QMP and trace-regression tests
-state/              per-box disks, secrets, logs (gitignored, mode 0700)
+tests/              stdlib unit, mock-API, live-QMP and trace-regression tests
+state/              per-box disks, SQLite DB, secrets, logs (gitignored, mode 0700)
 ```
 
 </details>

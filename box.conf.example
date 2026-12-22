@@ -40,6 +40,12 @@ DISK_GB=64            # thin; ~32 GB install peak, settles to ~11 GB zstd base +
 #STATE_DIR=/path/to/imessage-box/state
 #CACHE_DIR=~/.cache/imessage-box
 
+# Host-side SQLite database (./db.sh sync / query / serve).
+#DB_PATH=$STATE_DIR/db/imessage.sqlite3
+#DB_HTTP_HOST=127.0.0.1
+#DB_HTTP_PORT=1235
+#DB_SYNC_INTERVAL=2min
+
 # Guest account and time zone (default: the host's time zone).
 GUEST_USER=imsg
 #GUEST_TZ=America/Chicago
