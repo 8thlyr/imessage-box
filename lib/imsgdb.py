@@ -305,11 +305,13 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_chat_date ON messages(chat_guid, date_created_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_date ON messages(date_created_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_date_rowid ON messages(date_created_ms DESC, original_rowid DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_rowid ON messages(original_rowid);
 CREATE INDEX IF NOT EXISTS idx_messages_sender_date ON messages(sender_address_norm, date_created_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_associated ON messages(associated_message_guid);
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_originator_guid);
 CREATE INDEX IF NOT EXISTS idx_messages_unread ON messages(is_from_me, is_read, date_created_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_chat_unread ON messages(chat_guid, is_from_me, is_read);
 
 CREATE TABLE IF NOT EXISTS attachments (
     guid TEXT PRIMARY KEY,
@@ -583,9 +585,6 @@ class BlueBubblesClient:
                 f"BlueBubbles {method} /api/v1/{clean_path} returned unexpected payload type"
             )
         return payload
-
-    def ping(self):
-        return self._request("GET", "ping")
 
     def server_info(self):
         return self._request("GET", "server/info").get("data") or {}
@@ -1247,23 +1246,20 @@ def run_sync(
                         max_update_ms = res["max_update_ts"]
                     conn.commit()
 
+                def fetch_messages(**kwargs):
+                    return lambda limit, offset: client.query_messages(
+                        limit=limit, offset=offset, sort="ASC", **kwargs
+                    )
+
                 if mode == "full":
-                    for page in _paginate(
-                        lambda limit, offset: client.query_messages(
-                            limit=limit, offset=offset, sort="ASC"
-                        ),
-                        page_size,
-                    ):
+                    for page in _paginate(fetch_messages(), page_size):
                         ingest_batch(page)
                 else:
                     overlap_ms = max(0, int(overlap_sec)) * 1000
                     # 5a. New messages by ROWID (immune to clock skew)
                     if prev_rowid > 0:
                         for page in _paginate(
-                            lambda limit, offset: client.query_messages(
-                                limit=limit,
-                                offset=offset,
-                                sort="ASC",
+                            fetch_messages(
                                 where=[
                                     {
                                         "statement": "message.ROWID > :rid",
@@ -1277,15 +1273,7 @@ def run_sync(
 
                     # 5b. Recent window by dateCreated (catches anything created around watermark)
                     after_ms = max(0, prev_date_ms - overlap_ms)
-                    for page in _paginate(
-                        lambda limit, offset: client.query_messages(
-                            limit=limit,
-                            offset=offset,
-                            sort="ASC",
-                            after=after_ms,
-                        ),
-                        page_size,
-                    ):
+                    for page in _paginate(fetch_messages(after=after_ms), page_size):
                         ingest_batch(page)
 
                     # 5c. Updated messages (read receipts, deliveries, edits, retractions)
@@ -1293,10 +1281,7 @@ def run_sync(
                     upd_ns = ms_to_apple_ns(upd_since_ms)
                     try:
                         for page in _paginate(
-                            lambda limit, offset: client.query_messages(
-                                limit=limit,
-                                offset=offset,
-                                sort="ASC",
+                            fetch_messages(
                                 where=[
                                     {
                                         "statement": (
@@ -1449,7 +1434,7 @@ def query_chats(conn, search=None, unread_only=False, groups_only=False, dm_only
                last_message_guid, last_message_date_ms, last_message_text
         FROM v_chats
         {where_sql}
-        ORDER BY COALESCE(last_message_date_ms, 0) DESC
+        ORDER BY last_message_date_ms DESC
         LIMIT ? OFFSET ?
     """
     params.extend([int(limit), int(offset)])
@@ -1457,6 +1442,49 @@ def query_chats(conn, search=None, unread_only=False, groups_only=False, dm_only
     for r in rows:
         r["last_message_iso"] = ms_to_iso(r["last_message_date_ms"])
     return rows
+
+
+def _message_filter_clauses(
+    conn,
+    chat=None,
+    sender=None,
+    direction=None,
+    since=None,
+    until=None,
+    alias="",
+    sender_name_expr=None,
+):
+    clauses = []
+    params = []
+    if chat:
+        guids = resolve_chat_guids(conn, chat)
+        if not guids:
+            return None, None
+        placeholders = ",".join("?" for _ in guids)
+        clauses.append(f"{alias}chat_guid IN ({placeholders})")
+        params.extend(guids)
+    if sender:
+        s = sender.strip()
+        norm = normalize_address(s)
+        like = f"%{s}%"
+        name_sql = sender_name_expr or f"{alias}sender_name"
+        clauses.append(
+            f"({alias}sender_address_norm = ? OR LOWER(COALESCE({alias}sender_address, '')) LIKE LOWER(?) "
+            f"OR LOWER(COALESCE({name_sql}, '')) LIKE LOWER(?))"
+        )
+        params.extend([norm, like, like])
+    if direction in ("inbound", "outbound"):
+        clauses.append(f"{alias}direction = ?")
+        params.append(direction)
+    since_ms = parse_time_spec(since) if since is not None else None
+    if since_ms is not None:
+        clauses.append(f"{alias}date_created_ms >= ?")
+        params.append(since_ms)
+    until_ms = parse_time_spec(until) if until is not None else None
+    if until_ms is not None:
+        clauses.append(f"{alias}date_created_ms <= ?")
+        params.append(until_ms)
+    return clauses, params
 
 
 def query_messages(
@@ -1473,35 +1501,11 @@ def query_messages(
     offset=0,
     order="desc",
 ):
-    clauses = []
-    params = []
-    if chat:
-        guids = resolve_chat_guids(conn, chat)
-        if not guids:
-            return []
-        placeholders = ",".join("?" for _ in guids)
-        clauses.append(f"chat_guid IN ({placeholders})")
-        params.extend(guids)
-    if sender:
-        s = sender.strip()
-        norm = normalize_address(s)
-        like = f"%{s}%"
-        clauses.append(
-            "(sender_address_norm = ? OR LOWER(COALESCE(sender_address, '')) LIKE LOWER(?) "
-            "OR LOWER(COALESCE(sender_name, '')) LIKE LOWER(?))"
-        )
-        params.extend([norm, like, like])
-    if direction in ("inbound", "outbound"):
-        clauses.append("direction = ?")
-        params.append(direction)
-    since_ms = parse_time_spec(since) if since is not None else None
-    if since_ms is not None:
-        clauses.append("date_created_ms >= ?")
-        params.append(since_ms)
-    until_ms = parse_time_spec(until) if until is not None else None
-    if until_ms is not None:
-        clauses.append("date_created_ms <= ?")
-        params.append(until_ms)
+    clauses, params = _message_filter_clauses(
+        conn, chat=chat, sender=sender, direction=direction, since=since, until=until
+    )
+    if clauses is None:
+        return []
     if unread_only:
         clauses.append("is_from_me = 0 AND is_read = 0 AND associated_message_guid IS NULL")
     if has_attachments:
@@ -1520,7 +1524,7 @@ def query_messages(
                reply_to_guid, thread_originator_guid, attachment_count
         FROM v_messages
         {where_sql}
-        ORDER BY COALESCE(date_created_ms, 0) {dir_sql}, COALESCE(original_rowid, 0) {dir_sql}
+        ORDER BY date_created_ms {dir_sql}, original_rowid {dir_sql}
         LIMIT ? OFFSET ?
     """
     params.extend([int(limit), int(offset)])
@@ -1540,66 +1544,78 @@ def query_search(
     raw_fts=False,
 ):
     fts_expr = safe_fts_query(query_text, raw=raw_fts)
-    clauses = ["messages_fts MATCH ?"]
-    params = [fts_expr]
-    if chat:
-        guids = resolve_chat_guids(conn, chat)
-        if not guids:
-            return []
-        placeholders = ",".join("?" for _ in guids)
-        clauses.append(f"m.chat_guid IN ({placeholders})")
-        params.extend(guids)
+    sender_join = ""
+    sender_name_expr = None
     if sender:
-        s = sender.strip()
-        norm = normalize_address(s)
-        like = f"%{s}%"
-        clauses.append(
-            "(m.sender_address_norm = ? OR LOWER(COALESCE(m.sender_address, '')) LIKE LOWER(?) "
-            "OR LOWER(COALESCE(m.sender_name, '')) LIKE LOWER(?))"
+        sender_join = (
+            "LEFT JOIN v_contact_lookup vc_sender "
+            "ON vc_sender.address_norm = m.sender_address_norm"
         )
-        params.extend([norm, like, like])
-    if direction in ("inbound", "outbound"):
-        clauses.append("m.direction = ?")
-        params.append(direction)
-    since_ms = parse_time_spec(since) if since is not None else None
-    if since_ms is not None:
-        clauses.append("m.date_created_ms >= ?")
-        params.append(since_ms)
-    until_ms = parse_time_spec(until) if until is not None else None
-    if until_ms is not None:
-        clauses.append("m.date_created_ms <= ?")
-        params.append(until_ms)
+        sender_name_expr = (
+            "CASE WHEN m.is_from_me = 1 THEN 'Me' "
+            "ELSE COALESCE(vc_sender.contact_name, m.sender_address, 'Unknown') END"
+        )
+    clauses, params = _message_filter_clauses(
+        conn,
+        chat=chat,
+        sender=sender,
+        direction=direction,
+        since=since,
+        until=until,
+        alias="m.",
+        sender_name_expr=sender_name_expr,
+    )
+    if clauses is None:
+        return []
+    clauses = ["messages_fts MATCH ?"] + clauses
+    params = [fts_expr] + params
     if not include_reactions:
         clauses.append("m.associated_message_guid IS NULL")
 
     where_sql = "WHERE " + " AND ".join(clauses)
     sql = f"""
+        WITH ranked AS MATERIALIZED (
+            SELECT
+                messages_fts.rowid AS fts_rowid,
+                messages_fts.guid AS guid,
+                bm25(messages_fts) AS rank,
+                m.date_created_ms AS date_created_ms,
+                m.original_rowid AS original_rowid
+            FROM messages_fts
+            JOIN messages m ON m.guid = messages_fts.guid
+            {sender_join}
+            {where_sql}
+            ORDER BY rank ASC, m.date_created_ms DESC, m.original_rowid DESC
+            LIMIT ?
+        ),
+        hits AS MATERIALIZED (
+            SELECT
+                messages_fts.guid AS guid,
+                snippet(messages_fts, 5, '[', ']', '...', 16) AS snippet,
+                ranked.rank AS rank,
+                ranked.date_created_ms AS date_created_ms,
+                ranked.original_rowid AS original_rowid
+            FROM messages_fts
+            JOIN ranked ON ranked.fts_rowid = messages_fts.rowid
+            WHERE messages_fts MATCH ?
+        )
         SELECT
             m.guid, m.chat_guid, m.chat_name, m.sender_address, m.sender_name,
             m.direction, m.effective_text, m.subject, m.date_created_ms, m.date_created_iso,
             m.is_read, m.is_edited, m.is_retracted, m.attachment_count,
-            snippet(messages_fts, 5, '[', ']', '...', 16) AS snippet,
-            bm25(messages_fts) AS rank
-        FROM messages_fts
-        JOIN v_messages m ON m.guid = messages_fts.guid
-        {where_sql}
-        ORDER BY rank ASC, COALESCE(m.date_created_ms, 0) DESC
-        LIMIT ?
+            hits.snippet AS snippet, hits.rank AS rank
+        FROM hits
+        JOIN v_messages m ON m.guid = hits.guid
+        ORDER BY hits.rank ASC, hits.date_created_ms DESC, hits.original_rowid DESC
     """
-    params.append(int(limit))
+    params.extend([int(limit), fts_expr])
     return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
 
 def query_attachments(conn, chat=None, mime_prefix=None, limit=50, offset=0):
-    clauses = []
-    params = []
-    if chat:
-        guids = resolve_chat_guids(conn, chat)
-        if not guids:
-            return []
-        placeholders = ",".join("?" for _ in guids)
-        clauses.append(f"m.chat_guid IN ({placeholders})")
-        params.extend(guids)
+    clauses, params = _message_filter_clauses(conn, chat=chat, alias="m.")
+    if clauses is None:
+        return []
     if mime_prefix:
         clauses.append("LOWER(COALESCE(a.mime_type, '')) LIKE LOWER(?)")
         params.append(mime_prefix.strip() + "%")
@@ -1805,14 +1821,10 @@ def make_http_handler(db_path):
             finally:
                 conn.close()
 
-        def do_POST(self):
+        def _reject_write(self):
             self._send_json(405, {"error": "this HTTP API is read-only"})
 
-        def do_PUT(self):
-            self._send_json(405, {"error": "this HTTP API is read-only"})
-
-        def do_DELETE(self):
-            self._send_json(405, {"error": "this HTTP API is read-only"})
+        do_POST = do_PUT = do_DELETE = _reject_write
 
     return ReadOnlyDBHandler
 

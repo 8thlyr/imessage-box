@@ -644,5 +644,133 @@ class TestImsgDBIntegration(unittest.TestCase):
             api.server_close()
 
 
+class _RecordingConnection:
+    def __init__(self, conn):
+        self._conn = conn
+        self.calls = []
+
+    def execute(self, sql, params=()):
+        self.calls.append((sql, params))
+        return self._conn.execute(sql, params)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+class TestImsgDBQueryOptimizations(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.conn = imsgdb.open_db(os.path.join(self.tmp.name, "test.sqlite3"))
+        t0 = 1797768000000
+        self.conn.executemany(
+            "INSERT INTO chats (guid, original_rowid, chat_identifier, service, style, "
+            "is_group, display_name, last_message_date_ms, last_message_text, updated_at_ms) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("chat-a", 1, "+15551112222", "iMessage", 45, 0, "Chat A", t0 + 3000, "approved", t0),
+                ("chat-b", 2, "+15552223333", "iMessage", 45, 0, "Chat B", t0 + 2000, "pending", t0),
+            ],
+        )
+        self.conn.executemany(
+            "INSERT INTO contacts (id, first_name, last_name, display_name, updated_at_ms) "
+            "VALUES (?, ?, ?, ?, ?)",
+            [("1", "Alice", "Example", "Alice Example", t0)],
+        )
+        self.conn.execute(
+            "INSERT INTO contact_addresses (contact_id, kind, address, address_norm) "
+            "VALUES ('1', 'phone', '+15551112222', '+15551112222')"
+        )
+
+        def add_message(guid, rowid, chat_guid, chat_name, sender_name, sender_address, sender_norm,
+                        is_from_me, direction, body, date_ms, is_read, associated=None):
+            self.conn.execute(
+                "INSERT INTO messages (guid, original_rowid, chat_guid, sender_address, "
+                "sender_address_norm, is_from_me, direction, text, effective_text, "
+                "date_created_ms, is_read, associated_message_guid, synced_at_ms) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    guid, rowid, chat_guid, sender_address, sender_norm, is_from_me,
+                    direction, body, body, date_ms, is_read, associated, t0,
+                ),
+            )
+            self.conn.execute(
+                "INSERT INTO messages_fts (guid, chat_guid, sender_name, chat_name, subject, body) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (guid, chat_guid, sender_name, chat_name, "", body),
+            )
+
+        add_message("m1", 1, "chat-a", "Chat A", "Alice Example", "+15551112222",
+                    "+15551112222", 0, "inbound", "weekly report", t0 + 1000, 0)
+        add_message("m2", 2, "chat-a", "Chat A", "Me", None, None,
+                    1, "outbound", "approved", t0 + 3000, 1)
+        add_message("m3", 3, "chat-b", "Chat B", "Alice Example", "+15551112222",
+                    "+15551112222", 0, "inbound", "pending", t0 + 2000, 0)
+        self.conn.execute(
+            "INSERT INTO attachments (guid, message_guid, mime_type, transfer_name, updated_at_ms) "
+            "VALUES ('att-1', 'm2', 'application/pdf', 'report.pdf', ?)",
+            (t0,),
+        )
+        # Equal-text messages produce equal bm25 scores; dates/rowids break the tie.
+        for guid, rowid, date_ms in (
+            ("t1", 10, t0 + 1000),
+            ("t2", 5, t0 + 2000),
+            ("t3", 50, t0 + 1000),
+            ("t4", 9, t0 + 2000),
+            ("t5", 100, t0),
+        ):
+            add_message(guid, rowid, "chat-a", "Chat A", "Me", None, None,
+                        1, "outbound", "search tie", date_ms, 1)
+        self.conn.commit()
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _plan(self, sql, params):
+        rows = self.conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()
+        return [r["detail"] for r in rows]
+
+    def test_query_plans_use_indexes(self):
+        rec = _RecordingConnection(self.conn)
+        self.assertTrue(imsgdb.query_messages(rec, limit=50))
+        sql, params = rec.calls[-1]
+        plan = self._plan(sql, params)
+        self.assertTrue(any("idx_messages_date_rowid" in d for d in plan), plan)
+        self.assertNotIn("SCAN m", plan)
+        self.assertNotIn("SCAN messages", plan)
+        self.assertNotIn("USE TEMP B-TREE FOR ORDER BY", plan)
+
+        rec = _RecordingConnection(self.conn)
+        self.assertTrue(imsgdb.query_chats(rec, limit=50))
+        sql, params = rec.calls[-1]
+        plan = self._plan(sql, params)
+        self.assertIn("SCAN c USING INDEX idx_chats_last_msg_date", plan)
+        self.assertNotIn("USE TEMP B-TREE FOR ORDER BY", plan)
+        self.assertTrue(
+            any(
+                d.startswith("SEARCH m USING")
+                and "idx_messages_chat_unread" in d
+                and "is_from_me=?" in d
+                and "is_read=?" in d
+                for d in plan
+            ),
+            plan,
+        )
+        self.assertNotIn("SCAN m", plan)
+        self.assertNotIn("SCAN messages", plan)
+
+    def test_query_search_recency_tie_break_and_fts_error_precedence(self):
+        rows = imsgdb.query_search(self.conn, "search tie", limit=3)
+        self.assertEqual([r["guid"] for r in rows], ["t4", "t2", "t3"])
+        self.assertEqual(len({r["rank"] for r in rows}), 1)
+        all_rows = imsgdb.query_search(self.conn, "search tie", limit=10)
+        self.assertEqual([r["guid"] for r in all_rows], ["t4", "t2", "t3", "t1", "t5"])
+        self.assertTrue(all("[search]" in r["snippet"].lower() for r in all_rows))
+
+        with self.assertRaises(ValueError):
+            imsgdb.query_search(self.conn, "   ", chat="no-such-chat")
+        self.assertEqual(imsgdb.query_search(self.conn, "search tie", chat="no-such-chat"), [])
+
+
 if __name__ == "__main__":
     unittest.main()
