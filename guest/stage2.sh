@@ -4,21 +4,23 @@
 # a one-shot LaunchDaemon (firstboot.sh) that sets up BlueBubbles on the first real boot.
 # Usage: bash stage2.sh http://10.0.2.2:PORT/TOKEN
 B="$1"
+TMPD="${STAGE2_TMPDIR:-/tmp}"
+VOLUMES="${STAGE2_VOLUMES:-/Volumes}"
 r() { curl -fsS -m 15 -G "$B/report" --data-urlencode "s=$1" --data-urlencode "m=${2:-}" >/dev/null 2>&1 || true; }
 fail() { r stage2-error "$1"; echo "imessage-box stage2 failed: $1"; exit 1; }
 get() { curl -fsS -m 600 "$B/f/$1" -o "$2" || fail "cannot fetch $1"; }
 
 r stage2-start "recovery $(sw_vers -productVersion 2>/dev/null)"
-get box.env /tmp/box.env
+get box.env "$TMPD/box.env"
 # shellcheck source=/dev/null
-. /tmp/box.env
+. "$TMPD/box.env"
 
 # Installed macOS = an APFS System volume (has User Template) + an APFS Data volume (has dslocal).
 # Recovery also mounts HFS volumes of its own that look similar, hence the APFS check.
 is_apfs() { diskutil info "$1" 2>/dev/null | grep -qiE 'Type \(Bundle\): +apfs'; }
 find_vols() {
   DATA=""; SYS=""
-  for v in /Volumes/*; do
+  for v in "$VOLUMES"/*; do
     is_apfs "$v" || continue
     [ -d "$v/private/var/db/dslocal/nodes/Default" ] && DATA="$v"
     [ -f "$v/System/Library/CoreServices/SystemVersion.plist" ] && [ -d "$v/System/Library/User Template" ] && SYS="$v"
@@ -29,7 +31,7 @@ if [ -z "$DATA" ] || [ -z "$SYS" ]; then
   for name in "Macintosh HD - Data" "Macintosh HD"; do diskutil mount "$name" >/dev/null 2>&1; done
   find_vols
 fi
-[ -n "$DATA" ] || fail "installed Data volume not found: $(echo /Volumes/*)"
+[ -n "$DATA" ] || fail "installed Data volume not found: $(echo "$VOLUMES"/*)"
 OSVER=$(defaults read "$SYS/System/Library/CoreServices/SystemVersion" ProductVersion 2>/dev/null)
 OSBUILD=$(defaults read "$SYS/System/Library/CoreServices/SystemVersion" ProductBuildVersion 2>/dev/null)
 r volumes "data=$DATA system=${SYS:-?} macOS=$OSVER ($OSBUILD)"
@@ -125,7 +127,7 @@ r system-configured
 L="$DATA/Library/imessage-box"
 mkdir -p "$L" "$DATA/Library/LaunchDaemons"
 get firstboot.sh "$L/firstboot.sh"
-cp /tmp/box.env "$L/box.env"
+cp "$TMPD/box.env" "$L/box.env"
 get bluebubbles.zip "$L/bluebubbles.zip"
 chown -R 0:0 "$L"; chmod 700 "$L"; chmod 755 "$L/firstboot.sh"; chmod 600 "$L/box.env"
 cat > "$DATA/Library/LaunchDaemons/com.imessagebox.firstboot.plist" <<'EOF'
