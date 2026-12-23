@@ -57,7 +57,7 @@
   function validateConfig(rawValues) {
     var errors = {};
     var parsed = {};
-    var keys = ["RAM_MB", "CPUS", "NICE"];
+    var keys = Object.keys(CONFIG_LIMITS);
     var valid = true;
 
     for (var i = 0; i < keys.length; i += 1) {
@@ -305,7 +305,6 @@
       statusSeq: 0,
       statusInFlight: false,
       statusController: null,
-      lastStatus: null,
       lastStatusAt: null,
 
       logsSeq: 0,
@@ -347,35 +346,21 @@
       }
     }
 
-    function showErrorBanner(message) {
+    function showFeedback(el, message) {
       if (!message) {
-        setText(els.errorBanner, "");
-        setHidden(els.errorBanner, true);
+        setText(el, "");
+        setHidden(el, true);
         return;
       }
-      setText(els.errorBanner, message);
-      setHidden(els.errorBanner, false);
+      setText(el, message);
+      setHidden(el, false);
     }
 
-    function showActionFeedback(message) {
-      if (!message) {
-        setText(els.actionFeedback, "");
-        setHidden(els.actionFeedback, true);
-        return;
-      }
-      setText(els.actionFeedback, message);
-      setHidden(els.actionFeedback, false);
-    }
+    function showErrorBanner(message) { showFeedback(els.errorBanner, message); }
 
-    function showConfigFeedback(message) {
-      if (!message) {
-        setText(els.configFeedback, "");
-        setHidden(els.configFeedback, true);
-        return;
-      }
-      setText(els.configFeedback, message);
-      setHidden(els.configFeedback, false);
-    }
+    function showActionFeedback(message) { showFeedback(els.actionFeedback, message); }
+
+    function showConfigFeedback(message) { showFeedback(els.configFeedback, message); }
 
     function abortController(controller) {
       if (controller && typeof controller.abort === "function") {
@@ -529,7 +514,6 @@
       state.restarting = false;
       state.capturingShot = false;
 
-      state.lastStatus = null;
       state.lastStatusAt = null;
       state.logLines = [];
       state.logsLoaded = false;
@@ -826,7 +810,6 @@
           return null;
         }
 
-        state.lastStatus = data;
         state.lastStatusAt = nowFn();
         showErrorBanner("");
         renderStatus(data);
@@ -956,74 +939,76 @@
       }
     }
 
+    var configFields = [
+      { key: "RAM_MB", input: els.cfgRam, error: els.cfgRamError },
+      { key: "CPUS", input: els.cfgCpus, error: els.cfgCpusError },
+      { key: "NICE", input: els.cfgNice, error: els.cfgNiceError }
+    ];
+
+    function copyConfigValues(values) {
+      var out = {};
+      for (var i = 0; i < configFields.length; i += 1) {
+        var key = configFields[i].key;
+        out[key] = values[key];
+      }
+      return out;
+    }
+
     function readConfigInputs() {
-      return {
-        RAM_MB: els.cfgRam ? els.cfgRam.value : "",
-        CPUS: els.cfgCpus ? els.cfgCpus.value : "",
-        NICE: els.cfgNice ? els.cfgNice.value : ""
-      };
+      var values = {};
+      for (var i = 0; i < configFields.length; i += 1) {
+        var field = configFields[i];
+        values[field.key] = field.input ? field.input.value : "";
+      }
+      return values;
     }
 
     function writeConfigInputs(cfg) {
-      if (els.cfgRam) {
-        els.cfgRam.value = cfg && cfg.RAM_MB != null ? String(cfg.RAM_MB) : "";
-      }
-      if (els.cfgCpus) {
-        els.cfgCpus.value = cfg && cfg.CPUS != null ? String(cfg.CPUS) : "";
-      }
-      if (els.cfgNice) {
-        els.cfgNice.value = cfg && cfg.NICE != null ? String(cfg.NICE) : "";
+      for (var i = 0; i < configFields.length; i += 1) {
+        var field = configFields[i];
+        if (field.input) {
+          field.input.value = cfg && cfg[field.key] != null ? String(cfg[field.key]) : "";
+        }
       }
     }
 
     function clearConfigFieldErrors() {
-      var pairs = [
-        [els.cfgRam, els.cfgRamError],
-        [els.cfgCpus, els.cfgCpusError],
-        [els.cfgNice, els.cfgNiceError]
-      ];
-      for (var i = 0; i < pairs.length; i += 1) {
-        if (pairs[i][0]) {
-          pairs[i][0].removeAttribute("aria-invalid");
+      for (var i = 0; i < configFields.length; i += 1) {
+        var field = configFields[i];
+        if (field.input) {
+          field.input.removeAttribute("aria-invalid");
         }
-        if (pairs[i][1]) {
-          setText(pairs[i][1], "");
-          setHidden(pairs[i][1], true);
+        if (field.error) {
+          setText(field.error, "");
+          setHidden(field.error, true);
         }
       }
     }
 
     function showConfigFieldErrors(errors) {
-      var map = {
-        RAM_MB: [els.cfgRam, els.cfgRamError],
-        CPUS: [els.cfgCpus, els.cfgCpusError],
-        NICE: [els.cfgNice, els.cfgNiceError]
-      };
       var firstInvalid = null;
-      var keys = ["RAM_MB", "CPUS", "NICE"];
 
-      for (var i = 0; i < keys.length; i += 1) {
-        var key = keys[i];
-        var pair = map[key];
-        var msg = errors[key];
+      for (var i = 0; i < configFields.length; i += 1) {
+        var field = configFields[i];
+        var msg = errors[field.key];
         if (msg) {
-          if (pair[0]) {
-            pair[0].setAttribute("aria-invalid", "true");
+          if (field.input) {
+            field.input.setAttribute("aria-invalid", "true");
             if (!firstInvalid) {
-              firstInvalid = pair[0];
+              firstInvalid = field.input;
             }
           }
-          if (pair[1]) {
-            setText(pair[1], msg);
-            setHidden(pair[1], false);
+          if (field.error) {
+            setText(field.error, msg);
+            setHidden(field.error, false);
           }
         } else {
-          if (pair[0]) {
-            pair[0].removeAttribute("aria-invalid");
+          if (field.input) {
+            field.input.removeAttribute("aria-invalid");
           }
-          if (pair[1]) {
-            setText(pair[1], "");
-            setHidden(pair[1], true);
+          if (field.error) {
+            setText(field.error, "");
+            setHidden(field.error, true);
           }
         }
       }
@@ -1037,13 +1022,20 @@
       var cur = readConfigInputs();
       var dirty = false;
       if (state.savedConfig) {
-        dirty = (
-          String(cur.RAM_MB).trim() !== String(state.savedConfig.RAM_MB) ||
-          String(cur.CPUS).trim() !== String(state.savedConfig.CPUS) ||
-          String(cur.NICE).trim() !== String(state.savedConfig.NICE)
-        );
+        for (var i = 0; i < configFields.length; i += 1) {
+          var key = configFields[i].key;
+          if (String(cur[key]).trim() !== String(state.savedConfig[key])) {
+            dirty = true;
+            break;
+          }
+        }
       } else {
-        dirty = Boolean(String(cur.RAM_MB).trim() || String(cur.CPUS).trim() || String(cur.NICE).trim());
+        for (var j = 0; j < configFields.length; j += 1) {
+          if (String(cur[configFields[j].key]).trim()) {
+            dirty = true;
+            break;
+          }
+        }
       }
       state.configDirty = dirty;
       setHidden(els.configDirtyNote, !dirty);
@@ -1205,27 +1197,22 @@
       try {
         var data = await apiRequest("/api/config", {
           method: "POST",
-          json: {
-            RAM_MB: values.RAM_MB,
-            CPUS: values.CPUS,
-            NICE: values.NICE
-          },
+          json: copyConfigValues(values),
           signal: controller ? controller.signal : undefined
         });
         if (gen !== state.sessionGen || !state.token) {
           return;
         }
-        state.savedConfig = {
-          RAM_MB: values.RAM_MB,
-          CPUS: values.CPUS,
-          NICE: values.NICE
-        };
+        state.savedConfig = copyConfigValues(values);
         var cur = readConfigInputs();
-        var matchesSubmitted = (
-          String(cur.RAM_MB).trim() === String(values.RAM_MB) &&
-          String(cur.CPUS).trim() === String(values.CPUS) &&
-          String(cur.NICE).trim() === String(values.NICE)
-        );
+        var matchesSubmitted = true;
+        for (var i = 0; i < configFields.length; i += 1) {
+          var key = configFields[i].key;
+          if (String(cur[key]).trim() !== String(values[key])) {
+            matchesSubmitted = false;
+            break;
+          }
+        }
         if (matchesSubmitted) {
           writeConfigInputs(state.savedConfig);
           clearConfigFieldErrors();
@@ -1271,9 +1258,8 @@
       clearConfigFieldErrors();
 
       var lines = [];
-      var keys = ["RAM_MB", "CPUS", "NICE"];
-      for (var i = 0; i < keys.length; i += 1) {
-        var key = keys[i];
+      for (var i = 0; i < configFields.length; i += 1) {
+        var key = configFields[i].key;
         var prev = state.savedConfig ? state.savedConfig[key] : "-";
         var next = result.values[key];
         lines.push(key + ": " + prev + " -> " + next);
@@ -1546,10 +1532,9 @@
         });
       }
 
-      var cfgInputs = [els.cfgRam, els.cfgCpus, els.cfgNice];
-      for (var i = 0; i < cfgInputs.length; i += 1) {
-        if (cfgInputs[i]) {
-          cfgInputs[i].addEventListener("input", function () {
+      for (var i = 0; i < configFields.length; i += 1) {
+        if (configFields[i].input) {
+          configFields[i].input.addEventListener("input", function () {
             syncConfigDirtyState();
           });
         }

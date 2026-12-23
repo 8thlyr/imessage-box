@@ -3,13 +3,14 @@
 # Erases the VM disk and installs macOS with startosinstall. No GUI clicks.
 # Usage: bash stage1.sh http://10.0.2.2:PORT/TOKEN
 B="$1"
+TMPD="${STAGE1_TMPDIR:-/tmp}"
 r() { curl -fsS -m 15 -G "$B/report" --data-urlencode "s=$1" --data-urlencode "m=${2:-}" >/dev/null 2>&1 || true; }
 fail() { r stage1-error "$1"; echo "imessage-box stage1 failed: $1"; exit 1; }
 
 r stage1-start "recovery $(sw_vers -productVersion 2>/dev/null)"
-curl -fsS -m 30 "$B/f/box.env" -o /tmp/box.env || fail "cannot fetch box.env"
+curl -fsS -m 30 "$B/f/box.env" -o "$TMPD/box.env" || fail "cannot fetch box.env"
 # shellcheck source=/dev/null
-. /tmp/box.env
+. "$TMPD/box.env"
 
 # The VM disk is the physical disk whose size is exactly DISK_BYTES.
 target=""
@@ -21,7 +22,8 @@ done
 r disk-found "$target"
 
 INST=""
-for i in /Install\ macOS*.app; do [ -d "$i" ] && INST="$i"; done
+INST_DIR="${STAGE1_INSTALL_DIR:-/}"
+for i in "${INST_DIR%/}/"Install\ macOS*.app; do [ -d "$i" ] && INST="$i"; done
 [ -n "$INST" ] || fail "no Install macOS app in Recovery"
 r installer "$INST"
 
@@ -30,13 +32,13 @@ if [ "${STAGE1_DRYRUN:-0}" = 1 ]; then
   exit 0
 fi
 
-diskutil eraseDisk APFS "Macintosh HD" GPT "$target" >/tmp/erase.log 2>&1 || fail "erase: $(tail -3 /tmp/erase.log | tr '\n' ' ')"
+diskutil eraseDisk APFS "Macintosh HD" GPT "$target" >"$TMPD/erase.log" 2>&1 || fail "erase: $(tail -3 "$TMPD/erase.log" | tr '\n' ' ')"
 r erased "$target"
 
 # startosinstall downloads macOS from Apple (~12 GB), stages it, then reboots into the installer.
 # --pidtosignal: it sends us SIGUSR1 when staging is done; we answer with SIGUSR1 to reboot at once.
-LOGF=/tmp/startosinstall.log
-trap 'touch /tmp/prepared' USR1
+LOGF="$TMPD/startosinstall.log"
+trap 'touch "$TMPD/prepared"' USR1
 "$INST/Contents/Resources/startosinstall" --agreetolicense --nointeraction \
   --volume "/Volumes/Macintosh HD" --pidtosignal $$ >"$LOGF" 2>&1 &
 SP=$!
@@ -44,7 +46,7 @@ r installing "startosinstall pid $SP"
 last=""; still=0
 while kill -0 "$SP" 2>/dev/null; do
   sleep 10
-  if [ -f /tmp/prepared ]; then
+  if [ -f "$TMPD/prepared" ]; then
     r prepared "staging done, rebooting into the installer"
     kill -USR1 "$SP" 2>/dev/null
     sleep 90
@@ -59,7 +61,7 @@ while kill -0 "$SP" 2>/dev/null; do
   fi
 done
 wait "$SP"; rc=$?
-if [ -f /tmp/prepared ] || { [ "$rc" = 0 ] && [ -d "/Volumes/Macintosh HD/macOS Install Data" ]; }; then
+if [ -f "$TMPD/prepared" ] || { [ "$rc" = 0 ] && [ -d "/Volumes/Macintosh HD/macOS Install Data" ]; }; then
   r prepared "startosinstall exited $rc after staging, rebooting"
   reboot
 fi
