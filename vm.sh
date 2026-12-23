@@ -184,7 +184,9 @@ cmd_vnc() {
         boxctl vnc-on "$QMP_SOCK" "$BIND_ADDR" "$VNC_PORT" "$SECRETS/vnc-password"
       fi
       echo "VNC: $BIND_ADDR:$VNC_PORT  password file: $SECRETS/vnc-password"
-      [[ "$BIND_ADDR" == 127.0.0.1 ]] && echo "From another machine: ssh -L $VNC_PORT:127.0.0.1:$VNC_PORT $(id -un)@$(hostname), then VNC to localhost:$VNC_PORT"
+      if [[ "$BIND_ADDR" == 127.0.0.1 ]]; then
+        echo "From another machine: ssh -L $VNC_PORT:127.0.0.1:$VNC_PORT $(id -un)@$(hostname), then VNC to localhost:$VNC_PORT"
+      fi
       echo "Turn it back off when done: ./vm.sh vnc off"
       ;;
     off)
@@ -197,7 +199,9 @@ cmd_vnc() {
         st="$(boxctl vnc-status "$QMP_SOCK" 2>/dev/null || echo unknown)"
         if [[ "$st" == on\ * ]]; then
           echo "VNC: $st  password file: $SECRETS/vnc-password (disable with: ./vm.sh vnc off)"
-          [[ "$BIND_ADDR" == 127.0.0.1 ]] && echo "From another machine: ssh -L $VNC_PORT:127.0.0.1:$VNC_PORT $(id -un)@$(hostname), then VNC to localhost:$VNC_PORT"
+          if [[ "$BIND_ADDR" == 127.0.0.1 ]]; then
+            echo "From another machine: ssh -L $VNC_PORT:127.0.0.1:$VNC_PORT $(id -un)@$(hostname), then VNC to localhost:$VNC_PORT"
+          fi
         else
           echo "VNC: off (enable with: ./vm.sh vnc on; password file: $SECRETS/vnc-password)"
         fi
