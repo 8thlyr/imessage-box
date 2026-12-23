@@ -3,6 +3,7 @@
 import http.server
 import json
 import os
+import re
 import sqlite3
 import stat
 import subprocess
@@ -730,34 +731,62 @@ class TestImsgDBQueryOptimizations(unittest.TestCase):
         rows = self.conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()
         return [r["detail"] for r in rows]
 
+    def _assert_no_unindexed_scan(self, plan, tables):
+        """Accept both SQLite < 3.36 ('SCAN TABLE t AS a') and newer ('SCAN a') wording."""
+        scan_re = re.compile(r"^\s*SCAN\s+(?:TABLE\s+)?(\w+)(?:\s+AS\s+(\w+))?(.*)$")
+        for detail in plan:
+            m = scan_re.match(detail)
+            if not m:
+                continue
+            table, alias, rest = m.group(1), m.group(2), m.group(3)
+            if table in tables or alias in tables:
+                self.assertIn("USING", rest, f"unindexed scan in plan: {detail}")
+
     def test_query_plans_use_indexes(self):
         rec = _RecordingConnection(self.conn)
         self.assertTrue(imsgdb.query_messages(rec, limit=50))
         sql, params = rec.calls[-1]
         plan = self._plan(sql, params)
         self.assertTrue(any("idx_messages_date_rowid" in d for d in plan), plan)
-        self.assertNotIn("SCAN m", plan)
-        self.assertNotIn("SCAN messages", plan)
-        self.assertNotIn("USE TEMP B-TREE FOR ORDER BY", plan)
+        self._assert_no_unindexed_scan(plan, {"messages", "m"})
+        self.assertNotIn("TEMP B-TREE FOR ORDER BY", "\n".join(plan))
 
         rec = _RecordingConnection(self.conn)
         self.assertTrue(imsgdb.query_chats(rec, limit=50))
         sql, params = rec.calls[-1]
         plan = self._plan(sql, params)
-        self.assertIn("SCAN c USING INDEX idx_chats_last_msg_date", plan)
-        self.assertNotIn("USE TEMP B-TREE FOR ORDER BY", plan)
+        self.assertTrue(any("idx_chats_last_msg_date_coalesce" in d for d in plan), plan)
+        self.assertNotIn("TEMP B-TREE FOR ORDER BY", "\n".join(plan))
         self.assertTrue(
             any(
-                d.startswith("SEARCH m USING")
-                and "idx_messages_chat_unread" in d
+                "idx_messages_chat_unread" in d
                 and "is_from_me=?" in d
                 and "is_read=?" in d
                 for d in plan
             ),
             plan,
         )
-        self.assertNotIn("SCAN m", plan)
-        self.assertNotIn("SCAN messages", plan)
+        self._assert_no_unindexed_scan(plan, {"messages", "m"})
+
+    def test_query_messages_orders_missing_and_zero_dates_by_rowid(self):
+        self.conn.execute("DELETE FROM messages")
+        for guid, rowid, date_ms in (("null-20", 20, None), ("zero-10", 10, 0)):
+            self.conn.execute(
+                "INSERT INTO messages (guid, original_rowid, chat_guid, is_from_me, direction, "
+                "date_created_ms, synced_at_ms) VALUES (?, ?, 'chat-a', 0, 'inbound', ?, ?)",
+                (guid, rowid, date_ms, 1797768000000),
+            )
+        self.conn.commit()
+
+        desc_first = imsgdb.query_messages(self.conn, limit=1)
+        self.assertEqual([r["guid"] for r in desc_first], ["null-20"])
+        desc = imsgdb.query_messages(self.conn, limit=10)
+        self.assertEqual([r["guid"] for r in desc], ["null-20", "zero-10"])
+
+        asc_first = imsgdb.query_messages(self.conn, order="asc", limit=1)
+        self.assertEqual([r["guid"] for r in asc_first], ["zero-10"])
+        asc = imsgdb.query_messages(self.conn, order="asc", limit=10)
+        self.assertEqual([r["guid"] for r in asc], ["zero-10", "null-20"])
 
     def test_query_search_recency_tie_break_and_fts_error_precedence(self):
         rows = imsgdb.query_search(self.conn, "search tie", limit=3)

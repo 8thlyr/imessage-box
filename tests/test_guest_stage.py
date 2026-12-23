@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Behavioral tests for guest/stage1.sh and guest/stage2.sh with stubbed macOS tools."""
 import os
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -9,6 +10,11 @@ import unittest
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STAGE1 = os.path.join(REPO, "guest", "stage1.sh")
 STAGE2 = os.path.join(REPO, "guest", "stage2.sh")
+BASH = shutil.which("bash") or "/bin/bash"
+SAFE_HOST_TOOLS = (
+    "awk", "grep", "sed", "cat", "mkdir", "rm", "tr", "head", "tail",
+    "cut", "chmod", "touch", "date", "mktemp", "cp", "mv",
+)
 BASE = "http://127.0.0.1:9/token"
 BOX_ENV = (
     "GUEST_USER=guest\n"
@@ -143,6 +149,8 @@ def write_file(path, text, executable=False):
 
 def make_env(root, box_env=BOX_ENV, disks=None, apfs=None):
     bin_dir = os.path.join(root, "bin")
+    if ":" in bin_dir:
+        raise RuntimeError(f"stub bin directory must not contain ':': {bin_dir}")
     fixtures = os.path.join(root, "fixtures")
     tmp_dir = os.path.join(root, "tmp")
     state = os.path.join(root, "state")
@@ -172,20 +180,25 @@ def make_env(root, box_env=BOX_ENV, disks=None, apfs=None):
         '#!/bin/bash\nprintf \'reboot %s\\n\' "$*" >> "$STUB_CALLS"\nexit 0\n',
         executable=True,
     )
+    for name in SAFE_HOST_TOOLS:
+        src = shutil.which(name)
+        if not src:
+            raise RuntimeError(f"required host utility not found: {name}")
+        os.symlink(src, os.path.join(bin_dir, name))
 
-    env = os.environ.copy()
-    env.update(
-        PATH=bin_dir + os.pathsep + env.get("PATH", ""),
-        LC_ALL="C",
-        STUB_FIXTURES=fixtures,
-        STUB_REPORTS=paths["reports"],
-        STUB_DEFAULTS=paths["defaults"],
-        STUB_DSCL=paths["dscl"],
-        STUB_CALLS=paths["calls"],
-        STUB_STATE=state,
-        STAGE1_TMPDIR=tmp_dir,
-        STAGE2_TMPDIR=tmp_dir,
-    )
+    env = {
+        "PATH": bin_dir,
+        "HOME": os.path.join(root, "home"),
+        "LC_ALL": "C",
+        "STUB_FIXTURES": fixtures,
+        "STUB_REPORTS": paths["reports"],
+        "STUB_DEFAULTS": paths["defaults"],
+        "STUB_DSCL": paths["dscl"],
+        "STUB_CALLS": paths["calls"],
+        "STUB_STATE": state,
+        "STAGE1_TMPDIR": tmp_dir,
+        "STAGE2_TMPDIR": tmp_dir,
+    }
     if disks is not None:
         spec = os.path.join(root, "disks.spec")
         write_file(spec, "".join(f"{dev} {size}\n" for dev, size in disks))
@@ -201,7 +214,7 @@ def make_installer(root):
     apps = os.path.join(root, "apps")
     app = os.path.join(apps, "Install macOS Test.app")
     write_file(os.path.join(app, "Contents", "Resources", "startosinstall"), STUB_STARTOSINSTALL, executable=True)
-    return apps + os.sep
+    return apps
 
 
 def read_lines(path):
@@ -252,7 +265,7 @@ class TestGuestStage(unittest.TestCase):
 
     def run_stage(self, script, env):
         return subprocess.run(
-            ["bash", script, BASE],
+            [BASH, script, BASE],
             env=env,
             text=True,
             capture_output=True,

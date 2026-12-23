@@ -248,6 +248,7 @@ CREATE TABLE IF NOT EXISTS chats (
 );
 CREATE INDEX IF NOT EXISTS idx_chats_identifier ON chats(chat_identifier);
 CREATE INDEX IF NOT EXISTS idx_chats_last_msg_date ON chats(last_message_date_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_chats_last_msg_date_coalesce ON chats(COALESCE(last_message_date_ms, 0) DESC);
 
 CREATE TABLE IF NOT EXISTS chat_participants (
     chat_guid TEXT NOT NULL REFERENCES chats(guid) ON DELETE CASCADE,
@@ -304,8 +305,9 @@ CREATE TABLE IF NOT EXISTS messages (
     synced_at_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_chat_date ON messages(chat_guid, date_created_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_chat_date_coalesce ON messages(chat_guid, COALESCE(date_created_ms, 0) DESC, COALESCE(original_rowid, 0) DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_date ON messages(date_created_ms DESC);
-CREATE INDEX IF NOT EXISTS idx_messages_date_rowid ON messages(date_created_ms DESC, original_rowid DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_date_rowid ON messages(COALESCE(date_created_ms, 0) DESC, COALESCE(original_rowid, 0) DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_rowid ON messages(original_rowid);
 CREATE INDEX IF NOT EXISTS idx_messages_sender_date ON messages(sender_address_norm, date_created_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_associated ON messages(associated_message_guid);
@@ -490,6 +492,17 @@ def open_db(db_path, read_only=False):
 
 def init_schema(conn):
     conn.executescript(SCHEMA_SQL)
+    # Older databases have idx_messages_date_rowid on raw columns; CREATE INDEX IF NOT EXISTS
+    # keeps it, so replace it with the COALESCE expression index the ordering now uses.
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_date_rowid'"
+    ).fetchone()
+    if row is not None and row[0] and "COALESCE" not in row[0].upper():
+        conn.execute("DROP INDEX idx_messages_date_rowid")
+        conn.execute(
+            "CREATE INDEX idx_messages_date_rowid ON messages("
+            "COALESCE(date_created_ms, 0) DESC, COALESCE(original_rowid, 0) DESC)"
+        )
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     set_state(conn, "schema_version", str(SCHEMA_VERSION))
     conn.commit()
@@ -1434,7 +1447,7 @@ def query_chats(conn, search=None, unread_only=False, groups_only=False, dm_only
                last_message_guid, last_message_date_ms, last_message_text
         FROM v_chats
         {where_sql}
-        ORDER BY last_message_date_ms DESC
+        ORDER BY COALESCE(last_message_date_ms, 0) DESC
         LIMIT ? OFFSET ?
     """
     params.extend([int(limit), int(offset)])
@@ -1524,7 +1537,7 @@ def query_messages(
                reply_to_guid, thread_originator_guid, attachment_count
         FROM v_messages
         {where_sql}
-        ORDER BY date_created_ms {dir_sql}, original_rowid {dir_sql}
+        ORDER BY COALESCE(date_created_ms, 0) {dir_sql}, COALESCE(original_rowid, 0) {dir_sql}
         LIMIT ? OFFSET ?
     """
     params.extend([int(limit), int(offset)])
@@ -1574,7 +1587,7 @@ def query_search(
 
     where_sql = "WHERE " + " AND ".join(clauses)
     sql = f"""
-        WITH ranked AS MATERIALIZED (
+        WITH ranked AS (
             SELECT
                 messages_fts.rowid AS fts_rowid,
                 messages_fts.guid AS guid,
@@ -1588,7 +1601,7 @@ def query_search(
             ORDER BY rank ASC, m.date_created_ms DESC, m.original_rowid DESC
             LIMIT ?
         ),
-        hits AS MATERIALIZED (
+        hits AS (
             SELECT
                 messages_fts.guid AS guid,
                 snippet(messages_fts, 5, '[', ']', '...', 16) AS snippet,

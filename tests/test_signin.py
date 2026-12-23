@@ -3,6 +3,7 @@
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -132,14 +133,21 @@ exec {real_python} "$@"
     write_exe(bin_dir / "ssh", SSH_STUB)
     write_exe(bin_dir / "sleep", SLEEP_STUB)
     write_exe(bin_dir / "seq", SEQ_STUB)
+    if ":" in str(bin_dir):
+        raise RuntimeError(f"stub bin directory must not contain ':': {bin_dir}")
+    for name in ("bash", "cat", "date", "dirname", "grep", "mkdir", "sed", "tr"):
+        src = shutil.which(name)
+        if not src:
+            raise RuntimeError(f"required host utility not found: {name}")
+        os.symlink(src, bin_dir / name)
     # vm_running checks that the PIDFILE points at a live process whose cmdline has "-name VM_NAME ".
     vm = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", "-name", VM_NAME, "x"])
     try:
         (state / "vm" / "qemu.pid").write_text(str(vm.pid), encoding="utf-8")
         env = {
-            **os.environ,
+            "PATH": str(bin_dir),
             "HOME": str(home),
-            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "LC_ALL": "C",
             "VM_NAME": VM_NAME,
             "BOX_CONF": str(root / "missing-box.conf"),
             "STATE_DIR": str(state),

@@ -22,7 +22,8 @@ done
 r disk-found "$target"
 
 INST=""
-for i in "${STAGE1_INSTALL_DIR:-/}"Install\ macOS*.app; do [ -d "$i" ] && INST="$i"; done
+INST_DIR="${STAGE1_INSTALL_DIR:-/}"
+for i in "${INST_DIR%/}/"Install\ macOS*.app; do [ -d "$i" ] && INST="$i"; done
 [ -n "$INST" ] || fail "no Install macOS app in Recovery"
 r installer "$INST"
 
