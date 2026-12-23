@@ -770,11 +770,17 @@ class TestImsgDBQueryOptimizations(unittest.TestCase):
 
     def test_query_messages_orders_missing_and_zero_dates_by_rowid(self):
         self.conn.execute("DELETE FROM messages")
+        self.conn.execute("DELETE FROM messages_fts")
         for guid, rowid, date_ms in (("null-20", 20, None), ("zero-10", 10, 0)):
             self.conn.execute(
                 "INSERT INTO messages (guid, original_rowid, chat_guid, is_from_me, direction, "
-                "date_created_ms, synced_at_ms) VALUES (?, ?, 'chat-a', 0, 'inbound', ?, ?)",
+                "text, date_created_ms, synced_at_ms) VALUES (?, ?, 'chat-a', 0, 'inbound', 'undated tie token', ?, ?)",
                 (guid, rowid, date_ms, 1797768000000),
+            )
+            self.conn.execute(
+                "INSERT INTO messages_fts (guid, chat_guid, sender_name, chat_name, subject, body) "
+                "VALUES (?, 'chat-a', '', '', '', 'undated tie token')",
+                (guid,),
             )
         self.conn.commit()
 
@@ -787,6 +793,11 @@ class TestImsgDBQueryOptimizations(unittest.TestCase):
         self.assertEqual([r["guid"] for r in asc_first], ["zero-10"])
         asc = imsgdb.query_messages(self.conn, order="asc", limit=10)
         self.assertEqual([r["guid"] for r in asc], ["zero-10", "null-20"])
+
+        search_first = imsgdb.query_search(self.conn, "undated tie token", limit=1)
+        self.assertEqual([r["guid"] for r in search_first], ["null-20"])
+        search_all = imsgdb.query_search(self.conn, "undated tie token", limit=10)
+        self.assertEqual([r["guid"] for r in search_all], ["null-20", "zero-10"])
 
     def test_query_search_recency_tie_break_and_fts_error_precedence(self):
         rows = imsgdb.query_search(self.conn, "search tie", limit=3)

@@ -1598,7 +1598,7 @@ def query_search(
             JOIN messages m ON m.guid = messages_fts.guid
             {sender_join}
             {where_sql}
-            ORDER BY rank ASC, m.date_created_ms DESC, m.original_rowid DESC
+            ORDER BY rank ASC, COALESCE(m.date_created_ms, 0) DESC, COALESCE(m.original_rowid, 0) DESC
             LIMIT ?
         ),
         hits AS (
@@ -1619,7 +1619,7 @@ def query_search(
             hits.snippet AS snippet, hits.rank AS rank
         FROM hits
         JOIN v_messages m ON m.guid = hits.guid
-        ORDER BY hits.rank ASC, hits.date_created_ms DESC, hits.original_rowid DESC
+        ORDER BY hits.rank ASC, COALESCE(hits.date_created_ms, 0) DESC, COALESCE(hits.original_rowid, 0) DESC
     """
     params.extend([int(limit), fts_expr])
     return [dict(r) for r in conn.execute(sql, params).fetchall()]
