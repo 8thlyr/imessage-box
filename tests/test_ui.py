@@ -38,18 +38,32 @@ const mkStore = () => { const m = new Map(); return {
   getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k)
 }; };
 const mkEnv = (hash, fetchFn) => {
-  const els = Object.fromEntries(ids.map((id) => [id, mkEl(id)])), replaced = [], ss = mkStore();
+  const els = Object.fromEntries(ids.map((id) => [id, mkEl(id)])), replaced = [], ss = mkStore(), ls = mkStore();
+  const created = [], anchors = [], appended = [], removed = [];
+  const startedIntervals = [], clearedIntervals = [], activeIntervals = new Set();
+  let nextIntervalId = 0;
+  const urlCalls = { created: [], revoked: [] };
   const doc = { hidden: false, activeElement: null, documentElement: mkEl("html"),
     getElementById: (id) => els[id] || null, addEventListener() {},
-    createElement: () => ({ click() {} }), body: { appendChild() {}, removeChild() {} } };
+    createElement: (tag) => {
+      const el = { tagName: String(tag).toUpperCase(), href: null, download: null, clicks: 0, click() { this.clicks += 1; } };
+      created.push(el);
+      if (el.tagName === "A") anchors.push(el);
+      return el;
+    },
+    body: { appendChild: (el) => { appended.push(el); }, removeChild: (el) => { removed.push(el); } } };
   const app = appMod.createConsoleApp({
-    window: { setTimeout: (f) => f() }, document: doc, fetch: fetchFn, sessionStorage: ss, localStorage: mkStore(),
+    window: { setTimeout: (f) => f() }, document: doc, fetch: fetchFn, sessionStorage: ss, localStorage: ls,
     location: { hash, pathname: "/", search: "" }, history: { replaceState: (_s, _t, u) => replaced.push(u) },
-    setInterval: () => 1, clearInterval() {}, AbortController,
+    setInterval: (fn, ms) => { const id = ++nextIntervalId; startedIntervals.push({ id, fn, ms }); activeIntervals.add(id); return id; },
+    clearInterval: (id) => { clearedIntervals.push(id); activeIntervals.delete(id); }, AbortController,
     createImageBitmap: async () => ({ width: 800, height: 600, close() {} }),
-    URL: { createObjectURL: () => "blob:t", revokeObjectURL() {} }
+    URL: {
+      createObjectURL: (blob) => { const url = "blob:object-" + (urlCalls.created.length + 1); urlCalls.created.push({ url, blob }); return url; },
+      revokeObjectURL: (url) => { urlCalls.revoked.push(url); }
+    }
   });
-  return { app, els, ss, replaced };
+  return { app, els, ss, localStore: ls, replaced, created, anchors, appended, removed, startedIntervals, clearedIntervals, activeIntervals, urlCalls };
 };
 const jRes = (b, s = 200) => ({ ok: s >= 200 && s < 300, status: s, headers: { get: () => "application/json" }, json: async () => b });
 const ready = { schema: 1, vm: { running: true, pid: 42, uptime: "01:00", rss_mb: 2048, cpu_percent: 3.5, cpu_sample: "live" },
@@ -228,6 +242,142 @@ const flush = () => new Promise((r) => setImmediate(r));
   assert.strictEqual(e7.els["shot-canvas"].drawn, false);
   assert.strictEqual(e7.els["shot-frame"].hidden, true);
   e7.app.stopPolling();
+
+  // Coverage: a saved sessionStorage token restores the session; a localStorage-only token does not.
+  const localCalls = [], eLocal = mkEnv("", async (u) => { localCalls.push(u); return jRes(ready); });
+  eLocal.localStore.setItem("imessage_box_token", "local-only");
+  eLocal.app.init(); await flush();
+  assert.strictEqual(eLocal.els["auth-section"].hidden, false);
+  assert.strictEqual(eLocal.els["console-workspace"].hidden, true);
+  assert.strictEqual(localCalls.length, 0);
+  eLocal.app.stopPolling();
+  const sessionCalls = [], eSession = mkEnv("", async (url, opts) => {
+    sessionCalls.push({ url, auth: opts.headers.Authorization });
+    if (url === "/api/status") return jRes(ready);
+    if (url === "/api/config") return jRes({ RAM_MB: 4096, CPUS: 2, NICE: 10 });
+    if (url === "/api/logs") return jRes({ lines: [] });
+    return jRes({}, 404);
+  });
+  eSession.ss.setItem("imessage_box_token", "saved-session-token");
+  eSession.app.init(); await flush();
+  assert.strictEqual(eSession.els["auth-section"].hidden, true);
+  assert.strictEqual(eSession.els["console-workspace"].hidden, false);
+  assert.ok(sessionCalls.some((c) => c.url === "/api/status" && c.auth === "Bearer saved-session-token"));
+  eSession.app.stopPolling();
+
+  // Coverage: the auto-refresh toggle stops and restarts the interval.
+  const eToggle = mkEnv("#tok-toggle", async (url) => {
+    if (url === "/api/status") return jRes(ready);
+    if (url === "/api/config") return jRes({ RAM_MB: 4096, CPUS: 2, NICE: 10 });
+    if (url === "/api/logs") return jRes({ lines: [] });
+    return jRes({}, 404);
+  });
+  eToggle.app.init(); await flush();
+  assert.strictEqual(eToggle.app.state.autoRefresh, true);
+  assert.strictEqual(eToggle.startedIntervals.length, 1);
+  assert.strictEqual(eToggle.app.state.pollTimer, eToggle.startedIntervals[0].id);
+  assert.strictEqual(eToggle.activeIntervals.size, 1);
+  eToggle.els["btn-poll-toggle"].emit("click");
+  assert.strictEqual(eToggle.app.state.autoRefresh, false);
+  assert.strictEqual(eToggle.els["btn-poll-toggle"].getAttribute("aria-pressed"), "false");
+  assert.strictEqual(eToggle.els["btn-poll-toggle"].textContent, "Auto-refresh: off");
+  assert.strictEqual(eToggle.app.state.pollTimer, null);
+  assert.ok(eToggle.clearedIntervals.includes(eToggle.startedIntervals[0].id));
+  assert.strictEqual(eToggle.activeIntervals.size, 0);
+  eToggle.els["btn-poll-toggle"].emit("click");
+  assert.strictEqual(eToggle.app.state.autoRefresh, true);
+  assert.strictEqual(eToggle.els["btn-poll-toggle"].getAttribute("aria-pressed"), "true");
+  assert.strictEqual(eToggle.els["btn-poll-toggle"].textContent, "Auto-refresh: on");
+  assert.strictEqual(eToggle.startedIntervals.length, 2);
+  assert.strictEqual(eToggle.app.state.pollTimer, eToggle.startedIntervals[1].id);
+  assert.ok(eToggle.activeIntervals.has(eToggle.startedIntervals[1].id));
+  assert.strictEqual(eToggle.activeIntervals.size, 1);
+  eToggle.app.stopPolling();
+  assert.strictEqual(eToggle.activeIntervals.size, 0);
+
+  // Coverage: config Reset restores saved values and clears dirty state.
+  const eReset = mkEnv("#tok-reset", async (url) => {
+    if (url === "/api/status") return jRes(ready);
+    if (url === "/api/config") return jRes({ RAM_MB: 4096, CPUS: 2, NICE: 10 });
+    if (url === "/api/logs") return jRes({ lines: [] });
+    return jRes({}, 404);
+  });
+  eReset.app.init(); await flush();
+  assert.strictEqual(eReset.els["cfg-ram"].value, "4096");
+  eReset.els["cfg-ram"].value = "8192"; eReset.els["cfg-ram"].emit("input");
+  assert.strictEqual(eReset.app.state.configDirty, true);
+  assert.strictEqual(eReset.els["btn-config-reset"].disabled, false);
+  eReset.els["btn-config-reset"].emit("click");
+  assert.strictEqual(eReset.els["cfg-ram"].value, "4096");
+  assert.strictEqual(eReset.els["cfg-cpus"].value, "2");
+  assert.strictEqual(eReset.els["cfg-nice"].value, "10");
+  assert.strictEqual(eReset.app.state.configDirty, false);
+  assert.strictEqual(eReset.els["btn-config-reset"].disabled, true);
+  assert.strictEqual(eReset.els["btn-config-save"].disabled, true);
+  eReset.app.stopPolling();
+
+  // Coverage: screenshot download creates an anchor for the current object URL.
+  const eDownload = mkEnv("#tok-download", async (url) => {
+    if (url === "/api/status") return jRes(ready);
+    if (url === "/api/config") return jRes({ RAM_MB: 4096, CPUS: 2, NICE: 10 });
+    if (url === "/api/logs") return jRes({ lines: [] });
+    if (url === "/api/shot") return { ok: true, status: 200, headers: { get: () => "image/png" }, blob: async () => ({ size: 12 }) };
+    return jRes({}, 404);
+  });
+  eDownload.app.init(); await flush();
+  await eDownload.app.captureScreenshot();
+  assert.strictEqual(eDownload.els["btn-shot-download"].hidden, false);
+  eDownload.els["btn-shot-download"].emit("click");
+  assert.strictEqual(eDownload.anchors.length, 1);
+  assert.strictEqual(eDownload.urlCalls.created.length, 1);
+  const downloadUrl = eDownload.urlCalls.created[0].url, dlLink = eDownload.anchors[0];
+  assert.strictEqual(dlLink.href, downloadUrl);
+  assert.strictEqual(dlLink.download, "imessage-box-screenshot.png");
+  assert.strictEqual(dlLink.clicks, 1);
+  assert.ok(eDownload.appended.includes(dlLink));
+  assert.ok(eDownload.removed.includes(dlLink));
+  assert.ok(eDownload.urlCalls.revoked.includes(downloadUrl));
+  eDownload.app.stopPolling();
+
+  // Coverage: logs filter narrows visible lines and clear-filter restores them.
+  const eLogs = mkEnv("#tok-logs", async (url) => {
+    if (url === "/api/status") return jRes(ready);
+    if (url === "/api/config") return jRes({ RAM_MB: 4096, CPUS: 2, NICE: 10 });
+    if (url === "/api/logs") return jRes({ lines: ["boot ok", "bb ready"] });
+    return jRes({}, 404);
+  });
+  eLogs.app.init(); await flush();
+  assert.strictEqual(eLogs.els["logs-output"].textContent, "boot ok\nbb ready");
+  assert.strictEqual(eLogs.els["logs-meta"].textContent, "2 lines");
+  assert.strictEqual(eLogs.els["btn-logs-clear-filter"].hidden, true);
+  eLogs.els["logs-filter"].value = "BOOT"; eLogs.els["logs-filter"].emit("input");
+  assert.strictEqual(eLogs.els["logs-output"].textContent, "boot ok");
+  assert.strictEqual(eLogs.els["logs-meta"].textContent, "1 of 2 lines");
+  assert.strictEqual(eLogs.els["btn-logs-clear-filter"].hidden, false);
+  eLogs.els["btn-logs-clear-filter"].emit("click");
+  assert.strictEqual(eLogs.els["logs-filter"].value, "");
+  assert.strictEqual(eLogs.els["logs-output"].textContent, "boot ok\nbb ready");
+  assert.strictEqual(eLogs.els["logs-meta"].textContent, "2 lines");
+  assert.strictEqual(eLogs.els["btn-logs-clear-filter"].hidden, true);
+  eLogs.app.stopPolling();
+
+  // Coverage: renderStatus displays BlueBubbles signed_in true/false/unknown.
+  let statusBody = ready;
+  const eStatus = mkEnv("#tok-status", async (url) => {
+    if (url === "/api/status") return jRes(statusBody);
+    if (url === "/api/config") return jRes({ RAM_MB: 4096, CPUS: 2, NICE: 10 });
+    if (url === "/api/logs") return jRes({ lines: [] });
+    return jRes({}, 404);
+  });
+  eStatus.app.init(); await flush();
+  assert.strictEqual(eStatus.els["val-bb-signed-in"].textContent, "Signed in");
+  statusBody = { ...ready, bluebubbles: { ...ready.bluebubbles, signed_in: false } };
+  await eStatus.app.refreshStatus({ manual: true });
+  assert.strictEqual(eStatus.els["val-bb-signed-in"].textContent, "Not signed in");
+  statusBody = { ...ready, bluebubbles: { ...ready.bluebubbles, signed_in: null } };
+  await eStatus.app.refreshStatus({ manual: true });
+  assert.strictEqual(eStatus.els["val-bb-signed-in"].textContent, "Unknown");
+  eStatus.app.stopPolling();
 })().catch((e) => { console.error(e); process.exit(1); });
 """
 class TestWebUI(unittest.TestCase):
