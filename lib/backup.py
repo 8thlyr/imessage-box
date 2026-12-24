@@ -370,6 +370,37 @@ class StateLock:
         return False
 
 
+def _check_vm_not_running(state_dir, vm_name):
+    """Refuse while this box's qemu is alive, called after StateLock holds the state-dir flock."""
+    if not vm_name:
+        return
+    pidfile = os.path.join(state_dir, "vm", "qemu.pid")
+    try:
+        with open(pidfile, "r", encoding="utf-8") as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        return
+    if pid <= 0:
+        return
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        pass
+    except OSError:
+        return
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            parts = f.read().split(b"\0")
+    except OSError:
+        return
+    name_b = vm_name.encode("utf-8", errors="replace")
+    for i in range(len(parts) - 1):
+        if parts[i] == b"-name" and parts[i + 1] == name_b:
+            raise BackupError("%s is still running (pid %d); stop it first (./vm.sh stop)" % (vm_name, pid))
+
+
 def _sha256_file(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -597,6 +628,7 @@ def create_backup(state_dir, box_conf, vm_name, out_file, recipients, recipients
         age_cmd.extend(["-i", idf])
 
     with StateLock(state_dir, mode="create"):
+        _check_vm_not_running(state_dir, vm_name)
         dirs, sources, backing_chain, archived_box_conf = _collect_create_sources(state_dir, box_conf)
 
         files_meta = {}
@@ -943,7 +975,7 @@ def _check_restored_box_conf_hints(box_conf_path, state_dir):
             )
 
 
-def restore_backup(state_dir, box_conf, in_file, identities, skip_config):
+def restore_backup(state_dir, box_conf, in_file, identities, skip_config, vm_name=None):
     os.umask(0o077)
     if not in_file or in_file == "-":
         raise BackupError("backup FILE must be a filesystem path")
@@ -977,6 +1009,7 @@ def restore_backup(state_dir, box_conf, in_file, identities, skip_config):
     state_parent = os.path.dirname(state_abs) or "."
 
     with StateLock(state_abs, mode="restore") as lock:
+        _check_vm_not_running(state_abs, vm_name)
         stage = None
         tmp_conf = None
         committed_dirs = []
@@ -1243,6 +1276,7 @@ def main(argv):
     pr = sub.add_parser("restore")
     pr.add_argument("--state-dir", required=True)
     pr.add_argument("--box-conf", required=True)
+    pr.add_argument("--vm-name")
     pr.add_argument("--identity", action="append", default=[])
     pr.add_argument("--skip-config", action="store_true")
     pr.add_argument("file")
@@ -1274,6 +1308,7 @@ def main(argv):
                 in_file=args.file,
                 identities=args.identity,
                 skip_config=args.skip_config,
+                vm_name=args.vm_name,
             )
             print("Review %s before running ./vm.sh apply-config or ./vm.sh start." % args.box_conf, file=sys.stderr)
     except BackupError as exc:

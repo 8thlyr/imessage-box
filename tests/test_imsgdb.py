@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Offline unit and mock-server integration tests for lib/imsgdb.py and db.sh (stdlib only)."""
+import contextlib
+from contextlib import closing
 import http.server
+import io
 import json
 import os
 import re
@@ -223,6 +226,7 @@ def make_fixture_state():
         "messages": messages,
         "fail_contacts": False,
         "fail_server_info": False,
+        "fail_updated_pass": False,
         "requests": [],
     }
 
@@ -333,6 +337,9 @@ class MockBlueBubblesServer:
                             rid = int(args["rid"])
                             items = [m for m in items if (m.get("originalROWID") or 0) > rid]
                         elif "message.dateRead >= :ns" in stmt:
+                            if state.get("fail_updated_pass"):
+                                self._send(500, {"status": 500, "message": "updated pass failed"})
+                                return
                             ns = int(args["ns"])
                             matched = []
                             for m in items:
@@ -496,6 +503,67 @@ class TestImsgDBIntegration(unittest.TestCase):
                 self.assertEqual([h["guid"] for h in new_hit], ["msg-104"])
             finally:
                 conn.close()
+
+    def test_failed_updated_pass_preserves_watermark_and_marks_partial(self):
+        state = make_fixture_state()
+        with MockBlueBubblesServer(state) as srv:
+            client = imsgdb.BlueBubblesClient(srv.url, self.pw_file)
+            imsgdb.run_sync(self.db_path, client)
+            with closing(sqlite3.connect(self.db_path)) as conn:
+                prev_wm = conn.execute(
+                    "SELECT value FROM sync_state WHERE key='last_update_watermark_ms'"
+                ).fetchone()[0]
+            state["messages"][0]["text"] = "Hey, did the foo-bar deploy finish? (edited-zeta)"
+            state["messages"][0]["dateEdited"] = imsgdb.now_ms()
+            state["fail_updated_pass"] = True
+            res = imsgdb.run_sync(self.db_path, client)
+            self.assertTrue(res["partial"])
+            self.assertTrue(any("updated-messages pass skipped" in w for w in res["warnings"]))
+            with closing(sqlite3.connect(self.db_path)) as conn:
+                wm = conn.execute(
+                    "SELECT value FROM sync_state WHERE key='last_update_watermark_ms'"
+                ).fetchone()[0]
+                run = conn.execute(
+                    "SELECT status, error FROM sync_runs ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                is_edited = conn.execute(
+                    "SELECT is_edited FROM messages WHERE guid='msg-100'"
+                ).fetchone()[0]
+            self.assertEqual(wm, prev_wm)
+            self.assertEqual(run[0], "partial")
+            self.assertEqual(is_edited, 0)
+
+            # CLI must exit non-zero so a failed update pass is not reported as success.
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc = imsgdb.main([
+                    "--db", self.db_path, "--api-url", srv.url,
+                    "--password-file", self.pw_file, "sync",
+                ])
+            self.assertEqual(rc, 1)
+            self.assertIn("updated-messages pass skipped", stderr.getvalue())
+
+            # Next successful sync retries the preserved window and applies the read receipt.
+            state["fail_updated_pass"] = False
+            res2 = imsgdb.run_sync(self.db_path, client)
+            self.assertFalse(res2["partial"])
+            with closing(sqlite3.connect(self.db_path)) as conn:
+                wm2 = conn.execute(
+                    "SELECT value FROM sync_state WHERE key='last_update_watermark_ms'"
+                ).fetchone()[0]
+                status2 = conn.execute(
+                    "SELECT status FROM sync_runs ORDER BY id DESC LIMIT 1"
+                ).fetchone()[0]
+                is_edited2 = conn.execute(
+                    "SELECT is_edited FROM messages WHERE guid='msg-100'"
+                ).fetchone()[0]
+                text2 = conn.execute(
+                    "SELECT text FROM messages WHERE guid='msg-100'"
+                ).fetchone()[0]
+            self.assertEqual(status2, "ok")
+            self.assertGreater(int(wm2), int(prev_wm))
+            self.assertEqual(is_edited2, 1)
+            self.assertIn("edited-zeta", text2)
 
     def test_contacts_failure_is_non_fatal_and_errors_never_leak_secret(self):
         state = make_fixture_state()

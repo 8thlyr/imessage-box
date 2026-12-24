@@ -145,11 +145,23 @@ if [ ! -f "$L/.bbconfig" ]; then
   pkill -f cloudflared; pkill -f ngrok; pkill -f zrok
   [ -f "$DB" ] || { step firstboot-error "BlueBubbles did not create config.db"; exit 1; }
   set_cfg() {
-    local k v
+    local k v count
     k=$(printf '%s' "$1" | sed "s/'/''/g")
     v=$(printf '%s' "$2" | sed "s/'/''/g")
-    q "update config set value='$v' where name='$k'"
-    [ "$(q "select count(*) from config where name='$k'")" = 1 ] || q "insert into config (name, value) values ('$k', '$v')"
+    if ! q "update config set value='$v' where name='$k'"; then
+      step firstboot-error "BlueBubbles config update failed: $1"
+      exit 1
+    fi
+    if ! count=$(q "select count(*) from config where name='$k'"); then
+      step firstboot-error "BlueBubbles config check failed: $1"
+      exit 1
+    fi
+    if [ "$count" != 1 ]; then
+      if ! q "insert into config (name, value) values ('$k', '$v')"; then
+        step firstboot-error "BlueBubbles config insert failed: $1"
+        exit 1
+      fi
+    fi
   }
   set_cfg proxy_service dynamic-dns
   set_cfg server_address "$SERVER_URL"

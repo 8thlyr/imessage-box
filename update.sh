@@ -71,11 +71,15 @@ bb_api_safe() {
   bb_api "${1:-ping}" 9>&-
 }
 
-# Run a potentially slow command so SIGINT/SIGTERM interrupts wait immediately instead of blocking.
+# Run a potentially slow command in its own process group so SIGINT/SIGTERM interrupts wait
+# immediately and cleanup can terminate the whole child tree (e.g. ssh) without orphans.
 run_interruptible() {
-  local rc=0
+  local rc=0 was_monitor=0
+  case $- in *m*) was_monitor=1 ;; esac
+  set -m
   "$@" <&0 &
   ACTIVE_CHILD_PID=$!
+  if (( ! was_monitor )); then set +m; fi
   wait "$ACTIVE_CHILD_PID" || rc=$?
   ACTIVE_CHILD_PID=""
   return "$rc"
@@ -95,9 +99,16 @@ cleanup_on_signal() {
   trap '' INT TERM HUP
   warn "interrupted (signal $sig); cleaning up"
   if [[ -n "$ACTIVE_CHILD_PID" ]]; then
-    kill "$ACTIVE_CHILD_PID" 2>/dev/null || true
-    wait "$ACTIVE_CHILD_PID" 2>/dev/null || true
+    local cpid="$ACTIVE_CHILD_PID"
     ACTIVE_CHILD_PID=""
+    kill -TERM -- "-$cpid" 2>/dev/null || kill -TERM "$cpid" 2>/dev/null || true
+    local i=0
+    while (( i < 10 )) && kill -0 "$cpid" 2>/dev/null; do
+      sleep 0.1
+      i=$((i + 1))
+    done
+    kill -KILL -- "-$cpid" 2>/dev/null || kill -KILL "$cpid" 2>/dev/null || true
+    wait "$cpid" 2>/dev/null || true
   fi
   cleanup_on_exit
   if [[ -n "$ACTIVE_STAGE_DIR" ]]; then

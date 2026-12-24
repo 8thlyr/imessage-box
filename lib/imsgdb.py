@@ -1236,6 +1236,7 @@ def run_sync(
                 max_rowid = prev_rowid
                 max_date_ms = prev_date_ms
                 max_update_ms = prev_update_ms
+                update_pass_ok = True
                 seen_guids = set()
 
                 def ingest_batch(batch):
@@ -1311,6 +1312,7 @@ def run_sync(
                         ):
                             ingest_batch(page)
                     except BlueBubblesError as exc:
+                        update_pass_ok = False
                         totals["warnings"].append(f"updated-messages pass skipped: {exc}")
 
                 # Update watermarks
@@ -1322,7 +1324,12 @@ def run_sync(
                     set_state(conn, "last_message_rowid", str(max_rowid))
                 if max_date_ms > 0:
                     set_state(conn, "last_message_date_created_ms", str(max_date_ms))
-                watermark_ms = max(max_update_ms, max_date_ms, started)
+                # If the updated-messages pass failed, keep the previous update watermark so
+                # read receipts/edits are retried instead of being silently skipped forever.
+                if update_pass_ok:
+                    watermark_ms = max(max_update_ms, max_date_ms, started)
+                else:
+                    watermark_ms = prev_update_ms
                 set_state(conn, "last_update_watermark_ms", str(watermark_ms))
                 total_syncs = (to_opt_int(get_state(conn, "total_syncs")) or 0) + 1
                 set_state(conn, "total_syncs", str(total_syncs))
@@ -1330,7 +1337,7 @@ def run_sync(
                 conn.execute(
                     """
                     UPDATE sync_runs
-                    SET finished_at_ms = ?, status = 'ok',
+                    SET finished_at_ms = ?, status = ?,
                         chats_upserted = ?, handles_upserted = ?,
                         contacts_upserted = ?, messages_upserted = ?,
                         attachments_upserted = ?
@@ -1338,6 +1345,7 @@ def run_sync(
                     """,
                     (
                         finished,
+                        "ok" if update_pass_ok else "partial",
                         totals["chats"],
                         totals["handles"],
                         totals["contacts"],
@@ -1347,6 +1355,7 @@ def run_sync(
                     ),
                 )
                 conn.commit()
+                totals["partial"] = not update_pass_ok
                 totals["duration_ms"] = finished - started
                 totals["db_path"] = os.path.abspath(db_path)
                 return totals
@@ -2052,7 +2061,7 @@ def main(argv=None):
                 )
                 for w in res["warnings"]:
                     print(f"warning: {w}", file=sys.stderr)
-            return 0
+            return 1 if res.get("partial") else 0
 
         if args.cmd == "rebuild-fts":
             conn = open_db(args.db, read_only=False)

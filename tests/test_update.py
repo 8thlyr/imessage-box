@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Behavioral edge-case tests for ./update.sh and guest/update.sh (isolated temp fixtures)."""
-import concurrent.futures, fcntl, hashlib, os, plistlib, select, shutil, sqlite3, subprocess, tempfile, threading, time, unittest, zipfile
+import concurrent.futures, fcntl, hashlib, os, plistlib, select, shutil, signal, sqlite3, subprocess, tempfile, threading, time, unittest, zipfile
 from contextlib import closing
 from pathlib import Path
 
@@ -139,6 +139,33 @@ class TestUpdate(unittest.TestCase):
         self.assertNotEqual(f.run("--rollback").returncode, 0); self.assertEqual(f.head(), uh)
         self.assertNotEqual(f.run("--check").returncode, 0)
 
+    def test_guest_interrupt_after_app_moved_aside_restores_previous_app(self):
+        f = Fix(self)
+        g_upd = f.g_home / "Library/Application Support/imessage-box-update"
+        wexec(f.gbin / "mv", f'''#!/usr/bin/env bash
+if [[ "$1" == {str(f.g_app)!r} && "$2" == {str(f.g_app)!r}.prev.* ]]; then
+  /usr/bin/mv "$@" || exit $?
+  kill -TERM "$PPID" 2>/dev/null || true
+  exit 0
+fi
+exec /usr/bin/mv "$@"
+''')
+        zip_path = f.cache / "BlueBubbles-1.9.13-mac.zip"
+        sha = bb_zip(zip_path, "1.9.13")
+        stage = g_upd / "stage.interrupt"
+        stage.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(zip_path, stage / "bluebubbles.zip")
+        ge = {**os.environ, "HOME": str(f.g_home), "GUEST_APP_PATH": str(f.g_app),
+              "GUEST_STOP_WAIT_S": "0", "PATH": f"{f.gbin}:{os.environ['PATH']}"}
+        r = subprocess.run(
+            ["bash", str(f.work / "guest/update.sh"), "apply", str(stage), "1.9.13", sha],
+            env=ge, capture_output=True, text=True,
+        )
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(f.gver(), "1.9.12")
+        self.assertTrue((f.g_app / "Contents/Info.plist").exists())
+        self.assertEqual(list(f.g_app.parent.glob("BlueBubbles.app.prev.*")), [])
+
     def test_mid_apply_and_rollback_failures_preserve_wal_and_backup(self):
         f = Fix(self)
         g_upd = f.g_home / "Library/Application Support/imessage-box-update"
@@ -237,14 +264,18 @@ esac
         self.assertEqual((f.run().returncode, f.gver()), (0, "1.9.13_beta.1"))
         c_rel = f.push_pin("1.9.13", sha_rel)
 
-        # SIGTERM during SSH upload cleans stage and rolls back host git immediately.
+        # SIGTERM during SSH upload cleans stage, kills the whole ssh process group, and rolls back host git.
         upload_fifo = f.tmp / "upload.fifo"
+        ssh_pids = f.tmp / "ssh.pids"
         os.mkfifo(upload_fifo)
         wexec(f.hbin / "ssh", f'''#!/usr/bin/env bash
 while (( $# )); do case "$1" in -i|-p|-o) shift 2;; -*) shift;; *@*) shift; break;; *) break;; esac; done
 if [[ "$*" == *"bluebubbles.zip"* && "${{HANG_UPLOAD:-0}}" == "1" ]]; then
+  echo $$ > {str(ssh_pids)!r}
+  sleep 30 &
+  echo $! >> {str(ssh_pids)!r}
   echo 1 > {str(upload_fifo)!r}
-  sleep 30
+  wait
 fi
 HOME={str(f.g_home)!r} GUEST_APP_PATH={str(f.g_app)!r} GUEST_STOP_WAIT_S=0 PATH={str(f.gbin)!r}:"$PATH" sh -c "$*"
 ''')
@@ -268,6 +299,21 @@ HOME={str(f.g_home)!r} GUEST_APP_PATH={str(f.g_app)!r} GUEST_STOP_WAIT_S=0 PATH=
             os.close(ufd)
         self.assertEqual(f.head(), head_before)
         self.assertEqual(list(g_upd.glob("stage.*")), [])
+        pids = [int(x) for x in ssh_pids.read_text(encoding="utf-8").split()]
+        for pid in pids:
+            deadline = time.time() + 2
+            while time.time() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                self.fail(f"ssh child {pid} survived interrupt")
 
         # Empty stale lock (>120s) + keepalive.paused marker from prior SIGKILL both recover on next update.
         ka_state.unlink()

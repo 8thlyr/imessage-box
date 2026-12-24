@@ -3,12 +3,16 @@
 import hashlib
 import http.server
 import io
+import json
 import os
+import re
+import shlex
 import shutil
 import socket
 import socketserver
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -422,6 +426,86 @@ class TestSetup(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+
+    def test_write_serve_box_env_is_shell_safe(self):
+        with open(INSTALL_SH, encoding="utf-8") as f:
+            src = f.read()
+        m = re.search(r"(?ms)^write_serve\(\) \{.*?^\}\n", src)
+        self.assertIsNotNone(m, "write_serve function not found")
+        with tempfile.TemporaryDirectory() as d:
+            secrets = os.path.join(d, "secrets")
+            serve = os.path.join(d, "serve")
+            os.makedirs(secrets)
+            os.makedirs(serve)
+            bbzip = os.path.join(d, "bb.zip")
+            write_file(bbzip, "zip")
+            pwned = os.path.join(d, "pwned")
+            bb_pw = f"bb'pw $(touch {pwned})"
+            guest_pw = f"mac'pw $(touch {pwned})"
+            server_url = "http://127.0.0.1:1234/it's?a=1&b=2"
+            fullname = f"Bob's $(touch {pwned})\nINJECTED=1"
+            for name, val in {
+                "prov-token": "tok",
+                "guest_ssh_ed25519.pub": "ssh-ed25519 AAAA test\n",
+                "kcpassword": "kc\n",
+                "guest-guid": "11111111-2222-3333-4444-555555555555\n",
+                "mac-user-password": guest_pw + "\n",
+                "bluebubbles-password": bb_pw + "\n",
+            }.items():
+                with open(os.path.join(secrets, name), "w", encoding="utf-8") as f:
+                    f.write(val)
+            harness = os.path.join(d, "ws.sh")
+            with open(harness, "w", encoding="utf-8") as f:
+                f.write("#!/usr/bin/env bash\nset -euo pipefail\n")
+                f.write(f"BOX_DIR={shlex.quote(REPO)}\nSECRETS={shlex.quote(secrets)}\n")
+                f.write(f"SERVE={shlex.quote(serve)}\nBB_ZIP={shlex.quote(bbzip)}\n")
+                f.write("PROV_PORT=8767\nDISK_BYTES=68719476736\n")
+                f.write('VM_NAME="$TEST_VM_NAME"\nGUEST_USER="$TEST_GUEST_USER"\n')
+                f.write('GUEST_FULLNAME="$TEST_GUEST_FULLNAME"\nGUEST_TZ="$TEST_GUEST_TZ"\n')
+                f.write("TRIM_GUEST=1\nPRIVATE_API=1\n")
+                f.write('server_url() { printf \'%s\' "$TEST_SERVER_URL"; }\n')
+                f.write(m.group(0))
+                f.write("\nwrite_serve 0\n")
+            env = {
+                **os.environ,
+                "TEST_VM_NAME": "O'Brien",
+                "TEST_GUEST_USER": "imsg",
+                "TEST_GUEST_FULLNAME": fullname,
+                "TEST_GUEST_TZ": "Europe/Paris",
+                "TEST_SERVER_URL": server_url,
+            }
+            r = subprocess.run(["bash", harness], env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            boxenv = os.path.join(serve, "box.env")
+            self.assertTrue(os.path.isfile(boxenv))
+            self.assertFalse(os.path.exists(pwned), "box.env must not execute shell metacharacters")
+            keys = ["VM_NAME", "GUEST_USER", "GUEST_FULLNAME", "GUEST_TZ", "GUEST_GUID",
+                    "GUEST_PASSWORD", "BB_PASSWORD", "SERVER_URL", "REPORT_URL",
+                    "DISK_BYTES", "STAGE1_DRYRUN", "TRIM_GUEST", "PRIVATE_API", "INJECTED"]
+            py_code = (
+                "import json, os; print(json.dumps({k: os.environ.get(k) for k in "
+                + json.dumps(keys) + "}))"
+            )
+            probe = subprocess.run(
+                ["bash", "-c", 'set -a; . "$1"; exec "$2" -c "$3"', "_", boxenv, sys.executable, py_code],
+                env={"PATH": os.environ.get("PATH", "")}, capture_output=True, text=True,
+            )
+            self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
+            data = json.loads(probe.stdout)
+            self.assertEqual(data["VM_NAME"], "O'Brien")
+            self.assertEqual(data["GUEST_USER"], "imsg")
+            self.assertEqual(data["GUEST_FULLNAME"], fullname)
+            self.assertEqual(data["GUEST_TZ"], "Europe/Paris")
+            self.assertEqual(data["GUEST_GUID"], "11111111-2222-3333-4444-555555555555")
+            self.assertEqual(data["GUEST_PASSWORD"], guest_pw)
+            self.assertEqual(data["BB_PASSWORD"], bb_pw)
+            self.assertEqual(data["SERVER_URL"], server_url)
+            self.assertEqual(data["REPORT_URL"], "http://10.0.2.2:8767/tok")
+            self.assertEqual((data["DISK_BYTES"], data["STAGE1_DRYRUN"], data["TRIM_GUEST"], data["PRIVATE_API"]),
+                             ("68719476736", "0", "1", "1"))
+            self.assertIsNone(data["INJECTED"])
+            self.assertFalse(os.path.exists(pwned))
 
 
 if __name__ == "__main__":

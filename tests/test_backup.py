@@ -123,6 +123,29 @@ class TestBackup(unittest.TestCase):
                 fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 self.assertNotEqual(_run([BACKUP, "restore", str(arc), "-i", key], env=self._env(dst_st, Path(d) / "c")).returncode, 0)
 
+    def test_create_refuses_matching_vm_inside_state_lock(self):
+        with tempfile.TemporaryDirectory() as d:
+            key, pub = _mk_key(d)
+            src_st, src_conf, _ = _mk_fixture(d)
+            arc = Path(d) / "box.age"
+            py = [sys.executable, str(ROOT / "lib/backup.py"), "create",
+                  "--state-dir", src_st, "--box-conf", src_conf, "--vm-name", "test-box",
+                  "--recipient", pub, str(arc)]
+            with subprocess.Popen(["bash", "-c", "read -r _", "-name", "test-box"],
+                                  stdin=subprocess.PIPE) as vm:
+                (Path(src_st) / "vm/qemu.pid").write_text(str(vm.pid), encoding="utf-8")
+                r = _run(py)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("still running", r.stderr)
+                self.assertFalse(arc.exists())
+                vm.terminate(); vm.wait()
+            with subprocess.Popen(["bash", "-c", "read -r _", "-name", "other-box"],
+                                  stdin=subprocess.PIPE) as vm:
+                (Path(src_st) / "vm/qemu.pid").write_text(str(vm.pid), encoding="utf-8")
+                r = _run(py)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                vm.terminate(); vm.wait()
+
     def test_refuses_corruption_nonempty_target_and_unsafe_entries(self):
         with tempfile.TemporaryDirectory() as d:
             key, pub = _mk_key(d)

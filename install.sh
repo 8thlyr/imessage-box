@@ -563,22 +563,22 @@ write_serve() { # STAGE1_DRYRUN
   cp "$SECRETS/guest_ssh_ed25519.pub" "$SERVE/authorized_keys"
   cp "$SECRETS/kcpassword" "$SERVE/kcpassword"
   ln -sf "$BB_ZIP" "$SERVE/bluebubbles.zip"
-  cat > "$SERVE/box.env" <<EOF
-DISK_BYTES=$DISK_BYTES
-STAGE1_DRYRUN=${1:-0}
-VM_NAME='$VM_NAME'
-GUEST_USER='$GUEST_USER'
-GUEST_FULLNAME='$GUEST_FULLNAME'
-GUEST_UID=501
-GUEST_GUID='$(cat "$SECRETS/guest-guid")'
-GUEST_PASSWORD='$(cat "$SECRETS/mac-user-password")'
-GUEST_TZ='$GUEST_TZ'
-BB_PASSWORD='$(cat "$SECRETS/bluebubbles-password")'
-SERVER_URL='$(server_url)'
-REPORT_URL='$GURL'
-TRIM_GUEST=$TRIM_GUEST
-PRIVATE_API=$PRIVATE_API
-EOF
+  {
+    printf 'DISK_BYTES=%q\n' "$DISK_BYTES"
+    printf 'STAGE1_DRYRUN=%q\n' "${1:-0}"
+    printf 'VM_NAME=%q\n' "$VM_NAME"
+    printf 'GUEST_USER=%q\n' "$GUEST_USER"
+    printf 'GUEST_FULLNAME=%q\n' "$GUEST_FULLNAME"
+    printf 'GUEST_UID=%q\n' 501
+    printf 'GUEST_GUID=%q\n' "$(cat "$SECRETS/guest-guid")"
+    printf 'GUEST_PASSWORD=%q\n' "$(cat "$SECRETS/mac-user-password")"
+    printf 'GUEST_TZ=%q\n' "$GUEST_TZ"
+    printf 'BB_PASSWORD=%q\n' "$(cat "$SECRETS/bluebubbles-password")"
+    printf 'SERVER_URL=%q\n' "$(server_url)"
+    printf 'REPORT_URL=%q\n' "$GURL"
+    printf 'TRIM_GUEST=%q\n' "$TRIM_GUEST"
+    printf 'PRIVATE_API=%q\n' "$PRIVATE_API"
+  } > "$SERVE/box.env"
 }
 
 SERVER_PID=""

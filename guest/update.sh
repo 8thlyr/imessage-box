@@ -34,6 +34,7 @@ LOCK_HELD=0
 RECLAIM_HELD=0
 KEEPALIVE_PAUSED=0
 ACTIVE_STAGE=""
+APP_PREV=""
 
 die() { printf 'guest-update ERROR: %s\n' "$*" >&2; exit 1; }
 warn() { printf 'guest-update WARN: %s\n' "$*" >&2; }
@@ -183,7 +184,18 @@ pause_keepalive() {
   fi
 }
 
+restore_app_prev() {
+  local prev="$APP_PREV"
+  [ -n "$prev" ] && [ -d "$prev" ] || return 0
+  APP_PREV=""
+  rm -rf "$APP"
+  if ! mv "$prev" "$APP" 2>/dev/null; then
+    move_bundle "$prev" "$APP" || true
+  fi
+  start_app || true
+}
 cleanup() {
+  restore_app_prev
   resume_keepalive
   if [ -n "$ACTIVE_STAGE" ] && [ -d "$ACTIVE_STAGE" ]; then
     rm -rf "$ACTIVE_STAGE"
@@ -405,6 +417,7 @@ cmd_apply() {
   local backup_new="$UPDATE_BASE/backup.new"
   local backup_prev="$UPDATE_BASE/backup.prev"
   local app_prev="${APP}.prev.$$"
+  APP_PREV=""
   rm -rf "$backup_new" "$backup_prev" "$app_prev"
   mkdir -p "$backup_new"
   chmod 700 "$backup_new"
@@ -427,7 +440,9 @@ cmd_apply() {
   chmod 600 "$backup_new/meta.env"
 
   if [ -d "$APP" ]; then
+    APP_PREV="$app_prev"
     if ! mv "$APP" "$app_prev"; then
+      APP_PREV=""
       rm -rf "$backup_new"
       start_app || true
       die "could not move current $APP aside"
@@ -442,6 +457,7 @@ cmd_apply() {
     elif [ -d "$backup_new/BlueBubbles.app" ]; then
       move_bundle "$backup_new/BlueBubbles.app" "$APP" || true
     fi
+    APP_PREV=""
     rm -rf "$backup_new" "$app_prev"
     start_app || true
     die "failed to move staged BlueBubbles.app into $APP"
@@ -459,11 +475,14 @@ cmd_apply() {
     elif [ -d "$backup_new/BlueBubbles.app" ]; then
       move_bundle "$backup_new/BlueBubbles.app" "$APP" || true
     fi
+    APP_PREV=""
     restore_db_from_file "$backup_new/config.db" || true
     rm -rf "$backup_new" "$app_prev"
     start_app || true
     die "failed to launch updated BlueBubbles.app"
   fi
+  # New app is running: do not restore the previous bundle during later cleanup.
+  APP_PREV=""
 
   if [ -d "$BACKUP_DIR" ]; then
     mv "$BACKUP_DIR" "$backup_prev"

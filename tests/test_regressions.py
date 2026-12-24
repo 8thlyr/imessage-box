@@ -358,6 +358,60 @@ port_free 100.64.0.2 1234
             srv.shutdown()
             srv.server_close()
 
+    def test_firstboot_config_failure_does_not_touch_bbconfig(self):
+        src = read_repo_file("guest", "firstboot.sh")
+        header = src.split('if [ -f "$L/.done" ]; then', 1)[0]
+        start = src.index("# --- BlueBubbles config:")
+        end = src.index("# --- start BlueBubbles at every login")
+        block = src[start:end]
+        for fail_mode, expected_msg in (("update", "config update failed"), ("insert", "config insert failed")):
+            with tempfile.TemporaryDirectory() as d:
+                box_dir = os.path.join(d, "imessage-box")
+                os.makedirs(box_dir)
+                with open(os.path.join(box_dir, "box.env"), "w") as f:
+                    f.write("REPORT_URL=''\nPRIVATE_API=0\n")
+                home_d = os.path.join(d, "home")
+                db_dir = os.path.join(home_d, "Library/Application Support/bluebubbles-server")
+                os.makedirs(db_dir)
+                with open(os.path.join(db_dir, "config.db"), "w"):
+                    pass
+                bin_dir = os.path.join(d, "bin")
+                os.makedirs(bin_dir)
+                stub = os.path.join(bin_dir, "sqlite3")
+                with open(stub, "w") as f:
+                    f.write(
+                        "#!/usr/bin/env python3\n"
+                        "import os, sys\n"
+                        "sql = sys.argv[-1]\n"
+                        "mode = os.environ.get('FAIL_MODE', '')\n"
+                        "if \"select count(*) from config where name='proxy_service'\" in sql:\n"
+                        "    print(1); sys.exit(0)\n"
+                        "if sql.startswith('update '):\n"
+                        "    sys.exit(1 if mode == 'update' and \"name='password'\" in sql else 0)\n"
+                        "if sql.startswith('select count(*) from config'):\n"
+                        "    print(0 if mode == 'insert' else 1); sys.exit(0)\n"
+                        "if sql.startswith('insert '):\n"
+                        "    sys.exit(1 if mode == 'insert' and \"'password'\" in sql else 0)\n"
+                        "sys.exit(0)\n"
+                    )
+                os.chmod(stub, 0o755)
+                harness = os.path.join(d, "firstboot-config.sh")
+                with open(harness, "w") as f:
+                    f.write(header)
+                    f.write("au() { :; }\nsleep() { :; }\npkill() { :; }\nosascript() { :; }\nchown() { :; }\n")
+                    f.write(f"GUEST_USER=guest\nHOME_D='{home_d}'\nAPP=/Applications/BlueBubbles.app\n")
+                    f.write("BB_PASSWORD='pw'\"'\"'test'\nSERVER_URL='http://example.test'\n")
+                    f.write(block)
+                env = {**os.environ, "PATH": bin_dir + os.pathsep + os.environ["PATH"],
+                       "IMESSAGE_BOX_DIR": box_dir, "FIRSTBOOT_PLIST": os.path.join(d, "fb.plist"),
+                       "FAIL_MODE": fail_mode}
+                res = subprocess.run(["bash", harness], env=env, capture_output=True, text=True)
+                self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn(expected_msg, res.stdout)
+                self.assertIn("firstboot-error", res.stdout)
+                self.assertFalse(os.path.exists(os.path.join(box_dir, ".bbconfig")),
+                                 ".bbconfig must not be touched after a failed config write")
+
     def test_vm_compact_restores_service_on_failure_and_cleans_temp_image(self):
         """If qemu-img convert or check fails during compact, the stopped service must be restarted."""
         with tempfile.TemporaryDirectory() as d:
