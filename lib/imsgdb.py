@@ -8,17 +8,13 @@ import argparse
 import contextlib
 import datetime
 import fcntl
-import http.server
 import json
 import os
 import re
-import socketserver
 import sqlite3
 import sys
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 
 SCHEMA_VERSION = 1
 APPLE_EPOCH_MS = 978307200000  # 2001-01-01T00:00:00Z in Unix ms
@@ -463,16 +459,22 @@ def open_db(db_path, read_only=False):
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only = ON")
         conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA temp_store = MEMORY")
+        conn.execute("PRAGMA cache_size = -32000")
         return conn
 
     parent = os.path.dirname(db_path)
     old_umask = os.umask(0o077)
     try:
-        os.makedirs(parent, mode=0o700, exist_ok=True)
-        try:
-            os.chmod(parent, 0o700)
-        except OSError:
-            pass
+        # Only create (and lock down) a parent directory that does not exist yet.
+        # Never chmod a pre-existing directory: `--db /tmp/foo.sqlite3` or
+        # `--db $HOME/foo.sqlite3` must not silently chmod /tmp or $HOME to 0700.
+        if parent and not os.path.exists(parent):
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+            try:
+                os.chmod(parent, 0o700)
+            except OSError:
+                pass
         conn = sqlite3.connect(db_path, timeout=30.0)
         try:
             os.chmod(db_path, 0o600)
@@ -486,8 +488,22 @@ def open_db(db_path, read_only=False):
     conn.execute("PRAGMA synchronous = NORMAL")
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 10000")
+    conn.execute("PRAGMA temp_store = MEMORY")
+    conn.execute("PRAGMA cache_size = -32000")
     init_schema(conn)
+    _ensure_fts_alignment(conn)
     return conn
+
+
+def _ensure_fts_alignment(conn):
+    """One-time migration: align messages_fts rowids with messages.rowid.
+
+    Upserts then delete FTS entries by rowid (O(log n)) instead of scanning the
+    unindexed guid column (O(n) per message, quadratic for bulk sync).
+    """
+    if get_state(conn, "fts_rowid_aligned") == "1":
+        return
+    rebuild_fts(conn)
 
 
 def init_schema(conn):
@@ -554,6 +570,9 @@ class BlueBubblesClient:
         return s
 
     def _request(self, method, path, params=None, body=None):
+        import urllib.error
+        import urllib.request
+
         clean_path = path.lstrip("/")
         q = dict(params or {})
         q["password"] = self._password
@@ -842,6 +861,116 @@ def _resolve_contact_name_map(conn):
     return {r["address_norm"]: r["contact_name"] for r in rows if r["contact_name"]}
 
 
+def _sender_label(is_from_me, sender_norm, sender_addr, contact_names):
+    if is_from_me:
+        return "Me"
+    if sender_norm:
+        name = contact_names.get(sender_norm)
+        if name:
+            return name
+    if sender_addr is not None:
+        return sender_addr
+    return "Unknown"
+
+
+def _chat_label(chat_guid, chat_names):
+    if not chat_guid:
+        return ""
+    return chat_names.get(chat_guid, chat_guid)
+
+
+def _chunks(items, size=400):
+    for i in range(0, len(items), size):
+        yield items[i : i + size]
+
+
+_MESSAGE_UPSERT_SQL = """
+    INSERT INTO messages (
+        guid, original_rowid, chat_guid, handle_key,
+        sender_address, sender_address_norm, sender_service,
+        is_from_me, direction, text, subject, effective_text,
+        date_created_ms, date_created_iso, date_delivered_ms,
+        date_read_ms, date_edited_ms, date_retracted_ms, date_played_ms,
+        is_delivered, is_read, is_edited, is_retracted,
+        is_archived, is_spam, is_system_message, is_service_message,
+        is_audio_message, item_type, group_title, group_action_type,
+        associated_message_guid, associated_message_type,
+        reply_to_guid, thread_originator_guid,
+        balloon_bundle_id, expressive_send_style_id,
+        error_code, part_count, has_attachments, raw_json, synced_at_ms
+    ) VALUES (
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+    )
+    ON CONFLICT(guid) DO UPDATE SET
+        original_rowid = COALESCE(excluded.original_rowid, messages.original_rowid),
+        chat_guid = COALESCE(excluded.chat_guid, messages.chat_guid),
+        handle_key = COALESCE(excluded.handle_key, messages.handle_key),
+        sender_address = COALESCE(excluded.sender_address, messages.sender_address),
+        sender_address_norm = COALESCE(excluded.sender_address_norm, messages.sender_address_norm),
+        sender_service = COALESCE(excluded.sender_service, messages.sender_service),
+        is_from_me = excluded.is_from_me,
+        direction = excluded.direction,
+        text = excluded.text,
+        subject = excluded.subject,
+        effective_text = excluded.effective_text,
+        date_created_ms = COALESCE(excluded.date_created_ms, messages.date_created_ms),
+        date_created_iso = COALESCE(excluded.date_created_iso, messages.date_created_iso),
+        date_delivered_ms = COALESCE(excluded.date_delivered_ms, messages.date_delivered_ms),
+        date_read_ms = COALESCE(excluded.date_read_ms, messages.date_read_ms),
+        date_edited_ms = COALESCE(excluded.date_edited_ms, messages.date_edited_ms),
+        date_retracted_ms = COALESCE(excluded.date_retracted_ms, messages.date_retracted_ms),
+        date_played_ms = COALESCE(excluded.date_played_ms, messages.date_played_ms),
+        is_delivered = MAX(excluded.is_delivered, messages.is_delivered),
+        is_read = MAX(excluded.is_read, messages.is_read),
+        is_edited = MAX(excluded.is_edited, messages.is_edited),
+        is_retracted = MAX(excluded.is_retracted, messages.is_retracted),
+        is_archived = excluded.is_archived,
+        is_spam = excluded.is_spam,
+        is_system_message = excluded.is_system_message,
+        is_service_message = excluded.is_service_message,
+        is_audio_message = excluded.is_audio_message,
+        item_type = excluded.item_type,
+        group_title = excluded.group_title,
+        group_action_type = excluded.group_action_type,
+        associated_message_guid = excluded.associated_message_guid,
+        associated_message_type = excluded.associated_message_type,
+        reply_to_guid = excluded.reply_to_guid,
+        thread_originator_guid = excluded.thread_originator_guid,
+        balloon_bundle_id = excluded.balloon_bundle_id,
+        expressive_send_style_id = excluded.expressive_send_style_id,
+        error_code = excluded.error_code,
+        part_count = excluded.part_count,
+        has_attachments = MAX(excluded.has_attachments, messages.has_attachments),
+        raw_json = excluded.raw_json,
+        synced_at_ms = excluded.synced_at_ms
+"""
+
+_ATTACHMENT_UPSERT_SQL = """
+    INSERT INTO attachments (
+        guid, original_rowid, message_guid, uti, mime_type,
+        transfer_name, total_bytes, transfer_state, is_outgoing,
+        hide_attachment, is_sticker, has_live_photo,
+        original_guid, raw_json, updated_at_ms
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(guid) DO UPDATE SET
+        original_rowid = COALESCE(excluded.original_rowid, attachments.original_rowid),
+        message_guid = excluded.message_guid,
+        uti = COALESCE(excluded.uti, attachments.uti),
+        mime_type = COALESCE(excluded.mime_type, attachments.mime_type),
+        transfer_name = COALESCE(excluded.transfer_name, attachments.transfer_name),
+        total_bytes = COALESCE(excluded.total_bytes, attachments.total_bytes),
+        transfer_state = COALESCE(excluded.transfer_state, attachments.transfer_state),
+        is_outgoing = excluded.is_outgoing,
+        hide_attachment = excluded.hide_attachment,
+        is_sticker = excluded.is_sticker,
+        has_live_photo = excluded.has_live_photo,
+        original_guid = COALESCE(excluded.original_guid, attachments.original_guid),
+        raw_json = excluded.raw_json,
+        updated_at_ms = excluded.updated_at_ms
+"""
+
+
 def upsert_messages(conn, messages):
     ts = now_ms()
     msg_count = 0
@@ -852,6 +981,11 @@ def upsert_messages(conn, messages):
 
     chat_names = _resolve_chat_name_map(conn)
     contact_names = _resolve_contact_name_map(conn)
+    handle_cache = {}
+    chat_updates = {}
+    msg_rows = []
+    att_rows = []
+    fts_pending = []
 
     for m in messages:
         if not isinstance(m, dict):
@@ -861,7 +995,17 @@ def upsert_messages(conn, messages):
             continue
 
         handle = m.get("handle") if isinstance(m.get("handle"), dict) else None
-        hkey = upsert_handle(conn, handle, ts=ts) if handle else None
+        hkey = None
+        if handle:
+            cache_key = (
+                (handle.get("address") or "").strip(),
+                (handle.get("service") or "").strip() or None,
+            )
+            if cache_key in handle_cache:
+                hkey = handle_cache[cache_key]
+            else:
+                hkey = upsert_handle(conn, handle, ts=ts)
+                handle_cache[cache_key] = hkey
         sender_addr = (handle.get("address") or "").strip() if handle else None
         sender_svc = (handle.get("service") or "").strip() if handle else None
         sender_norm = normalize_address(sender_addr) if sender_addr else None
@@ -907,68 +1051,7 @@ def upsert_messages(conn, messages):
 
         raw_copy = {k: v for k, v in m.items() if k not in ("chats", "attachments")}
 
-        conn.execute(
-            """
-            INSERT INTO messages (
-                guid, original_rowid, chat_guid, handle_key,
-                sender_address, sender_address_norm, sender_service,
-                is_from_me, direction, text, subject, effective_text,
-                date_created_ms, date_created_iso, date_delivered_ms,
-                date_read_ms, date_edited_ms, date_retracted_ms, date_played_ms,
-                is_delivered, is_read, is_edited, is_retracted,
-                is_archived, is_spam, is_system_message, is_service_message,
-                is_audio_message, item_type, group_title, group_action_type,
-                associated_message_guid, associated_message_type,
-                reply_to_guid, thread_originator_guid,
-                balloon_bundle_id, expressive_send_style_id,
-                error_code, part_count, has_attachments, raw_json, synced_at_ms
-            ) VALUES (
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-            )
-            ON CONFLICT(guid) DO UPDATE SET
-                original_rowid = COALESCE(excluded.original_rowid, messages.original_rowid),
-                chat_guid = COALESCE(excluded.chat_guid, messages.chat_guid),
-                handle_key = COALESCE(excluded.handle_key, messages.handle_key),
-                sender_address = COALESCE(excluded.sender_address, messages.sender_address),
-                sender_address_norm = COALESCE(excluded.sender_address_norm, messages.sender_address_norm),
-                sender_service = COALESCE(excluded.sender_service, messages.sender_service),
-                is_from_me = excluded.is_from_me,
-                direction = excluded.direction,
-                text = excluded.text,
-                subject = excluded.subject,
-                effective_text = excluded.effective_text,
-                date_created_ms = COALESCE(excluded.date_created_ms, messages.date_created_ms),
-                date_created_iso = COALESCE(excluded.date_created_iso, messages.date_created_iso),
-                date_delivered_ms = COALESCE(excluded.date_delivered_ms, messages.date_delivered_ms),
-                date_read_ms = COALESCE(excluded.date_read_ms, messages.date_read_ms),
-                date_edited_ms = COALESCE(excluded.date_edited_ms, messages.date_edited_ms),
-                date_retracted_ms = COALESCE(excluded.date_retracted_ms, messages.date_retracted_ms),
-                date_played_ms = COALESCE(excluded.date_played_ms, messages.date_played_ms),
-                is_delivered = MAX(excluded.is_delivered, messages.is_delivered),
-                is_read = MAX(excluded.is_read, messages.is_read),
-                is_edited = MAX(excluded.is_edited, messages.is_edited),
-                is_retracted = MAX(excluded.is_retracted, messages.is_retracted),
-                is_archived = excluded.is_archived,
-                is_spam = excluded.is_spam,
-                is_system_message = excluded.is_system_message,
-                is_service_message = excluded.is_service_message,
-                is_audio_message = excluded.is_audio_message,
-                item_type = excluded.item_type,
-                group_title = excluded.group_title,
-                group_action_type = excluded.group_action_type,
-                associated_message_guid = excluded.associated_message_guid,
-                associated_message_type = excluded.associated_message_type,
-                reply_to_guid = excluded.reply_to_guid,
-                thread_originator_guid = excluded.thread_originator_guid,
-                balloon_bundle_id = excluded.balloon_bundle_id,
-                expressive_send_style_id = excluded.expressive_send_style_id,
-                error_code = excluded.error_code,
-                part_count = excluded.part_count,
-                has_attachments = MAX(excluded.has_attachments, messages.has_attachments),
-                raw_json = excluded.raw_json,
-                synced_at_ms = excluded.synced_at_ms
-            """,
+        msg_rows.append(
             (
                 guid,
                 orig_rowid,
@@ -1012,37 +1095,14 @@ def upsert_messages(conn, messages):
                 has_attachments,
                 json.dumps(raw_copy, separators=(",", ":")),
                 ts,
-            ),
+            )
         )
 
         # Upsert attachments metadata
         for att in attachments:
             if not isinstance(att, dict) or not att.get("guid"):
                 continue
-            conn.execute(
-                """
-                INSERT INTO attachments (
-                    guid, original_rowid, message_guid, uti, mime_type,
-                    transfer_name, total_bytes, transfer_state, is_outgoing,
-                    hide_attachment, is_sticker, has_live_photo,
-                    original_guid, raw_json, updated_at_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(guid) DO UPDATE SET
-                    original_rowid = COALESCE(excluded.original_rowid, attachments.original_rowid),
-                    message_guid = excluded.message_guid,
-                    uti = COALESCE(excluded.uti, attachments.uti),
-                    mime_type = COALESCE(excluded.mime_type, attachments.mime_type),
-                    transfer_name = COALESCE(excluded.transfer_name, attachments.transfer_name),
-                    total_bytes = COALESCE(excluded.total_bytes, attachments.total_bytes),
-                    transfer_state = COALESCE(excluded.transfer_state, attachments.transfer_state),
-                    is_outgoing = excluded.is_outgoing,
-                    hide_attachment = excluded.hide_attachment,
-                    is_sticker = excluded.is_sticker,
-                    has_live_photo = excluded.has_live_photo,
-                    original_guid = COALESCE(excluded.original_guid, attachments.original_guid),
-                    raw_json = excluded.raw_json,
-                    updated_at_ms = excluded.updated_at_ms
-                """,
+            att_rows.append(
                 (
                     att["guid"],
                     to_opt_int(att.get("originalROWID")),
@@ -1059,36 +1119,22 @@ def upsert_messages(conn, messages):
                     att.get("originalGuid"),
                     json.dumps(att, separators=(",", ":")),
                     ts,
-                ),
+                )
             )
             att_count += 1
 
-        # Keep FTS5 entry synced for this message
-        sender_label = (
-            "Me"
-            if is_from_me
-            else (contact_names.get(sender_norm) or sender_addr or "")
-        )
-        chat_label = chat_names.get(chat_guid, "") if chat_guid else ""
-        conn.execute("DELETE FROM messages_fts WHERE guid = ?", (guid,))
-        conn.execute(
-            """
-            INSERT INTO messages_fts (guid, chat_guid, sender_name, chat_name, subject, body)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (guid, chat_guid or "", sender_label, chat_label, subject or "", eff_text or ""),
+        # Keep FTS5 entry synced for this message (written after rowids resolve)
+        sender_label = _sender_label(is_from_me, sender_norm, sender_addr, contact_names)
+        chat_label = _chat_label(chat_guid, chat_names)
+        fts_pending.append(
+            (guid, chat_guid or "", sender_label, chat_label, subject or "", eff_text or "")
         )
 
-        # Keep chats.last_message_* current
+        # Keep chats.last_message_* current (coalesced to one UPDATE per chat)
         if chat_guid and date_created is not None:
-            conn.execute(
-                """
-                UPDATE chats
-                SET last_message_guid = ?, last_message_date_ms = ?, last_message_text = ?
-                WHERE guid = ? AND COALESCE(last_message_date_ms, 0) <= ?
-                """,
-                (guid, date_created, eff_text, chat_guid, date_created),
-            )
+            prev = chat_updates.get(chat_guid)
+            if prev is None or date_created >= prev[0]:
+                chat_updates[chat_guid] = (date_created, guid, eff_text)
 
         if orig_rowid and orig_rowid > max_rowid:
             max_rowid = orig_rowid
@@ -1099,6 +1145,47 @@ def upsert_messages(conn, messages):
                 max_update_ts = candidate
         msg_count += 1
 
+    if msg_rows:
+        conn.executemany(_MESSAGE_UPSERT_SQL, msg_rows)
+        rowid_map = {}
+        guids = [row[0] for row in msg_rows]
+        for chunk in _chunks(guids):
+            placeholders = ",".join("?" for _ in chunk)
+            for r in conn.execute(
+                f"SELECT guid, rowid FROM messages WHERE guid IN ({placeholders})", chunk
+            ).fetchall():
+                rowid_map[r[0]] = r[1]
+        fts_delete = []
+        fts_insert = []
+        for guid, chat_guid, sender_label, chat_label, subject, eff_text in fts_pending:
+            rowid = rowid_map.get(guid)
+            if rowid is None:
+                continue
+            fts_delete.append((rowid,))
+            fts_insert.append(
+                (rowid, guid, chat_guid, sender_label, chat_label, subject, eff_text)
+            )
+        if fts_delete:
+            conn.executemany("DELETE FROM messages_fts WHERE rowid = ?", fts_delete)
+            conn.executemany(
+                "INSERT INTO messages_fts(rowid, guid, chat_guid, sender_name, chat_name, subject, body) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                fts_insert,
+            )
+
+    if att_rows:
+        conn.executemany(_ATTACHMENT_UPSERT_SQL, att_rows)
+
+    if chat_updates:
+        conn.executemany(
+            "UPDATE chats SET last_message_guid = ?, last_message_date_ms = ?, last_message_text = ? "
+            "WHERE guid = ? AND COALESCE(last_message_date_ms, 0) <= ?",
+            [
+                (guid, date_created, eff_text, chat_guid, date_created)
+                for chat_guid, (date_created, guid, eff_text) in chat_updates.items()
+            ],
+        )
+
     return {
         "messages": msg_count,
         "attachments": att_count,
@@ -1108,21 +1195,44 @@ def upsert_messages(conn, messages):
     }
 
 
+_FTS_REBUILD_SQL = """
+    WITH chat_names AS MATERIALIZED (
+        SELECT
+            c.guid,
+            COALESCE(
+                NULLIF(TRIM(c.display_name), ''),
+                (
+                    SELECT GROUP_CONCAT(COALESCE(vc2.contact_name, cp.address), ', ')
+                    FROM chat_participants cp
+                    LEFT JOIN v_contact_lookup vc2 ON vc2.address_norm = cp.address_norm
+                    WHERE cp.chat_guid = c.guid
+                ),
+                c.chat_identifier
+            ) AS resolved_name
+        FROM chats c
+    )
+    INSERT INTO messages_fts(rowid, guid, chat_guid, sender_name, chat_name, subject, body)
+    SELECT
+        m.rowid,
+        m.guid,
+        COALESCE(m.chat_guid, ''),
+        CASE
+            WHEN m.is_from_me = 1 THEN 'Me'
+            ELSE COALESCE(vc.contact_name, m.sender_address, 'Unknown')
+        END,
+        COALESCE(cn.resolved_name, m.chat_guid, ''),
+        COALESCE(m.subject, ''),
+        COALESCE(m.effective_text, '')
+    FROM messages m
+    LEFT JOIN v_contact_lookup vc ON vc.address_norm = m.sender_address_norm
+    LEFT JOIN chat_names cn ON cn.guid = m.chat_guid
+"""
+
+
 def rebuild_fts(conn):
     conn.execute("DELETE FROM messages_fts")
-    conn.execute(
-        """
-        INSERT INTO messages_fts (guid, chat_guid, sender_name, chat_name, subject, body)
-        SELECT
-            guid,
-            COALESCE(chat_guid, ''),
-            COALESCE(sender_name, ''),
-            COALESCE(chat_name, ''),
-            COALESCE(subject, ''),
-            COALESCE(effective_text, '')
-        FROM v_messages
-        """
-    )
+    conn.execute(_FTS_REBUILD_SQL)
+    set_state(conn, "fts_rowid_aligned", "1")
     count = conn.execute("SELECT COUNT(*) FROM messages_fts").fetchone()[0]
     conn.commit()
     return count
@@ -1396,15 +1506,28 @@ def resolve_chat_guids(conn, chat_filter):
 
 
 def query_stats(conn, db_path):
+    msg_row = conn.execute(
+        """
+        SELECT
+            COUNT(*) AS total,
+            COALESCE(SUM(CASE WHEN is_from_me = 0 THEN 1 ELSE 0 END), 0) AS inbound,
+            COALESCE(SUM(CASE WHEN is_from_me = 1 THEN 1 ELSE 0 END), 0) AS outbound,
+            COALESCE(SUM(CASE WHEN is_from_me = 0 AND is_read = 0
+                               AND associated_message_guid IS NULL THEN 1 ELSE 0 END), 0) AS unread
+        FROM messages
+        """
+    ).fetchone()
+    chat_row = conn.execute(
+        "SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN is_group = 1 THEN 1 ELSE 0 END), 0) AS groups "
+        "FROM chats"
+    ).fetchone()
     counts = {
-        "chats": conn.execute("SELECT COUNT(*) FROM chats").fetchone()[0],
-        "group_chats": conn.execute("SELECT COUNT(*) FROM chats WHERE is_group = 1").fetchone()[0],
-        "messages": conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0],
-        "inbound": conn.execute("SELECT COUNT(*) FROM messages WHERE is_from_me = 0").fetchone()[0],
-        "outbound": conn.execute("SELECT COUNT(*) FROM messages WHERE is_from_me = 1").fetchone()[0],
-        "unread": conn.execute(
-            "SELECT COUNT(*) FROM messages WHERE is_from_me = 0 AND is_read = 0 AND associated_message_guid IS NULL"
-        ).fetchone()[0],
+        "chats": chat_row["total"],
+        "group_chats": chat_row["groups"],
+        "messages": msg_row["total"],
+        "inbound": msg_row["inbound"],
+        "outbound": msg_row["outbound"],
+        "unread": msg_row["unread"],
         "attachments": conn.execute("SELECT COUNT(*) FROM attachments").fetchone()[0],
         "handles": conn.execute("SELECT COUNT(*) FROM handles").fetchone()[0],
         "contacts": conn.execute("SELECT COUNT(*) FROM contacts").fetchone()[0],
@@ -1421,6 +1544,8 @@ def query_stats(conn, db_path):
         FROM sync_runs ORDER BY id DESC LIMIT 5
         """
     ).fetchall()
+    sync_state = {r["key"]: r["value"] for r in state_rows}
+    recent_runs = [dict(r) for r in runs]
     size_bytes = os.path.getsize(db_path) if os.path.exists(db_path) else 0
     return {
         "db_path": os.path.abspath(db_path),
@@ -1428,8 +1553,20 @@ def query_stats(conn, db_path):
         "counts": counts,
         "first_message_iso": ms_to_iso(bounds["first_ms"]) if bounds else None,
         "last_message_iso": ms_to_iso(bounds["last_ms"]) if bounds else None,
-        "sync_state": {r["key"]: r["value"] for r in state_rows},
-        "recent_runs": [dict(r) for r in runs],
+        "last_sync": {
+            "at_ms": to_opt_int(sync_state.get("last_sync_at_ms")),
+            "at_iso": sync_state.get("last_sync_at_iso"),
+            "mode": sync_state.get("last_sync_mode"),
+            "total_syncs": to_opt_int(sync_state.get("total_syncs")),
+            "last_run_status": recent_runs[0]["status"] if recent_runs else None,
+        },
+        "fts": {
+            "rows": counts["fts_rows"],
+            "message_rows": counts["messages"],
+            "up_to_date": counts["fts_rows"] == counts["messages"],
+        },
+        "sync_state": sync_state,
+        "recent_runs": recent_runs,
     }
 
 
@@ -1686,12 +1823,28 @@ def query_contacts(conn, search=None, limit=100, offset=0):
 
 
 # ------------------------------------------------------- Read-only HTTP API
-class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
+def _make_threading_http_server():
+    import http.server
+    import socketserver
+
+    class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    return ThreadingHTTPServer
+
+
+def __getattr__(name):
+    if name == "ThreadingHTTPServer":
+        cls = _make_threading_http_server()
+        globals()[name] = cls
+        return cls
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def make_http_handler(db_path):
+    import http.server
+
     class ReadOnlyDBHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             sys.stderr.write(
@@ -2079,7 +2232,8 @@ def main(argv=None):
                     f"warning: database {args.db} does not exist yet; /health will return 503 until synced",
                     file=sys.stderr,
                 )
-            srv = ThreadingHTTPServer((args.host, args.port), make_http_handler(args.db))
+            srv_cls = globals().get("ThreadingHTTPServer") or _make_threading_http_server()
+            srv = srv_cls((args.host, args.port), make_http_handler(args.db))
             print(f"listening (read-only) on http://{args.host}:{args.port} -> {os.path.abspath(args.db)}", flush=True)
             try:
                 srv.serve_forever()
