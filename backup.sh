@@ -141,6 +141,7 @@ cmd_restore() {
   exec python3 "$LIB/backup.py" restore \
     --state-dir "$STATE_DIR" \
     --box-conf "$BOX_CONF" \
+    --vm-name "$VM_NAME" \
     ${py_args[@]+"${py_args[@]}"} \
     -- "$file"
 }
