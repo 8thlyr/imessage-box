@@ -469,12 +469,19 @@ def open_db(db_path, read_only=False):
         # Only create (and lock down) a parent directory that does not exist yet.
         # Never chmod a pre-existing directory: `--db /tmp/foo.sqlite3` or
         # `--db $HOME/foo.sqlite3` must not silently chmod /tmp or $HOME to 0700.
-        if parent and not os.path.exists(parent):
-            os.makedirs(parent, mode=0o700, exist_ok=True)
+        # exist_ok=False makes creation atomic: if another process created the
+        # directory concurrently we get FileExistsError and leave its mode alone.
+        if parent:
             try:
-                os.chmod(parent, 0o700)
-            except OSError:
-                pass
+                os.makedirs(parent, mode=0o700, exist_ok=False)
+            except FileExistsError:
+                if not os.path.isdir(parent):
+                    raise
+            else:
+                try:
+                    os.chmod(parent, 0o700)
+                except OSError:
+                    pass
         conn = sqlite3.connect(db_path, timeout=30.0)
         try:
             os.chmod(db_path, 0o600)
@@ -985,7 +992,7 @@ def upsert_messages(conn, messages):
     chat_updates = {}
     msg_rows = []
     att_rows = []
-    fts_pending = []
+    fts_pending = {}
 
     for m in messages:
         if not isinstance(m, dict):
@@ -1126,8 +1133,14 @@ def upsert_messages(conn, messages):
         # Keep FTS5 entry synced for this message (written after rowids resolve)
         sender_label = _sender_label(is_from_me, sender_norm, sender_addr, contact_names)
         chat_label = _chat_label(chat_guid, chat_names)
-        fts_pending.append(
-            (guid, chat_guid or "", sender_label, chat_label, subject or "", eff_text or "")
+        # Keyed by guid (last write wins) so duplicate guids in one batch never
+        # insert the same rowid into messages_fts twice.
+        fts_pending[guid] = (
+            chat_guid or "",
+            sender_label,
+            chat_label,
+            subject or "",
+            eff_text or "",
         )
 
         # Keep chats.last_message_* current (coalesced to one UPDATE per chat)
@@ -1148,8 +1161,7 @@ def upsert_messages(conn, messages):
     if msg_rows:
         conn.executemany(_MESSAGE_UPSERT_SQL, msg_rows)
         rowid_map = {}
-        guids = [row[0] for row in msg_rows]
-        for chunk in _chunks(guids):
+        for chunk in _chunks(list(fts_pending)):
             placeholders = ",".join("?" for _ in chunk)
             for r in conn.execute(
                 f"SELECT guid, rowid FROM messages WHERE guid IN ({placeholders})", chunk
@@ -1157,7 +1169,7 @@ def upsert_messages(conn, messages):
                 rowid_map[r[0]] = r[1]
         fts_delete = []
         fts_insert = []
-        for guid, chat_guid, sender_label, chat_label, subject, eff_text in fts_pending:
+        for guid, (chat_guid, sender_label, chat_label, subject, eff_text) in fts_pending.items():
             rowid = rowid_map.get(guid)
             if rowid is None:
                 continue
@@ -1196,7 +1208,7 @@ def upsert_messages(conn, messages):
 
 
 _FTS_REBUILD_SQL = """
-    WITH chat_names AS MATERIALIZED (
+    WITH chat_names AS (
         SELECT
             c.guid,
             COALESCE(

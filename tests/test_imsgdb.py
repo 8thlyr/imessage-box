@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -411,6 +412,20 @@ class TestImsgDBUnit(unittest.TestCase):
             conn.close()
             self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(fresh)).st_mode), 0o700)
             self.assertEqual(stat.S_IMODE(os.stat(fresh).st_mode), 0o600)
+
+    def test_open_db_does_not_chmod_parent_created_concurrently(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shared = os.path.join(tmp, "shared")
+            os.makedirs(shared)
+            os.chmod(shared, 0o755)
+            db_path = os.path.join(shared, "imessage.sqlite3")
+            # Simulate another process winning the mkdir race.
+            with mock.patch("os.makedirs", side_effect=FileExistsError) as makedirs:
+                conn = imsgdb.open_db(db_path)
+                conn.close()
+            makedirs.assert_called_once()
+            self.assertEqual(stat.S_IMODE(os.stat(shared).st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(os.stat(db_path).st_mode), 0o600)
 
 
 class TestImsgDBIntegration(unittest.TestCase):
@@ -960,6 +975,8 @@ class TestImsgDBQueryOptimizations(unittest.TestCase):
             conn.close()
 
     def test_rebuild_fts_aligns_rowids_and_preserves_search_results(self):
+        # CTE must stay compatible with SQLite < 3.35 (no AS MATERIALIZED).
+        self.assertNotIn("MATERIALIZED", imsgdb._FTS_REBUILD_SQL.upper())
         before = imsgdb.query_search(self.conn, "search tie", limit=10)
         self.assertEqual(len(before), 5)
         n = imsgdb.rebuild_fts(self.conn)
@@ -1030,6 +1047,41 @@ class TestImsgDBQueryOptimizations(unittest.TestCase):
                 "ON f.rowid = m.rowid AND f.guid = m.guid"
             ).fetchone()[0],
             10,
+        )
+
+    def test_upsert_messages_handles_duplicate_guid_in_batch(self):
+        base = 1797768000000
+        msgs = [
+            {
+                "guid": "dup1",
+                "text": "first duplicate",
+                "handle": {"address": "+15551112222", "service": "iMessage"},
+                "chats": [{"guid": "chat-a"}],
+                "dateCreated": base + 20000,
+                "isFromMe": False,
+            },
+            {
+                "guid": "dup1",
+                "text": "second duplicate",
+                "handle": {"address": "+15551112222", "service": "iMessage"},
+                "chats": [{"guid": "chat-a"}],
+                "dateCreated": base + 21000,
+                "isFromMe": False,
+            },
+        ]
+        res = imsgdb.upsert_messages(self.conn, msgs)
+        self.conn.commit()
+        self.assertEqual(res["messages"], 2)
+        self.assertEqual(imsgdb.query_search(self.conn, "first duplicate"), [])
+        hits = imsgdb.query_search(self.conn, "second duplicate")
+        self.assertEqual([h["guid"] for h in hits], ["dup1"])
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM messages_fts").fetchone()[0], 9)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM messages m JOIN messages_fts f "
+                "ON f.rowid = m.rowid AND f.guid = m.guid"
+            ).fetchone()[0],
+            9,
         )
 
 
