@@ -51,8 +51,9 @@
 ## CLI Query Examples
 
 ```sh
-# Overview and sync health
+# Overview and sync health (human-readable or structured JSON for scripts/agents)
 ./db.sh stats
+./db.sh stats --json
 
 # Recent chats, or only chats with unread messages
 ./db.sh chats --limit 20
@@ -69,6 +70,12 @@
 ./db.sh search "flight confirmation"
 ./db.sh search '"project alpha" deploy' --chat "Project Alpha" --no-reactions
 ./db.sh search 'deploy NEAR/5 prod' --raw-fts --json
+
+# Structured output: `stats --json` includes `counts`, `last_sync`
+# (`at_ms`, `at_iso`, `mode`, `total_syncs`, `last_run_status`), `fts`
+# (`rows`, `message_rows`, `up_to_date`), `sync_state`, and `recent_runs`.
+# `search --json` returns an array of hit objects with `guid`, `snippet`, `rank`,
+# message metadata, and timestamps.
 
 # Attachments and contacts
 ./db.sh attachments --mime image/ --limit 20
@@ -89,7 +96,7 @@ Bind a lightweight read-only JSON server on `127.0.0.1:1235` (configurable via `
 Endpoints (all `GET` only; `POST`/`PUT`/`DELETE` return `405`):
 
 - `GET /health`
-- `GET /api/stats`
+- `GET /api/stats` (same structured payload as `./db.sh stats --json`)
 - `GET /api/chats?search=&unread=&groups_only=&dm_only=&limit=&offset=`
 - `GET /api/chats/<url-encoded-guid>/messages?since=&until=&limit=&offset=&order=asc|desc`
 - `GET /api/messages?chat=&sender=&direction=&since=&until=&unread=&has_attachments=&limit=&offset=&order=`

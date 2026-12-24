@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -395,6 +396,37 @@ class TestImsgDBUnit(unittest.TestCase):
         with self.assertRaises(ValueError):
             imsgdb.parse_time_spec("not-a-date")
 
+    def test_open_db_never_chmods_preexisting_parent_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shared = os.path.join(tmp, "shared")
+            os.makedirs(shared)
+            os.chmod(shared, 0o755)
+            db_path = os.path.join(shared, "imessage.sqlite3")
+            conn = imsgdb.open_db(db_path)
+            conn.close()
+            self.assertEqual(stat.S_IMODE(os.stat(shared).st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(os.stat(db_path).st_mode), 0o600)
+
+            fresh = os.path.join(tmp, "state", "db", "imessage.sqlite3")
+            conn = imsgdb.open_db(fresh)
+            conn.close()
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(fresh)).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.stat(fresh).st_mode), 0o600)
+
+    def test_open_db_does_not_chmod_parent_created_concurrently(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shared = os.path.join(tmp, "shared")
+            os.makedirs(shared)
+            os.chmod(shared, 0o755)
+            db_path = os.path.join(shared, "imessage.sqlite3")
+            # Simulate another process winning the mkdir race.
+            with mock.patch("os.makedirs", side_effect=FileExistsError) as makedirs:
+                conn = imsgdb.open_db(db_path)
+                conn.close()
+            makedirs.assert_called_once()
+            self.assertEqual(stat.S_IMODE(os.stat(shared).st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(os.stat(db_path).st_mode), 0o600)
+
 
 class TestImsgDBIntegration(unittest.TestCase):
     def setUp(self):
@@ -437,6 +469,16 @@ class TestImsgDBIntegration(unittest.TestCase):
             # Verify 0700 dir and 0600 db file permissions
             self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(self.db_path)).st_mode), 0o700)
             self.assertEqual(stat.S_IMODE(os.stat(self.db_path).st_mode), 0o600)
+
+            # FTS rowids stay aligned with messages.rowid after bulk sync
+            with closing(sqlite3.connect(self.db_path)) as raw_conn:
+                self.assertEqual(
+                    raw_conn.execute(
+                        "SELECT COUNT(*) FROM messages m JOIN messages_fts f "
+                        "ON f.rowid = m.rowid AND f.guid = m.guid"
+                    ).fetchone()[0],
+                    4,
+                )
 
             # Verify password never written to DB bytes
             with open(self.db_path, "rb") as f:
@@ -496,6 +538,17 @@ class TestImsgDBIntegration(unittest.TestCase):
                 st2 = imsgdb.query_stats(conn, self.db_path)
                 self.assertEqual(st2["counts"]["messages"], 5)
                 self.assertEqual(st2["counts"]["unread"], 0)  # msg-103 now read!
+                self.assertEqual(st2["counts"]["fts_rows"], 5)
+                self.assertTrue(st2["fts"]["up_to_date"])
+                self.assertEqual(st2["last_sync"]["mode"], "incremental")
+                self.assertIsNotNone(st2["last_sync"]["at_iso"])
+                self.assertEqual(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM messages m JOIN messages_fts f "
+                        "ON f.rowid = m.rowid AND f.guid = m.guid"
+                    ).fetchone()[0],
+                    5,
+                )
                 edited = imsgdb.query_search(conn, "edited-zeta")
                 self.assertEqual([h["guid"] for h in edited], ["msg-100"])
                 self.assertEqual(edited[0]["is_edited"], 1)
@@ -594,6 +647,7 @@ class TestImsgDBIntegration(unittest.TestCase):
             self.assertEqual(payload["messages"], 4)
 
             # Query subcommands via db.sh
+            stats_payload = None
             for subcmd in (
                 ["stats", "--json"],
                 ["chats", "--unread", "--json"],
@@ -610,7 +664,9 @@ class TestImsgDBIntegration(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, f"{subcmd} failed: {r.stderr}")
                 self.assertNotIn(SECRET_PW, r.stdout + r.stderr)
                 parsed = json.loads(r.stdout)
-                if subcmd[0] == "sql":
+                if subcmd[0] == "stats":
+                    stats_payload = parsed
+                elif subcmd[0] == "sql":
                     self.assertEqual(parsed, [{"n": 4}])
                 elif subcmd[0] == "attachments":
                     self.assertEqual(len(parsed), 1)
@@ -618,6 +674,12 @@ class TestImsgDBIntegration(unittest.TestCase):
                 elif subcmd[0] == "search":
                     self.assertEqual(len(parsed), 1)
                     self.assertEqual(parsed[0]["guid"], "msg-101")
+            self.assertEqual(stats_payload["counts"]["messages"], 4)
+            self.assertEqual(stats_payload["last_sync"]["mode"], "full")
+            self.assertIsNotNone(stats_payload["last_sync"]["at_iso"])
+            self.assertEqual(stats_payload["last_sync"]["total_syncs"], 1)
+            self.assertEqual(stats_payload["fts"]["rows"], 4)
+            self.assertTrue(stats_payload["fts"]["up_to_date"])
 
             # Read-only enforcement on `sql`
             bad_sql = subprocess.run(
@@ -878,6 +940,149 @@ class TestImsgDBQueryOptimizations(unittest.TestCase):
         with self.assertRaises(ValueError):
             imsgdb.query_search(self.conn, "   ", chat="no-such-chat")
         self.assertEqual(imsgdb.query_search(self.conn, "search tie", chat="no-such-chat"), [])
+
+    def test_open_db_realigns_legacy_fts_rowids(self):
+        path = os.path.join(self.tmp.name, "test.sqlite3")
+        self.conn.execute("DELETE FROM sync_state WHERE key = 'fts_rowid_aligned'")
+        self.conn.execute("DELETE FROM messages_fts")
+        self.conn.execute(
+            "INSERT INTO messages_fts(rowid, guid, chat_guid, sender_name, chat_name, subject, body) "
+            "SELECT rowid + 100, guid, COALESCE(chat_guid, ''), '', '', "
+            "COALESCE(subject, ''), COALESCE(effective_text, '') FROM messages"
+        )
+        self.conn.commit()
+
+        conn = imsgdb.open_db(path)
+        try:
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) FROM messages m JOIN messages_fts f "
+                    "ON f.rowid = m.rowid AND f.guid = m.guid"
+                ).fetchone()[0],
+                8,
+            )
+            self.assertEqual(
+                conn.execute(
+                    "SELECT value FROM sync_state WHERE key = 'fts_rowid_aligned'"
+                ).fetchone()[0],
+                "1",
+            )
+            self.assertEqual(
+                [h["guid"] for h in imsgdb.query_search(conn, "search tie", limit=10)],
+                ["t4", "t2", "t3", "t1", "t5"],
+            )
+        finally:
+            conn.close()
+
+    def test_rebuild_fts_aligns_rowids_and_preserves_search_results(self):
+        # CTE must stay compatible with SQLite < 3.35 (no AS MATERIALIZED).
+        self.assertNotIn("MATERIALIZED", imsgdb._FTS_REBUILD_SQL.upper())
+        before = imsgdb.query_search(self.conn, "search tie", limit=10)
+        self.assertEqual(len(before), 5)
+        n = imsgdb.rebuild_fts(self.conn)
+        self.assertEqual(n, 8)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM messages m JOIN messages_fts f "
+                "ON f.rowid = m.rowid AND f.guid = m.guid"
+            ).fetchone()[0],
+            8,
+        )
+        after = imsgdb.query_search(self.conn, "search tie", limit=10)
+        self.assertEqual(
+            [(r["guid"], r["snippet"], r["sender_name"], r["chat_name"]) for r in before],
+            [(r["guid"], r["snippet"], r["sender_name"], r["chat_name"]) for r in after],
+        )
+        row = self.conn.execute(
+            "SELECT f.sender_name, f.chat_name, f.body FROM messages_fts f "
+            "JOIN messages m ON m.rowid = f.rowid WHERE m.guid = 'm1'"
+        ).fetchone()
+        self.assertEqual(row["sender_name"], "Alice Example")
+        self.assertEqual(row["chat_name"], "Chat A")
+        self.assertEqual(row["body"], "weekly report")
+
+    def test_upsert_messages_batches_fts_handles_and_chat_last_message(self):
+        base = 1797768000000
+        msgs = [
+            {
+                "guid": "u1",
+                "text": "alpha-token first",
+                "handle": {"address": "+15551112222", "service": "iMessage"},
+                "chats": [{"guid": "chat-a"}],
+                "dateCreated": base + 9000,
+                "isFromMe": False,
+            },
+            {
+                "guid": "u2",
+                "text": "beta-token second",
+                "handle": {"address": "+15551112222", "service": "iMessage"},
+                "chats": [{"guid": "chat-a"}],
+                "dateCreated": base + 10000,
+                "isFromMe": False,
+            },
+        ]
+        res = imsgdb.upsert_messages(self.conn, msgs)
+        self.conn.commit()
+        self.assertEqual(res["messages"], 2)
+        self.assertEqual([h["guid"] for h in imsgdb.query_search(self.conn, "alpha-token")], ["u1"])
+        self.assertEqual([h["guid"] for h in imsgdb.query_search(self.conn, "beta-token")], ["u2"])
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM handles WHERE handle_key = 'iMessage:+15551112222'"
+            ).fetchone()[0],
+            1,
+        )
+        chat = self.conn.execute("SELECT last_message_guid FROM chats WHERE guid = 'chat-a'").fetchone()
+        self.assertEqual(chat["last_message_guid"], "u2")
+
+        # Re-upserting an edited message replaces its FTS row without duplicates
+        imsgdb.upsert_messages(self.conn, [dict(msgs[0], text="gamma-token edited")])
+        self.conn.commit()
+        self.assertEqual(imsgdb.query_search(self.conn, "alpha-token"), [])
+        self.assertEqual([h["guid"] for h in imsgdb.query_search(self.conn, "gamma-token")], ["u1"])
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM messages_fts").fetchone()[0], 10)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM messages m JOIN messages_fts f "
+                "ON f.rowid = m.rowid AND f.guid = m.guid"
+            ).fetchone()[0],
+            10,
+        )
+
+    def test_upsert_messages_handles_duplicate_guid_in_batch(self):
+        base = 1797768000000
+        msgs = [
+            {
+                "guid": "dup1",
+                "text": "first duplicate",
+                "handle": {"address": "+15551112222", "service": "iMessage"},
+                "chats": [{"guid": "chat-a"}],
+                "dateCreated": base + 20000,
+                "isFromMe": False,
+            },
+            {
+                "guid": "dup1",
+                "text": "second duplicate",
+                "handle": {"address": "+15551112222", "service": "iMessage"},
+                "chats": [{"guid": "chat-a"}],
+                "dateCreated": base + 21000,
+                "isFromMe": False,
+            },
+        ]
+        res = imsgdb.upsert_messages(self.conn, msgs)
+        self.conn.commit()
+        self.assertEqual(res["messages"], 2)
+        self.assertEqual(imsgdb.query_search(self.conn, "first duplicate"), [])
+        hits = imsgdb.query_search(self.conn, "second duplicate")
+        self.assertEqual([h["guid"] for h in hits], ["dup1"])
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM messages_fts").fetchone()[0], 9)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM messages m JOIN messages_fts f "
+                "ON f.rowid = m.rowid AND f.guid = m.guid"
+            ).fetchone()[0],
+            9,
+        )
 
 
 if __name__ == "__main__":
