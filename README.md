@@ -137,7 +137,7 @@ Full test logs and run-by-run timings live in [REPORT.md](REPORT.md).
            Tailscale / LAN / 127.0.0.1 :1234   (no Cloudflare or ngrok tunnels)
                      |
   +------------------v-------------------------------------------------------+
-  | systemd unit: imessage-box.service                                       |
+  | systemd unit: imessage-box.service (--lean; 4 GB default: 4.5G/5G/170%)  |
   | MemoryHigh=3.5G | MemoryMax=4G | CPUQuota=150% | Nice=10 | OOMScore=200  |
   |                                                                          |
   |  +--------------------------------------------------------------------+  |
