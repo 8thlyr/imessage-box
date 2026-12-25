@@ -260,16 +260,17 @@ is shell code and subsequent commands will load it.
 
 ```sh
 ./backup.sh restore /mnt/backup/box.tar.age -i "$HOME/box-key.txt"
-# Review box.conf, especially STATE_DIR, BIND_ADDR and SERVER_URL, before continuing.
+# Review box.conf, especially BIND_ADDR and SERVER_URL, before continuing.
 ./vm.sh apply-config
 sudo systemctl enable --now imessage-box.service
 ```
 
 Restore requires an empty or missing state directory (an interrupted restore can be
 retried; stale staging files are cleaned automatically). Pass `--skip-config` to keep an
-existing destination config. A `STATE_DIR` set in `box.conf` takes precedence over a
-value exported in the shell. To restore elsewhere, point `BOX_CONF` at a fresh config path
-and set `STATE_DIR` explicitly. For a manual VM, use `./vm.sh start` instead of the last
+existing destination config. Restore updates any mismatched `STATE_DIR` in the restored
+`box.conf` to match the restore destination (or clears it when restoring to the default
+`./state`). To restore elsewhere, point `BOX_CONF` at a fresh config path and set
+`STATE_DIR` explicitly. For a manual VM, use `./vm.sh start` instead of the last
 two commands. Check `./status.sh` and verify sign-in before retiring the original disk.
 
 ### Update the host and BlueBubbles
