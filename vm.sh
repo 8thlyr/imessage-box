@@ -14,6 +14,18 @@
 set -euo pipefail
 . "$(dirname "$0")/lib/common.sh"
 
+usage() { sed -n '2,13s/^# \{0,1\}//p' "$0"; }
+die_usage() { printf '%s %sERROR:%s %s\n' "$(date '+%H:%M:%S')" "$C_R" "$C_0" "$*" >&2; exit 2; }
+
+require_no_args() {
+  local sub="$1"; shift
+  if (( $# == 1 )) && [[ "$1" == -h || "$1" == --help ]]; then
+    usage
+    exit 0
+  fi
+  (( $# == 0 )) || die_usage "unexpected argument for $sub: $1 (usage: ./vm.sh $sub)"
+}
+
 vnc_at_start() { [[ "$1" != run || "$VNC_MODE" == always ]]; }
 
 qemu_args() {
@@ -116,6 +128,7 @@ lock_maintenance() {
 }
 
 cmd_start() {
+  require_no_args start "$@"
   local mode="${BOOT_MODE:-}" pid
   [[ -n "$mode" ]] || mode="$(cat "$VMD/boot-mode" 2>/dev/null || echo run)"
   if pid="$(vm_pid)"; then log "$VM_NAME already running (pid $pid)"; return 0; fi
@@ -152,7 +165,16 @@ cmd_start() {
 }
 
 cmd_stop() {
-  local t="${1:-150}" pid i
+  local t=150 pid i
+  if (( $# == 1 )) && [[ "$1" == -h || "$1" == --help ]]; then
+    usage
+    exit 0
+  fi
+  (( $# <= 1 )) || die_usage "unexpected argument for stop: $2 (usage: ./vm.sh stop [SECONDS])"
+  if (( $# == 1 )); then
+    [[ "$1" =~ ^(0|[1-9][0-9]{0,8})$ ]] || die_usage "invalid timeout for stop: $1 (expected non-negative integer seconds; usage: ./vm.sh stop [SECONDS])"
+    t="$1"
+  fi
   pid="$(vm_pid)" || { log "$VM_NAME is not running"; return 0; }
   if timeout 15 "${GSSH[@]}" true >/dev/null 2>&1; then
     timeout 20 "${GSSH[@]}" "sudo -n /sbin/shutdown -h now" >/dev/null 2>&1 || true
@@ -173,8 +195,44 @@ cmd_stop() {
   return 0
 }
 
+cmd_restart() {
+  require_no_args restart "$@"
+  lock_operation
+  if systemctl is-enabled --quiet "$VM_NAME.service" 2>/dev/null; then
+    sudo systemctl restart "$VM_NAME.service"
+  else
+    cmd_stop
+    cmd_start
+  fi
+}
+
+cmd_shot() {
+  local name
+  if (( $# == 1 )) && [[ "$1" == -h || "$1" == --help ]]; then
+    usage
+    exit 0
+  fi
+  (( $# <= 1 )) || die_usage "unexpected argument for shot: $2 (usage: ./vm.sh shot [NAME])"
+  if (( $# == 1 )); then
+    [[ -n "$1" && "$1" != -* && "$1" != */* && "$1" != "." && "$1" != ".." ]] || \
+      die_usage "invalid screenshot name: $1 (usage: ./vm.sh shot [NAME])"
+    name="$1"
+  else
+    name="$(date +%H%M%S)"
+  fi
+  umask 077
+  mkdir -p "$SHOTS"
+  boxctl shot "$QMP_TOOL" "$SHOTS/$name.png"
+}
+
 cmd_vnc() {
-  local sub="${1:-status}" st
+  local sub="status" st
+  if (( $# == 1 )) && [[ "$1" == -h || "$1" == --help ]]; then
+    usage
+    exit 0
+  fi
+  (( $# <= 1 )) || die_usage "unexpected argument for vnc: $2 (usage: ./vm.sh vnc [on|off|status])"
+  if (( $# == 1 )); then sub="$1"; fi
   case "$sub" in
     on)
       vm_running || die "$VM_NAME is not running"
@@ -209,7 +267,7 @@ cmd_vnc() {
         echo "VNC: $BIND_ADDR:$VNC_PORT (VM not running)  password file: $SECRETS/vnc-password"
       fi
       ;;
-    *) die "usage: ./vm.sh vnc [on|off|status]" ;;
+    *) die_usage "usage: ./vm.sh vnc [on|off|status]" ;;
   esac
 }
 
@@ -236,6 +294,7 @@ _compact_cleanup() {
 }
 
 cmd_compact() {
+  require_no_args compact "$@"
   [[ -f "$VMD/disk.qcow2" ]] || die "no disk image at $VMD/disk.qcow2"
   lock_maintenance
   local before after backing free_gb need_gb
@@ -284,6 +343,7 @@ cmd_compact() {
 }
 
 cmd_reset() {
+  require_no_args reset "$@"
   [[ -f "$VMD/base.qcow2" ]] || die "no clean base image (SNAPSHOT=0 or install not finished)"
   lock_maintenance
   [[ -s "$VMD/OVMF_VARS.base.fd" ]] || die "missing base NVRAM; refusing to replace the disk"
@@ -303,9 +363,25 @@ cmd_reset() {
 }
 
 cmd_apply_config() {
-  refuse_root "./vm.sh apply-config"
   local dry=0 sudo_cmd=sudo unit="/etc/systemd/system/$VM_NAME.service" body cur_unit=""
-  [[ "${1:-}" == --dry-run ]] && dry=1
+  case "${1:-}" in
+    "")
+      (( $# == 0 )) || die_usage "unexpected argument for apply-config: $1 (usage: ./vm.sh apply-config [--dry-run])"
+      ;;
+    -h|--help)
+      (( $# == 1 )) || die_usage "unexpected argument for apply-config: $2 (usage: ./vm.sh apply-config [--dry-run])"
+      usage
+      exit 0
+      ;;
+    --dry-run)
+      (( $# == 1 )) || die_usage "unexpected argument for apply-config: $2 (usage: ./vm.sh apply-config [--dry-run])"
+      dry=1
+      ;;
+    *)
+      die_usage "unknown option for apply-config: $1 (usage: ./vm.sh apply-config [--dry-run])"
+      ;;
+  esac
+  refuse_root "./vm.sh apply-config"
   [[ $EUID -eq 0 ]] && sudo_cmd=""
   body="$(render_systemd_unit)"
   if (( dry )); then
@@ -331,31 +407,53 @@ cmd_apply_config() {
   fi
 }
 
+private_api_state() {
+  local info
+  info="$(bb_api server/info 2>/dev/null || true)"
+  [[ -n "$info" ]] || { echo unreachable; return 0; }
+  python3 - "$info" <<'EOF'
+import json, sys
+try:
+    payload = json.loads(sys.argv[1])
+except json.JSONDecodeError:
+    print("unreachable")
+    sys.exit(0)
+d = payload.get("data") if isinstance(payload, dict) else None
+if not isinstance(d, dict):
+    print("unreachable")
+    sys.exit(0)
+if d.get("private_api"):
+    print("on_connected" if d.get("helper_connected") else "on_disconnected")
+else:
+    print("off")
+EOF
+}
+
 cmd_private_api() {
-  local sub="${1:-status}" info
+  local sub="status" i state
+  if (( $# == 1 )) && [[ "$1" == -h || "$1" == --help ]]; then
+    usage
+    exit 0
+  fi
+  (( $# <= 1 )) || die_usage "unexpected argument for private-api: $2 (usage: ./vm.sh private-api [on|off|status])"
+  if (( $# == 1 )); then sub="$1"; fi
+  case "$sub" in
+    status|on|off) ;;
+    *) die_usage "usage: ./vm.sh private-api [on|off|status]" ;;
+  esac
   vm_running || die "$VM_NAME is not running"
   bb_api ping 2>/dev/null | grep -q pong || die "BlueBubbles is not answering on $(local_addr):$BB_PORT"
   case "$sub" in
     status)
-      info="$(bb_api server/info 2>/dev/null || true)"
-      python3 - "$info" <<'EOF'
-import json, sys
-raw = sys.argv[1]
-try:
-    payload = json.loads(raw) if raw.strip() else None
-except json.JSONDecodeError:
-    payload = None
-d = payload.get("data") if isinstance(payload, dict) else None
-if not isinstance(d, dict):
-    print("Private API: unknown (server/info unavailable)")
-    sys.exit(1)
-papi = bool(d.get("private_api"))
-helper = bool(d.get("helper_connected"))
-if papi:
-    print("Private API: on (helper %s)" % ("connected" if helper else "disconnected"))
-else:
-    print("Private API: off (enable with: ./vm.sh private-api on)")
-EOF
+      case "$(private_api_state)" in
+        on_connected)    echo "Private API: on (helper connected)" ;;
+        on_disconnected) echo "Private API: on (helper disconnected)" ;;
+        off)             echo "Private API: off (enable with: ./vm.sh private-api on)" ;;
+        *)
+          echo "Private API: unknown (server/info unavailable)"
+          return 1
+          ;;
+      esac
       ;;
     on)
       guest_ssh 'csrutil status 2>/dev/null | grep -q disabled' || die "SIP is enabled in the guest; Private API requires SIP=off"
@@ -363,7 +461,8 @@ EOF
       log "disabling macOS library validation inside the guest"
       { cat "$SECRETS/mac-user-password"; echo; } | guest_ssh 'sudo -S -p "" defaults write /Library/Preferences/com.apple.security.libraryvalidation.plist DisableLibraryValidation -bool true' >/dev/null
       log "enabling BlueBubbles Private API (process-dylib) and restarting BlueBubbles"
-      guest_ssh bash -s <<'EOF'
+      if ! guest_ssh bash -s <<'EOF'
+set -euo pipefail
 DB="$HOME/Library/Application Support/bluebubbles-server/config.db"
 osascript -e 'quit app "BlueBubbles"' >/dev/null 2>&1 || true
 sleep 3
@@ -372,32 +471,34 @@ sleep 2
 sqlite3 "$DB" "update config set value='1' where name='enable_private_api'; update config set value='process-dylib' where name='private_api_mode';"
 open -g -a /Applications/BlueBubbles.app
 EOF
-      local i ok_h=0
+      then
+        die "failed to enable Private API in the guest; run ./doctor.sh or inspect BlueBubbles over ./vm.sh ssh"
+      fi
+      state="unreachable"
       for ((i = 0; i < 15; i++)); do
         sleep 2
-        info="$(bb_api server/info 2>/dev/null || true)"
-        if [[ -n "$info" ]] && python3 - "$info" <<'EOF' 2>/dev/null
-import json, sys
-try:
-    payload = json.loads(sys.argv[1])
-except json.JSONDecodeError:
-    sys.exit(1)
-d = payload.get("data") if isinstance(payload, dict) else None
-sys.exit(0 if isinstance(d, dict) and d.get("private_api") and d.get("helper_connected") else 1)
-EOF
-        then
-          ok_h=1; break
-        fi
+        state="$(private_api_state)"
+        if [[ "$state" == on_connected ]]; then break; fi
       done
-      if (( ok_h )); then
-        ok "Private API enabled and helper connected"
-      else
-        warn "Private API enabled in config, but helper did not report connected yet (check ./status.sh in a moment)"
-      fi
+      case "$state" in
+        on_connected)
+          ok "Private API enabled and helper connected"
+          ;;
+        on_disconnected)
+          die "Private API is enabled in config, but the helper did not connect; run ./doctor.sh or ./status.sh, or disable it with ./vm.sh private-api off"
+          ;;
+        off)
+          die "BlueBubbles restarted with Private API still off; run ./doctor.sh or inspect BlueBubbles over ./vm.sh ssh"
+          ;;
+        *)
+          die "BlueBubbles is not answering on $(local_addr):$BB_PORT after enabling Private API; run ./doctor.sh, inspect BlueBubbles over ./vm.sh ssh, or restart the VM (./vm.sh restart)"
+          ;;
+      esac
       ;;
     off)
       log "disabling BlueBubbles Private API and restarting BlueBubbles"
-      guest_ssh bash -s <<'EOF'
+      if ! guest_ssh bash -s <<'EOF'
+set -euo pipefail
 DB="$HOME/Library/Application Support/bluebubbles-server/config.db"
 osascript -e 'quit app "BlueBubbles"' >/dev/null 2>&1 || true
 sleep 3
@@ -406,26 +507,50 @@ sleep 2
 sqlite3 "$DB" "update config set value='0' where name='enable_private_api';"
 open -g -a /Applications/BlueBubbles.app
 EOF
-      for _ in $(seq 1 15); do bb_api ping 2>/dev/null | grep -q pong && break; sleep 2; done
-      ok "Private API disabled"
+      then
+        die "failed to disable Private API in the guest; run ./doctor.sh or inspect BlueBubbles over ./vm.sh ssh"
+      fi
+      state="unreachable"
+      for ((i = 0; i < 15; i++)); do
+        sleep 2
+        if bb_api ping 2>/dev/null | grep -q pong; then
+          state="$(private_api_state)"
+          if [[ "$state" == off ]]; then break; fi
+        else
+          state="unreachable"
+        fi
+      done
+      case "$state" in
+        off)
+          ok "Private API disabled"
+          ;;
+        on_connected|on_disconnected)
+          die "BlueBubbles restarted with Private API still on; run ./doctor.sh or inspect BlueBubbles over ./vm.sh ssh"
+          ;;
+        *)
+          die "BlueBubbles did not come back on $(local_addr):$BB_PORT after disabling Private API; run ./doctor.sh, inspect BlueBubbles over ./vm.sh ssh, or restart the VM (./vm.sh restart)"
+          ;;
+      esac
       ;;
-    *) die "usage: ./vm.sh private-api [on|off|status]" ;;
   esac
 }
 
 case "${1:-}" in
-  start) cmd_start ;;
-  stop) cmd_stop "${2:-150}" ;;
-  restart)
-    lock_operation
-    if systemctl is-enabled --quiet "$VM_NAME.service" 2>/dev/null; then sudo systemctl restart "$VM_NAME.service"
-    else cmd_stop; cmd_start; fi ;;
+  -h|--help)
+    (( $# == 1 )) || die_usage "unexpected argument: $2"
+    usage
+    exit 0
+    ;;
+  start) shift; cmd_start "$@" ;;
+  stop) shift; cmd_stop "$@" ;;
+  restart) shift; cmd_restart "$@" ;;
   ssh) shift; guest_ssh "$@" ;;
-  shot) umask 077; mkdir -p "$SHOTS"; boxctl shot "$QMP_TOOL" "$SHOTS/${2:-$(date +%H%M%S)}.png" ;;
-  vnc) cmd_vnc "${2:-status}" ;;
-  private-api) cmd_private_api "${2:-status}" ;;
-  apply-config) cmd_apply_config "${2:-}" ;;
-  compact) cmd_compact ;;
-  reset) cmd_reset ;;
-  *) sed -n '2,13p' "$0"; exit 2 ;;
+  shot) shift; cmd_shot "$@" ;;
+  vnc) shift; cmd_vnc "$@" ;;
+  private-api) shift; cmd_private_api "$@" ;;
+  apply-config) shift; cmd_apply_config "$@" ;;
+  compact) shift; cmd_compact "$@" ;;
+  reset) shift; cmd_reset "$@" ;;
+  "") usage >&2; exit 2 ;;
+  *) die_usage "unknown command: $1 (see --help)" ;;
 esac
