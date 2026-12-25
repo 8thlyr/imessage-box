@@ -2,6 +2,7 @@
 """Offline unit and mock-server integration tests for lib/imsgdb.py and db.sh (stdlib only)."""
 import contextlib
 from contextlib import closing
+import http.client
 import http.server
 import io
 import json
@@ -617,6 +618,65 @@ class TestImsgDBIntegration(unittest.TestCase):
             )
             self.assertNotEqual(bad_sql.returncode, 0)
 
+            # Uncommenting DB_PATH=$STATE_DIR/db/imessage.sqlite3 resolves inside STATE_DIR
+            rel_conf = os.path.join(self.dir, "uncommented.conf")
+            with open(rel_conf, "w", encoding="utf-8") as f:
+                f.write(
+                    f"BIND_ADDR=127.0.0.1\nBB_PORT={srv.port}\n"
+                    "DB_PATH=$STATE_DIR/db/imessage.sqlite3\n"
+                )
+            env_rel = {k: v for k, v in os.environ.items() if k not in ("DB_PATH", "DB_HTTP_HOST", "DB_HTTP_PORT")}
+            env_rel["BOX_CONF"] = rel_conf
+            env_rel["STATE_DIR"] = self.state_dir
+            rel_stats = subprocess.run([db_sh, "stats", "--json"], env=env_rel, capture_output=True, text=True)
+            self.assertEqual(rel_stats.returncode, 0, rel_stats.stderr)
+            self.assertEqual(
+                os.path.realpath(json.loads(rel_stats.stdout)["db_path"]),
+                os.path.realpath(self.db_path),
+            )
+            env_unset = {
+                k: v for k, v in os.environ.items()
+                if k not in ("STATE_DIR", "DB_PATH", "DB_HTTP_HOST", "DB_HTTP_PORT")
+            }
+            env_unset["BOX_CONF"] = rel_conf
+            resolved_db = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", '. "$1/lib/common.sh"; printf "%s" "$DB_PATH"', "_", REPO],
+                env=env_unset,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(resolved_db.returncode, 0, resolved_db.stderr)
+            self.assertEqual(resolved_db.stdout, os.path.join(REPO, "state", "db", "imessage.sqlite3"))
+
+            # render-systemd quotes BOX_CONF and db.sh paths containing spaces and %
+            weird_conf = os.path.join(self.dir, "my 50%n box.conf")
+            with open(weird_conf, "w", encoding="utf-8") as f:
+                f.write("DB_HTTP_HOST=127.0.0.1\nDB_HTTP_PORT=41235\n")
+            rendered = subprocess.run(
+                [db_sh, "render-systemd", "--with-http"],
+                env={**env_rel, "BOX_CONF": weird_conf},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(rendered.returncode, 0, rendered.stderr)
+            expected_env = f'Environment="BOX_CONF={weird_conf.replace("%", "%%")}"'
+            self.assertEqual(rendered.stdout.count(expected_env), 2)
+            self.assertIn(f'ExecStart="{db_sh.replace("%", "%%")}" sync', rendered.stdout)
+            self.assertIn(f'ExecStart="{db_sh.replace("%", "%%")}" serve --host "127.0.0.1" --port "41235"', rendered.stdout)
+
+            # ./db.sh serve honors DB_HTTP_HOST from box.conf and refuses non-loopback hosts
+            bad_host_conf = os.path.join(self.dir, "bad-host.conf")
+            with open(bad_host_conf, "w", encoding="utf-8") as f:
+                f.write("DB_HTTP_HOST=0.0.0.0\nDB_HTTP_PORT=41236\n")
+            refused = subprocess.run(
+                [db_sh, "serve"],
+                env={**env_rel, "BOX_CONF": bad_host_conf},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("loopback", refused.stderr.lower())
+
     def test_readonly_http_api(self):
         state = make_fixture_state()
         with MockBlueBubblesServer(state) as mock_bb:
@@ -669,9 +729,48 @@ class TestImsgDBIntegration(unittest.TestCase):
                 urllib.request.urlopen(req, timeout=5)
             self.assertEqual(ctx.exception.code, 405)
             ctx.exception.close()
+
+            # Loopback Host headers accepted; spoofed / wrong-port Host headers rejected (403)
+            def raw_get(path, host_header):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.putrequest("GET", path, skip_host=True)
+                    if host_header is not None:
+                        conn.putheader("Host", host_header)
+                    conn.endheaders()
+                    resp = conn.getresponse()
+                    return resp.status, resp.read().decode("utf-8", errors="replace")
+                finally:
+                    conn.close()
+
+            for ok_host in (f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"):
+                code, _ = raw_get("/health", ok_host)
+                self.assertEqual(code, 200, ok_host)
+
+            for bad_host in (
+                None,
+                f"attacker.example:{port}",
+                f"127.0.0.1.attacker.example:{port}",
+                "evil.example",
+                f"127.0.0.1:{port + 1}",
+            ):
+                for ep in ("/health", "/api/stats", "/api/messages"):
+                    code, body = raw_get(ep, bad_host)
+                    self.assertEqual(code, 403, (bad_host, ep))
+                    self.assertNotIn("foo-bar deploy", body)
         finally:
             api.shutdown()
             api.server_close()
+
+        # Non-loopback bind hosts are refused both directly and via CLI
+        for bad_bind in ("", "0.0.0.0", "::", "192.0.2.1", "attacker.example"):
+            with self.assertRaises(ValueError):
+                imsgdb.ThreadingHTTPServer((bad_bind, 0), imsgdb.make_http_handler(self.db_path))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = imsgdb.main(["--db", self.db_path, "serve", "--host", "0.0.0.0", "--port", "0"])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("loopback", err.getvalue().lower())
 
 
 class TestImsgDBQueryOptimizations(unittest.TestCase):
