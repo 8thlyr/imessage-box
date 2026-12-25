@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Behavioral tests for doctor.sh using isolated stub CLI fixtures."""
-import json, os, subprocess, tempfile, unittest
+import json, os, shutil, subprocess, tempfile, unittest
 from pathlib import Path
 
 DOCTOR = str(Path(__file__).resolve().parent.parent / "doctor.sh")
@@ -35,7 +35,7 @@ def fixture(tmp, st_json, free_gb=8, ssh_rc=0, ss_body=None, ip_ok=True, devs='"
         ("df", f'printf "FS 1K Used Avail Cap Mnt\\n/dev/x 10 5 {free_gb * 1048576} 50%% /\\n"\n'),
         ("ip", 'echo "1: lo inet 127.0.0.1/8"\n' if ip_ok else "exit 0\n"),
         ("ss", ss_body or 'printf "LISTEN 0 1 127.0.0.1:1234 0.0.0.0:* users:((\\"q\\",pid=4242,fd=1))\\nLISTEN 0 1 127.0.0.1:2222 0.0.0.0:* users:((\\"q\\",pid=4242,fd=2))\\n"\n'),
-        ("ssh", f'printf "%s\\n" "$@" > "{root}/ssh.argv"\nexit {ssh_rc}\n'),
+        ("ssh", f'printf "%s\\n" "$@" > "{root}/ssh.argv"\nif [ {ssh_rc} -eq 0 ]; then printf "GUEST_PROBE=1\\nGUEST_DISK=83886080 20971520 62914560\\nGUEST_AGENT=bluebubbles:ok\\nGUEST_AGENT=keepalive:ok\\nGUEST_KEEPALIVE=ok\\n"; fi\nexit {ssh_rc}\n'),
     ):
         write_exe(b / name, body)
     return {
@@ -117,6 +117,111 @@ class TestDoctor(unittest.TestCase):
             for sec in ("BEARER_TOK_1", "API_KEY_2", "PW_3", "BASIC_4", "SSH_5", "HDR_6",
                         "OSC_TITLE_7", "\x1b", "\x07"):
                 self.assertNotIn(sec, r.stdout + r.stderr)
+
+    def test_guest_health_config_limits_and_private_api_sip_on(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env, state, _ = fixture(tmp, status_json(), free_gb=8)
+            for s in ("progress", "secrets", "vm"): (state / s).mkdir(parents=True)
+            for f in ("progress/firstboot", "progress/snapshot", "vm/disk.qcow2"): (state / f).write_text("", encoding="utf-8")
+            key = state / "secrets/guest_ssh_ed25519"; key.write_text("", encoding="utf-8"); os.chmod(key, 0o600)
+            (state / "secrets/bluebubbles-password").write_text("PW\n", encoding="utf-8")
+            ssh_bin = Path(tmp) / "bin/ssh"
+
+            # Missing/malformed agents and keepalive.sh must suggest working recovery actions, never ./install.sh.
+            write_exe(ssh_bin, 'printf "GUEST_PROBE=1\\nGUEST_DISK=102400 99328 3072\\nGUEST_AGENT=bluebubbles:malformed\\nGUEST_AGENT=keepalive:unloaded\\nGUEST_KEEPALIVE=missing\\n"\n')
+            r = subprocess.run([DOCTOR], env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn("[WARN] guest-disk", r.stdout)
+            self.assertIn("[WARN] guest-agents", r.stdout)
+            self.assertIn("[WARN] guest-keepalive", r.stdout)
+            self.assertNotIn("./install.sh", r.stdout)
+            self.assertNotIn("./vm.sh reset", r.stdout)
+            self.assertIn("./vm.sh ssh", r.stdout)
+
+            # With base.qcow2 present, ./vm.sh reset is offered; unloaded-only agents suggest ./vm.sh restart.
+            (state / "vm/base.qcow2").write_text("", encoding="utf-8")
+            r_base = subprocess.run([DOCTOR], env=env, capture_output=True, text=True)
+            self.assertEqual(r_base.returncode, 2, r_base.stdout + r_base.stderr)
+            self.assertIn("./vm.sh reset", r_base.stdout)
+            self.assertNotIn("./install.sh", r_base.stdout)
+
+            write_exe(ssh_bin, 'printf "GUEST_PROBE=1\\nGUEST_DISK=83886080 20971520 62914560\\nGUEST_AGENT=bluebubbles:unloaded\\nGUEST_AGENT=keepalive:ok\\nGUEST_KEEPALIVE=ok\\n"\n')
+            r_unloaded = subprocess.run([DOCTOR], env=env, capture_output=True, text=True)
+            self.assertEqual(r_unloaded.returncode, 2, r_unloaded.stdout + r_unloaded.stderr)
+            self.assertIn("[WARN] guest-agents", r_unloaded.stdout)
+            self.assertIn("./vm.sh restart", r_unloaded.stdout)
+            self.assertNotIn("recreate", r_unloaded.stdout)
+
+            # Capture the real SSH probe script and execute it under POSIX sh (and zsh when available)
+            # to guard against zsh-only regressions like `path=` clobbering PATH or SH_WORD_SPLIT.
+            probe_file = Path(tmp) / "probe.sh"
+            write_exe(ssh_bin, f'printf "%s" "${{@: -1}}" > "{probe_file}"\nprintf "GUEST_PROBE=1\\nGUEST_DISK=83886080 20971520 62914560\\nGUEST_AGENT=bluebubbles:ok\\nGUEST_AGENT=keepalive:ok\\nGUEST_KEEPALIVE=ok\\n"\n')
+            r_cap = subprocess.run([DOCTOR], env=env, capture_output=True, text=True)
+            self.assertEqual(r_cap.returncode, 0, r_cap.stdout + r_cap.stderr)
+            probe_src = probe_file.read_text(encoding="utf-8")
+            self.assertNotIn("path=", probe_src)
+            self.assertNotIn("set --", probe_src)
+            gbin, ghome = Path(tmp) / "gbin", Path(tmp) / "ghome"
+            gbin.mkdir(); (ghome / "Library/LaunchAgents").mkdir(parents=True)
+            for name in ("bluebubbles", "keepalive"):
+                (ghome / f"Library/LaunchAgents/local.imessagebox.{name}.plist").write_text("<plist/>", encoding="utf-8")
+            write_exe(gbin / "df", 'printf "Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/disk3s5 83886080 20971520 62914560 25%% /System/Volumes/Data\\n"\n')
+            write_exe(gbin / "id", 'printf "501\\n"\n')
+            write_exe(gbin / "plutil", '[ "$1" = "-lint" ] && [ -f "$2" ]\n')
+            write_exe(gbin / "launchctl", '[ "$1" = "print" ] && case "$2" in gui/501/local.imessagebox.*) exit 0 ;; *) exit 113 ;; esac\n')
+            shells = ["/bin/sh"]
+            zsh_bin = shutil.which("zsh")
+            if zsh_bin:
+                shells.append(zsh_bin)
+            for sh in shells:
+                p_probe = subprocess.run([sh, "-c", probe_src], env={"HOME": str(ghome), "PATH": f"{gbin}:/usr/bin:/bin"}, capture_output=True, text=True)
+                self.assertEqual(p_probe.returncode, 0, f"{sh}: {p_probe.stdout}{p_probe.stderr}")
+                self.assertIn("GUEST_PROBE=1", p_probe.stdout)
+                self.assertIn("GUEST_DISK=83886080 20971520 62914560", p_probe.stdout)
+                self.assertIn("GUEST_AGENT=bluebubbles:ok", p_probe.stdout)
+                self.assertIn("GUEST_AGENT=keepalive:ok", p_probe.stdout)
+
+            conf = Path(tmp) / "box.conf"
+            conf.write_text(f'STATE_DIR="{state}"\nSERVER_URL=ftp://bad.example\nCPU_QUOTA=200\nIO_WEIGHT=bogus\n', encoding="utf-8")
+            r_cfg = subprocess.run([DOCTOR], env={**env, "BOX_CONF": str(conf)}, capture_output=True, text=True)
+            self.assertEqual(r_cfg.returncode, 1, r_cfg.stdout + r_cfg.stderr)
+            self.assertIn("[FAIL] config", r_cfg.stdout)
+            self.assertIn("SERVER_URL", r_cfg.stdout)
+            self.assertIn("CPU_QUOTA", r_cfg.stdout)
+            self.assertIn("IO_WEIGHT", r_cfg.stdout)
+
+            p_sip = status_json(bluebubbles={"private_api": False, "helper_connected": False})
+            write_exe(Path(tmp) / "status.sh", f"printf '%s\\n' '{p_sip}'\n")
+            conf.write_text(f'STATE_DIR="{state}"\nSIP=on\nPRIVATE_API=1\n', encoding="utf-8")
+            r_sip = subprocess.run([DOCTOR], env={**env, "BOX_CONF": str(conf)}, capture_output=True, text=True)
+            self.assertEqual(r_sip.returncode, 2, r_sip.stdout + r_sip.stderr)
+            self.assertNotIn("[PASS] private-api", r_sip.stdout)
+            self.assertIn("[WARN] private-api", r_sip.stdout)
+
+        # Uninstalled box must still validate SERVER_URL and optional cgroup/unit limits in box.conf.
+        with tempfile.TemporaryDirectory() as tmp2:
+            p_uninst = status_json(vm={"running": False, "pid": None}, service={"active": False, "enabled": False},
+                                   bluebubbles={"installed": False, "reachable": False, "signed_in": None}, exit_code=1)
+            env2, state2, _ = fixture(tmp2, p_uninst)
+            write_exe(Path(tmp2) / "install.sh", 'echo "00:00:00 host looks fine"\nexit 0\n')
+            conf2 = Path(tmp2) / "box.conf"
+            conf2.write_text(
+                f'STATE_DIR="{state2}"\nSERVER_URL=ftp://bad.example\nMEM_HIGH_MB=4G\nCPU_QUOTA=200\nIO_WEIGHT=bogus\nOOM_SCORE_ADJUST=bogus\nNICE=99\n',
+                encoding="utf-8",
+            )
+            r_pre = subprocess.run([DOCTOR], env={**env2, "BOX_CONF": str(conf2)}, capture_output=True, text=True)
+            self.assertEqual(r_pre.returncode, 1, r_pre.stdout + r_pre.stderr)
+            self.assertIn("[FAIL] config", r_pre.stdout)
+            for k in ("SERVER_URL", "MEM_HIGH_MB", "CPU_QUOTA", "IO_WEIGHT", "OOM_SCORE_ADJUST", "NICE"):
+                self.assertIn(k, r_pre.stdout)
+            self.assertIn("before running ./install.sh", r_pre.stdout)
+
+            write_exe(Path(tmp2) / "install.sh", 'echo "00:00:00 WARN: PRIVATE_API=1 requires SIP=off; BlueBubbles Private API will stay disabled while SIP=on" >&2\nexit 0\n')
+            conf2.write_text(f'STATE_DIR="{state2}"\nSIP=on\nPRIVATE_API=1\n', encoding="utf-8")
+            r_pre_sip = subprocess.run([DOCTOR], env={**env2, "BOX_CONF": str(conf2)}, capture_output=True, text=True)
+            self.assertEqual(r_pre_sip.returncode, 1, r_pre_sip.stdout + r_pre_sip.stderr)
+            self.assertIn("[WARN] config", r_pre_sip.stdout)
+            self.assertIn("1 warnings", r_pre_sip.stdout)
 
 
 if __name__ == "__main__": unittest.main()

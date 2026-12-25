@@ -3,6 +3,7 @@
 
 BOX_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LIB="$BOX_DIR/lib"
+STATE_DIR="${STATE_DIR:-$BOX_DIR/state}"
 
 # Config: box.conf in the repo (or $BOX_CONF) overrides these defaults.
 BOX_CONF="${BOX_CONF:-$BOX_DIR/box.conf}"
@@ -200,10 +201,12 @@ systemd_quote_exec() {
 
 _as_root() { if [[ $EUID -eq 0 ]]; then "$@"; else sudo "$@"; fi; }
 
-# validate_unit_config: verify systemd unit/cgroup settings before rendering or installing a unit.
+# validate_unit_config: verify VM and systemd unit/cgroup settings before rendering or installing a unit.
 validate_unit_config() {
-  local bad=0
+  local bad=0 p pvar pval
   local vm_name_re='^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$'
+  local port_re='^[1-9][0-9]{0,4}$'
+  local vnc_port_re='^59[0-9]{2}$'
   local nice_re='^(0|-?[1-9][0-9]?)$'
   local oom_re='^(0|-?[1-9][0-9]{0,3})$'
   local pos_int_re='^[1-9][0-9]{0,8}$'
@@ -223,8 +226,32 @@ validate_unit_config() {
     warn "SERVER_URL cannot contain newlines"
     bad=1
   fi
-  if [[ "$BB_PORT$SSH_PORT$VNC_PORT$VNC_MODE$DISK_BUS" == *$'\n'* ]]; then
-    warn "VM config values cannot contain newlines"
+  if [[ "$VNC_PORT" == *$'\n'* || ! "$VNC_PORT" =~ $vnc_port_re ]]; then
+    warn "VNC_PORT must be 5900-5999 (got $VNC_PORT)"
+    bad=1
+  fi
+  for p in "BB_PORT:$BB_PORT" "SSH_PORT:$SSH_PORT"; do
+    pvar="${p%%:*}"
+    pval="${p#*:}"
+    if [[ "$pval" == *$'\n'* || ! "$pval" =~ $port_re ]] || (( pval > 65535 )); then
+      warn "$pvar must be 1-65535 (got $pval)"
+      bad=1
+    fi
+  done
+  if [[ "$CPUS" == *$'\n'* || ! "$CPUS" =~ $pos_int_re ]] || (( CPUS < 1 )); then
+    warn "CPUS must be >= 1 (got $CPUS)"
+    bad=1
+  fi
+  if [[ "$RAM_MB" == *$'\n'* || ! "$RAM_MB" =~ $pos_int_re ]] || (( RAM_MB < 2048 )); then
+    warn "RAM_MB must be >= 2048 (got $RAM_MB)"
+    bad=1
+  fi
+  if [[ "$DISK_BUS" != sata && "$DISK_BUS" != nvme ]]; then
+    warn "DISK_BUS must be sata or nvme (got $DISK_BUS)"
+    bad=1
+  fi
+  if [[ "$VNC_MODE" != ondemand && "$VNC_MODE" != always ]]; then
+    warn "VNC_MODE must be ondemand or always (got $VNC_MODE)"
     bad=1
   fi
   if [[ -n "$NICE" ]]; then
@@ -589,6 +616,9 @@ EOF
 
 # render_db_sync_service: print a oneshot systemd service that runs incremental DB sync.
 render_db_sync_service() {
+  local conf script
+  conf="$(abs_path "$BOX_CONF")"
+  script="$(systemd_quote_exec "$BOX_DIR/db.sh")"
   cat <<EOF
 [Unit]
 Description=imessage-box SQLite sync ($VM_NAME)
@@ -600,8 +630,8 @@ Type=oneshot
 User=$(id -un)
 Group=$(id -gn)
 UMask=0077
-Environment=BOX_CONF=$BOX_CONF
-ExecStart=$BOX_DIR/db.sh sync
+Environment=$(systemd_quote_env "BOX_CONF=$conf")
+ExecStart=$script sync
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=6
@@ -628,6 +658,11 @@ EOF
 
 # render_db_http_service: print a systemd service for the read-only local query HTTP API.
 render_db_http_service() {
+  local conf script host port
+  conf="$(abs_path "$BOX_CONF")"
+  script="$(systemd_quote_exec "$BOX_DIR/db.sh")"
+  host="$(systemd_quote_exec "$DB_HTTP_HOST")"
+  port="$(systemd_quote_exec "$DB_HTTP_PORT")"
   cat <<EOF
 [Unit]
 Description=imessage-box SQLite read-only HTTP API ($VM_NAME)
@@ -638,8 +673,8 @@ Type=simple
 User=$(id -un)
 Group=$(id -gn)
 UMask=0077
-Environment=BOX_CONF=$BOX_CONF
-ExecStart=$BOX_DIR/db.sh serve --host $DB_HTTP_HOST --port $DB_HTTP_PORT
+Environment=$(systemd_quote_env "BOX_CONF=$conf")
+ExecStart=$script serve --host $host --port $port
 Restart=on-failure
 RestartSec=10
 Nice=10
@@ -654,11 +689,35 @@ GSSH=(ssh -i "$SECRETS/guest_ssh_ed25519" -p "$SSH_PORT" -o IdentitiesOnly=yes
   -o ConnectTimeout=10 -o BatchMode=yes -o LogLevel=ERROR "$GUEST_USER@127.0.0.1")
 guest_ssh() { "${GSSH[@]}" "$@"; }
 
-# sync_guest_server_address [WAIT_S]: ensure BlueBubbles' guest config.db server_address
-# matches $(server_url) when the VM is running.
+# _bb_live_server_address: print BlueBubbles' reported server_address from /api/v1/server/info.
+# Returns 0 if server/info includes a string server_address, 2 if server/info succeeded without
+# server_address, or 1 if server/info was unreachable or invalid.
+_bb_live_server_address() {
+  local info
+  info="$(bb_api server/info 2>/dev/null || true)"
+  [[ -n "$info" ]] || return 1
+  python3 - "$info" <<'PY'
+import json, sys
+try:
+    payload = json.loads(sys.argv[1])
+except json.JSONDecodeError:
+    sys.exit(1)
+d = payload.get("data") if isinstance(payload, dict) else None
+if not isinstance(d, dict):
+    sys.exit(1)
+addr = d.get("server_address")
+if isinstance(addr, str):
+    print(addr)
+    sys.exit(0)
+sys.exit(2)
+PY
+}
+
+# sync_guest_server_address [WAIT_S]: wait for BlueBubbles to finish booting, ensure its
+# guest config.db server_address matches $(server_url), and verify the live server responds.
 sync_guest_server_address() {
   local wait_s="${1:-180}"
-  local url sq_url rc=0 i tries ssh_ready=0
+  local url sq_url rc=0 i tries ssh_tries ssh_ready=0 bb_up=0 live_rc=0 live_url="" force_restart=0
   url="$(server_url)"
   [[ "$url" != *$'\n'* ]] || die "SERVER_URL cannot contain newlines"
   vm_running || return 0
@@ -666,9 +725,38 @@ sync_guest_server_address() {
     warn "guest SSH key missing ($SECRETS/guest_ssh_ed25519); skipping BlueBubbles server_address sync"
     return 0
   fi
+  if [[ ! -r "$SECRETS/bluebubbles-password" ]]; then
+    warn "BlueBubbles password missing ($SECRETS/bluebubbles-password); cannot verify BlueBubbles"
+    return 1
+  fi
   tries=$(( (wait_s + 1) / 2 ))
   if (( tries < 1 )); then tries=1; fi
-  for ((i = 0; i < tries; i++)); do
+  # Wait for BlueBubbles to finish booting before touching config.db over SSH: macOS sshd
+  # starts before loginwindow finishes auto-login and launches the Aqua LaunchAgent.
+  if bb_api ping 2>/dev/null | grep -q pong; then
+    bb_up=1
+  else
+    log "waiting for the VM to boot and BlueBubbles to answer"
+    for ((i = 0; i < tries; i++)); do
+      sleep 2
+      vm_running || break
+      if bb_api ping 2>/dev/null | grep -q pong; then
+        bb_up=1
+        break
+      fi
+    done
+  fi
+  if (( ! bb_up )); then
+    warn "BlueBubbles is not answering on $(local_addr):$BB_PORT; could not update server_address to $url"
+    return 1
+  fi
+  live_rc=0
+  live_url="$(_bb_live_server_address)" || live_rc=$?
+  if (( live_rc == 0 )) && [[ "$live_url" != "$url" ]]; then
+    force_restart=1
+  fi
+  ssh_tries=$(( tries < 30 ? tries : 30 ))
+  for ((i = 0; i < ssh_tries; i++)); do
     if timeout 10 "${GSSH[@]}" true >/dev/null 2>&1; then
       ssh_ready=1
       break
@@ -681,22 +769,25 @@ sync_guest_server_address() {
     return 1
   fi
   sq_url="$(python3 -c 'import shlex, sys; print(shlex.quote(sys.argv[1]))' "$url")"
-  guest_ssh "bash -s -- $sq_url" <<'EOF' || rc=$?
+  guest_ssh "bash -s -- $sq_url $force_restart" <<'EOF' || rc=$?
 set -eu
 url="$1"
+force_restart="${2:-0}"
 DB="$HOME/Library/Application Support/bluebubbles-server/config.db"
 [ -f "$DB" ] || exit 2
 cur="$(sqlite3 -cmd ".timeout 5000" "$DB" "SELECT value FROM config WHERE name='server_address' LIMIT 1;")"
-if [ "$cur" = "$url" ]; then
+if [ "$cur" = "$url" ] && [ "$force_restart" != 1 ]; then
   exit 0
 fi
 osascript -e 'quit app "BlueBubbles"' >/dev/null 2>&1 || true
 sleep 2
 pkill -f BlueBubbles.app 2>/dev/null || true
 sleep 1
-esc="$(printf '%s' "$url" | sed "s/'/''/g")"
-sqlite3 -cmd ".timeout 5000" "$DB" "UPDATE config SET value='$esc' WHERE name='server_address'; INSERT INTO config (name, value) SELECT 'server_address', '$esc' WHERE NOT EXISTS (SELECT 1 FROM config WHERE name='server_address');"
-open -g -a /Applications/BlueBubbles.app >/dev/null 2>&1 || true
+if [ "$cur" != "$url" ]; then
+  esc="$(printf '%s' "$url" | sed "s/'/''/g")"
+  sqlite3 -cmd ".timeout 5000" "$DB" "UPDATE config SET value='$esc' WHERE name='server_address'; INSERT INTO config (name, value) SELECT 'server_address', '$esc' WHERE NOT EXISTS (SELECT 1 FROM config WHERE name='server_address');"
+fi
+open -g -a /Applications/BlueBubbles.app
 exit 10
 EOF
   case "$rc" in
@@ -708,14 +799,22 @@ EOF
       local bb_ready=0
       for ((i = 0; i < 30; i++)); do
         if bb_api ping 2>/dev/null | grep -q pong; then
-          bb_ready=1
-          break
+          live_rc=0
+          live_url="$(_bb_live_server_address)" || live_rc=$?
+          if (( live_rc == 2 )) || { (( live_rc == 0 )) && [[ "$live_url" == "$url" ]]; }; then
+            bb_ready=1
+            break
+          fi
         fi
         vm_running || break
         sleep 2
       done
       if (( ! bb_ready )); then
-        warn "updated BlueBubbles server_address to $url, but BlueBubbles is not answering on $(local_addr):$BB_PORT"
+        if (( live_rc == 0 )) && [[ "$live_url" != "$url" ]]; then
+          warn "BlueBubbles is still reporting server_address '${live_url:-<empty>}' instead of '$url'"
+        else
+          warn "updated BlueBubbles server_address to $url, but BlueBubbles is not answering on $(local_addr):$BB_PORT"
+        fi
         return 1
       fi
       ok "updated BlueBubbles server_address to $url"

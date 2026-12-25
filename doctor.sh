@@ -203,8 +203,47 @@ detect_lifecycle() {
 }
 
 # ------------------------------------------------------------------ config
+server_url_error() {
+  local u="$1" rest authority host port=""
+  if [[ "$u" == *[[:space:][:cntrl:]]* || "$u" == *\"* || "$u" == *"'"* ]]; then
+    echo "contains invalid characters"; return 0
+  fi
+  case "${u,,}" in
+    http://*|https://*) ;;
+    *) echo "must start with http:// or https://"; return 0 ;;
+  esac
+  if [[ "$u" == *"?"* || "$u" == *"#"* ]]; then
+    echo "must not include a query string or fragment"; return 0
+  fi
+  rest="${u#*://}"
+  authority="${rest%%[/?#]*}"
+  if [[ -z "$authority" ]]; then echo "is missing a hostname"; return 0; fi
+  if [[ "$authority" == *@* ]]; then echo "must not include embedded credentials"; return 0; fi
+  if [[ "$authority" =~ ^\[([0-9A-Fa-f:.%]+)\](:([0-9]*))?$ ]]; then
+    host="${BASH_REMATCH[1]}"
+    port="${BASH_REMATCH[3]:-}"
+  elif [[ "$authority" == \[* ]]; then
+    echo "has an invalid IPv6 host"; return 0
+  elif [[ "$authority" =~ ^([^:]+):([0-9]*)$ ]]; then
+    host="${BASH_REMATCH[1]}"
+    port="${BASH_REMATCH[2]}"
+  elif [[ "$authority" == *:* ]]; then
+    echo "has an invalid host or port"; return 0
+  else
+    host="$authority"
+  fi
+  if [[ -z "$host" ]]; then echo "is missing a hostname"; return 0; fi
+  if [[ "$authority" == *: && -z "$port" ]]; then echo "has an empty port"; return 0; fi
+  if [[ -n "$port" ]]; then
+    if [[ ! "$port" =~ ^[1-9][0-9]{0,4}$ ]] || (( port > 65535 )); then
+      echo "port must be between 1 and 65535"; return 0
+    fi
+  fi
+  return 1
+}
+
 check_config() {
-  local errs=()
+  local errs=() url_err=""
   is_uint "$VNC_PORT" && (( VNC_PORT >= 5900 && VNC_PORT <= 5999 )) || errs+=("VNC_PORT=$VNC_PORT (must be 5900-5999)")
   is_uint "$BB_PORT" && (( BB_PORT >= 1 && BB_PORT <= 65535 )) || errs+=("BB_PORT=$BB_PORT (must be 1-65535)")
   is_uint "$SSH_PORT" && (( SSH_PORT >= 1 && SSH_PORT <= 65535 )) || errs+=("SSH_PORT=$SSH_PORT (must be 1-65535)")
@@ -215,12 +254,51 @@ check_config() {
   [[ "$VNC_MODE" == ondemand || "$VNC_MODE" == always ]] || errs+=("VNC_MODE=$VNC_MODE (must be ondemand or always)")
   [[ "$SIP" == off || "$SIP" == on ]] || errs+=("SIP=$SIP (must be off or on)")
   [[ "$PRIVATE_API" == 0 || "$PRIVATE_API" == 1 ]] || errs+=("PRIVATE_API=$PRIVATE_API (must be 0 or 1)")
+  if [[ -n "$SERVER_URL" ]]; then
+    if url_err="$(server_url_error "$SERVER_URL")"; then
+      errs+=("SERVER_URL $url_err")
+    fi
+  fi
+  if [[ -n "$MEM_HIGH_MB" && ! "$MEM_HIGH_MB" =~ ^[1-9][0-9]*$ ]]; then
+    errs+=("MEM_HIGH_MB=$MEM_HIGH_MB (must be a positive integer in MB)")
+  fi
+  if [[ -n "$MEM_MAX_MB" && ! "$MEM_MAX_MB" =~ ^[1-9][0-9]*$ ]]; then
+    errs+=("MEM_MAX_MB=$MEM_MAX_MB (must be a positive integer in MB)")
+  fi
+  if [[ -n "$MEM_SWAP_MAX_MB" ]] && ! is_uint "$MEM_SWAP_MAX_MB"; then
+    errs+=("MEM_SWAP_MAX_MB=$MEM_SWAP_MAX_MB (must be a non-negative integer in MB)")
+  fi
+  if [[ -n "$CPU_QUOTA" && ! "$CPU_QUOTA" =~ ^[1-9][0-9]*%$ ]]; then
+    errs+=("CPU_QUOTA=$CPU_QUOTA (must be a positive percentage, e.g. 170%)")
+  fi
+  if [[ -n "$IO_WEIGHT" ]] && { [[ ! "$IO_WEIGHT" =~ ^[1-9][0-9]{0,4}$ ]] || (( IO_WEIGHT > 10000 )); }; then
+    errs+=("IO_WEIGHT=$IO_WEIGHT (must be an integer 1-10000)")
+  fi
+  if [[ -n "$OOM_SCORE_ADJUST" ]]; then
+    local oom="${OOM_SCORE_ADJUST#-}"
+    if [[ ! "$OOM_SCORE_ADJUST" =~ ^-?[0-9]{1,4}$ ]] || (( 10#$oom > 1000 )); then
+      errs+=("OOM_SCORE_ADJUST=$OOM_SCORE_ADJUST (must be an integer -1000..1000)")
+    fi
+  fi
+  if [[ -n "$NICE" ]]; then
+    local nice_abs="${NICE#-}"
+    if [[ ! "$NICE" =~ ^-?[0-9]{1,2}$ ]]; then
+      errs+=("NICE=$NICE (must be an integer -20..19)")
+    elif [[ "$NICE" == -* ]]; then
+      (( 10#$nice_abs > 20 )) && errs+=("NICE=$NICE (must be an integer -20..19)")
+    elif (( 10#$nice_abs > 19 )); then
+      errs+=("NICE=$NICE (must be an integer -20..19)")
+    fi
+  fi
   if (( ${#errs[@]} )); then
-    fail_c config "invalid configuration: ${errs[*]}" "fix box.conf and run ./vm.sh apply-config"
+    local cfg_remedy="fix box.conf and run ./vm.sh apply-config"
+    [[ "$INSTALL_STATE" == uninstalled ]] && cfg_remedy="fix box.conf before running ./install.sh"
+    fail_c config "invalid configuration: ${errs[*]}" "$cfg_remedy"
   fi
   if [[ "$PRIVATE_API" == 1 && "$SIP" == on ]]; then
-    warn_c config "PRIVATE_API=1 requires SIP=off; Private API cannot work while SIP=on" \
-      "set PRIVATE_API=0 in box.conf (or rebuild with SIP=off)"
+    local sip_remedy="set PRIVATE_API=0 in box.conf (or rebuild with SIP=off)"
+    [[ "$INSTALL_STATE" == uninstalled ]] && sip_remedy="set PRIVATE_API=0 or SIP=off in box.conf before running ./install.sh"
+    warn_c config "PRIVATE_API=1 requires SIP=off; Private API cannot work while SIP=on" "$sip_remedy"
   fi
 }
 
@@ -239,8 +317,9 @@ check_host_via_installer() {
       found_issue=1
       fail_c host "${clean#ERROR: }" "resolve the preflight error above, then re-run ./install.sh --check"
     elif [[ "$clean" == WARN:* ]]; then
+      [[ "$clean" == *"PRIVATE_API=1 requires SIP=off"* ]] && continue
       found_issue=1
-      if [[ "$clean" == *"PRIVATE_API=1 requires SIP=off"* || "$clean" == *"is untested"* ]]; then
+      if [[ "$clean" == *"is untested"* ]]; then
         warn_c host "${clean#WARN: }" "adjust box.conf if needed"
       else
         fail_c host "${clean#WARN: }" "resolve the preflight warning above, then re-run ./install.sh --check"
@@ -689,6 +768,85 @@ check_vm_and_service() {
 }
 
 # ------------------------------------------------------------------ guest SSH (strictly read-only)
+check_guest_health() {
+  local out="$1" key val disk_line="" agent_bb="" agent_ka="" keepalive="" saw_probe=0
+  while IFS='=' read -r key val; do
+    case "$key" in
+      GUEST_PROBE) saw_probe=1 ;;
+      GUEST_DISK) disk_line="$val" ;;
+      GUEST_AGENT)
+        case "$val" in
+          bluebubbles:*) agent_bb="${val#*:}" ;;
+          keepalive:*) agent_ka="${val#*:}" ;;
+        esac
+        ;;
+      GUEST_KEEPALIVE) keepalive="$val" ;;
+    esac
+  done <<< "$out"
+  if (( ! saw_probe )); then
+    warn_c guest-health "guest probe returned no data over SSH" \
+      "inspect the guest with ./vm.sh ssh or ./vm.sh vnc on"
+    return 0
+  fi
+
+  if [[ -z "$disk_line" || "$disk_line" == err ]]; then
+    warn_c guest-disk "cannot determine free space on /System/Volumes/Data" \
+      "inspect the guest with ./vm.sh ssh 'df -h /System/Volumes/Data'"
+  else
+    local total used avail
+    read -r total used avail <<< "$disk_line"
+    if is_uint "$total" && is_uint "$used" && is_uint "$avail" && (( total > 0 )); then
+      if (( avail < 2097152 || used * 100 / total >= 90 )); then
+        local disk_remedy="free space in the guest over ./vm.sh ssh (clear ~/Library/Caches, Downloads and old attachments)"
+        [[ -f "$VMD/base.qcow2" ]] && disk_remedy+=", or run ./vm.sh reset to restore the clean base disk"
+        warn_c guest-disk "low space on /System/Volumes/Data: $(fmt_bytes $(( avail * 1024 ))) free of $(fmt_bytes $(( total * 1024 )))" \
+          "$disk_remedy"
+      else
+        pass guest-disk "$(fmt_bytes $(( avail * 1024 ))) free on /System/Volumes/Data"
+      fi
+    else
+      warn_c guest-disk "cannot parse free space on /System/Volumes/Data" \
+        "inspect the guest with ./vm.sh ssh 'df -h /System/Volumes/Data'"
+    fi
+  fi
+
+  local agent_issues=() agents_need_restore=0
+  case "$agent_bb" in
+    ok) ;;
+    missing) agent_issues+=("BlueBubbles LaunchAgent missing (~/Library/LaunchAgents/local.imessagebox.bluebubbles.plist)"); agents_need_restore=1 ;;
+    malformed) agent_issues+=("BlueBubbles LaunchAgent malformed (~/Library/LaunchAgents/local.imessagebox.bluebubbles.plist)"); agents_need_restore=1 ;;
+    unloaded) agent_issues+=("BlueBubbles LaunchAgent not loaded (local.imessagebox.bluebubbles)") ;;
+    *) agent_issues+=("BlueBubbles LaunchAgent status unknown"); agents_need_restore=1 ;;
+  esac
+  case "$agent_ka" in
+    ok) ;;
+    missing) agent_issues+=("keepalive LaunchAgent missing (~/Library/LaunchAgents/local.imessagebox.keepalive.plist)"); agents_need_restore=1 ;;
+    malformed) agent_issues+=("keepalive LaunchAgent malformed (~/Library/LaunchAgents/local.imessagebox.keepalive.plist)"); agents_need_restore=1 ;;
+    unloaded) agent_issues+=("keepalive LaunchAgent not loaded (local.imessagebox.keepalive)") ;;
+    *) agent_issues+=("keepalive LaunchAgent status unknown"); agents_need_restore=1 ;;
+  esac
+  if (( ${#agent_issues[@]} )); then
+    local agent_remedy
+    if (( agents_need_restore )); then
+      agent_remedy="recreate the LaunchAgent plist(s) over ./vm.sh ssh (see guest/firstboot.sh) and run ./vm.sh restart"
+      [[ -f "$VMD/base.qcow2" ]] && agent_remedy+=", or run ./vm.sh reset to restore the clean base disk"
+    else
+      agent_remedy="run ./vm.sh restart to reload the LaunchAgents (or inspect over ./vm.sh ssh)"
+    fi
+    warn_c guest-agents "${agent_issues[*]}" "$agent_remedy"
+  else
+    pass guest-agents "BlueBubbles and keepalive LaunchAgents valid and loaded"
+  fi
+
+  if [[ "$keepalive" == ok ]]; then
+    pass guest-keepalive "/Library/imessage-box/keepalive.sh present"
+  else
+    local ka_remedy="recreate /Library/imessage-box/keepalive.sh over ./vm.sh ssh (see guest/firstboot.sh)"
+    [[ -f "$VMD/base.qcow2" ]] && ka_remedy+=", or run ./vm.sh reset to restore the clean base disk"
+    warn_c guest-keepalive "/Library/imessage-box/keepalive.sh missing or unreadable" "$ka_remedy"
+  fi
+}
+
 check_guest_ssh() {
   if (( ! ST_OK )); then
     skip_c guest-ssh "box status unavailable"
@@ -727,6 +885,37 @@ check_guest_ssh() {
     fi
   fi
   # Use the installer's pinned host key without adding or updating any keys.
+  # Keep the remote probe compatible with the guest login shell (/bin/zsh) as well as POSIX sh.
+  local probe_script=""
+  IFS= read -r -d '' probe_script <<'EOF' || true
+printf 'GUEST_PROBE=1\n'
+disk_vals="$(df -Pk /System/Volumes/Data 2>/dev/null | awk 'NR==2 && NF>=4 {print $2, $3, $4}')"
+if [ -n "$disk_vals" ]; then
+  printf 'GUEST_DISK=%s\n' "$disk_vals"
+else
+  printf 'GUEST_DISK=err\n'
+fi
+guest_uid="$(id -u 2>/dev/null)"
+for name in bluebubbles keepalive; do
+  plist="$HOME/Library/LaunchAgents/local.imessagebox.$name.plist"
+  label="local.imessagebox.$name"
+  if [ ! -f "$plist" ]; then
+    state=missing
+  elif ! plutil -lint "$plist" >/dev/null 2>&1; then
+    state=malformed
+  elif [ -z "$guest_uid" ] || ! launchctl print "gui/$guest_uid/$label" >/dev/null 2>&1; then
+    state=unloaded
+  else
+    state=ok
+  fi
+  printf 'GUEST_AGENT=%s:%s\n' "$name" "$state"
+done
+if [ -f /Library/imessage-box/keepalive.sh ] && [ -r /Library/imessage-box/keepalive.sh ]; then
+  printf 'GUEST_KEEPALIVE=ok\n'
+else
+  printf 'GUEST_KEEPALIVE=missing\n'
+fi
+EOF
   local ssh_cmd=(
     ssh
     -i "$key"
@@ -742,16 +931,17 @@ check_guest_ssh() {
     -o BatchMode=yes
     -o LogLevel=ERROR
     "$GUEST_USER@127.0.0.1"
-    true
+    "$probe_script"
   )
-  local rc=0
+  local rc=0 out=""
   if have timeout; then
-    timeout "$SSH_TIMEOUT" "${ssh_cmd[@]}" </dev/null >/dev/null 2>&1 || rc=$?
+    out="$(timeout "$SSH_TIMEOUT" "${ssh_cmd[@]}" </dev/null 2>/dev/null)" || rc=$?
   else
-    "${ssh_cmd[@]}" </dev/null >/dev/null 2>&1 || rc=$?
+    out="$("${ssh_cmd[@]}" </dev/null 2>/dev/null)" || rc=$?
   fi
   if (( rc == 0 )); then
     pass guest-ssh "reachable on 127.0.0.1:$SSH_PORT"
+    check_guest_health "$out"
   else
     fail_c guest-ssh "unreachable on 127.0.0.1:$SSH_PORT" \
       "wait ~60s after boot, or inspect the guest over VNC (./vm.sh vnc on)"
@@ -830,7 +1020,10 @@ check_bluebubbles() {
         "run ./vm.sh private-api on (or restart Messages/VM)"
     fi
   elif [[ "$ST_BB_PRIVATE_API" == false ]]; then
-    if [[ "$PRIVATE_API" == 1 && "$SIP" == off ]]; then
+    if [[ "$PRIVATE_API" == 1 && "$SIP" == on ]]; then
+      warn_c private-api "disabled in BlueBubbles (config has PRIVATE_API=1, but SIP=on prevents it)" \
+        "set PRIVATE_API=0 in box.conf, or rebuild with SIP=off and run ./vm.sh private-api on"
+    elif [[ "$PRIVATE_API" == 1 ]]; then
       warn_c private-api "disabled in BlueBubbles (config has PRIVATE_API=1)" \
         "run ./vm.sh private-api on"
     else
@@ -845,10 +1038,10 @@ check_bluebubbles() {
 collect_status
 detect_lifecycle
 
+check_config
 if [[ "$INSTALL_STATE" == uninstalled && -x "$INSTALL_SH" ]]; then
   check_host_via_installer
 else
-  check_config
   check_host_runtime
 fi
 check_disk

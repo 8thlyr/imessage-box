@@ -331,5 +331,263 @@ exec /usr/bin/cp "$@"
         reader.close()
         self.assertEqual((f.run("--rollback").returncode, f.head(), f.gver(), db_value(f.g_db)), (0, c2, "1.9.13", "imsg-ok"))
 
+    def test_rollback_resilience_helper_check_and_tcc_refresh(self):
+        f = Fix(self)
+        g_upd = f.g_home / "Library/Application Support/imessage-box-update"
+        sys_tcc = f.tmp / "sys-tcc.db"
+        usr_tcc = f.g_home / "Library/Application Support/com.apple.TCC/TCC.db"
+        bid = "com.BlueBubbles.BlueBubbles-Server"
+        old_req = f'identifier "{bid}" and certificate leaf = H"{"a" * 40}"'
+        new_req = f'identifier "{bid}" and certificate leaf = H"{"b" * 40}"'
+        msg_req = 'identifier "com.apple.MobileSMS" and anchor apple'
+        se_req = 'identifier "com.apple.systemevents" and anchor apple'
+
+        pw_file = f.state / "secrets/mac-user-password"
+        pw_file.write_text("TEST_MAC_PW\n", encoding="utf-8")
+        pw_file.chmod(0o600)
+
+        wexec(f.hbin / "ssh", f'''#!/usr/bin/env bash
+while (( $# )); do
+  case "$1" in
+    -i|-p|-o) shift 2 ;;
+    -*) shift ;;
+    *@*) shift; break ;;
+    *) break ;;
+  esac
+done
+if [[ " $* " == *" probe "* && -n "${{FAIL_PROBE_FLAG:-}}" && -f "$FAIL_PROBE_FLAG" ]]; then
+  [ "${{FAIL_PROBE_MODE:-ssh_error}}" = "empty" ] && exit 0
+  exit 255
+fi
+if [[ " $* " == *" apply "* && "${{HANG_APPLY:-0}}" == "1" ]]; then
+  [ -n "${{FAIL_PROBE_FLAG:-}}" ] && : > "$FAIL_PROBE_FLAG"
+  [ -n "${{APPLY_FIFO:-}}" ] && echo 1 > "$APPLY_FIFO"
+  sleep 30 </dev/null >/dev/null 2>&1 &
+  wait
+  exit 143
+fi
+if [[ " $* " == *" apply "* && "${{DROP_SSH_AFTER_APPLY:-0}}" == "1" ]]; then
+  HOME={str(f.g_home)!r} GUEST_APP_PATH={str(f.g_app)!r} GUEST_STOP_WAIT_S=0 PATH={str(f.gbin)!r}:"$PATH" sh -c "$*"
+  exit 255
+fi
+HOME={str(f.g_home)!r} GUEST_APP_PATH={str(f.g_app)!r} GUEST_STOP_WAIT_S=0 PATH={str(f.gbin)!r}:"$PATH" sh -c "$*"
+''')
+        wexec(f.hbin / "curl", f'''#!/usr/bin/env bash
+plist={str(f.g_app / "Contents/Info.plist")!r}
+v=""
+[ -f "$plist" ] && v=$({PLIST_VER_AWK}"$plist")
+helper=true
+[ "${{HELPER_DISCONNECTED_VER:-}}" = "$v" ] && helper=false
+case " $* " in
+  *"/api/v1/ping"*) printf '%s\\n' '{{"status":200,"message":"pong"}}' ;;
+  *"/api/v1/server/info"*) printf '{{"data":{{"server_version":"%s","os_version":"13.7.2","private_api":true,"helper_connected":%s}}}}\\n' "$v" "$helper" ;;
+  *) exit 22 ;;
+esac
+''')
+        wexec(f.gbin / "killall", "#!/bin/sh\nexit 0\n")
+        real_sqlite3 = shutil.which("sqlite3") or "/usr/bin/sqlite3"
+        wexec(f.gbin / "open", '''#!/usr/bin/env bash
+if [[ -n "${FAIL_OPEN_FLAG:-}" && -f "$FAIL_OPEN_FLAG" ]]; then
+  rm -f "$FAIL_OPEN_FLAG"
+  exit 1
+fi
+exit 0
+''')
+        wexec(f.gbin / "sqlite3", f'''#!/usr/bin/env bash
+if [[ "${{FAKE_USR_TCC_NEEDS_SUDO:-0}}" == "1" && "${{1:-}}" == "${{FAKE_USR_TCC_PATH:-}}" ]]; then
+  if [[ "${{FAKE_SUDO_ACTIVE:-0}}" != "1" || "$(umask)" == *077 ]]; then
+    exit 1
+  fi
+fi
+exec {real_sqlite3!r} "$@"
+''')
+        wexec(f.gbin / "sudo", '''#!/usr/bin/env bash
+read_pw=0
+while (( $# )); do
+  case "$1" in
+    -S) read_pw=1; shift ;;
+    -p|-u|-g) shift 2 ;;
+    --) shift; break ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+if (( read_pw )); then IFS= read -r _ || true; fi
+(( $# )) || exit 0
+FAKE_SUDO_ACTIVE=1 exec "$@"
+''')
+        wexec(f.gbin / "mv", '''#!/usr/bin/env bash
+if [[ -n "${FAIL_BACKUP_MV_FLAG:-}" && -f "$FAIL_BACKUP_MV_FLAG" ]]; then
+  last="${@: -1}"
+  last="${last%/}"
+  if [[ "$last" == */imessage-box-update/backup ]]; then
+    rm -f "$FAIL_BACKUP_MV_FLAG"
+    exit 1
+  fi
+fi
+exec /usr/bin/mv "$@"
+''')
+        wexec(f.gbin / "codesign", f'''#!/usr/bin/env python3
+import os, plistlib, sys
+target = sys.argv[-1].rstrip("/")
+if target.endswith("Messages.app"):
+    print({f"designated => {msg_req}"!r}); sys.exit(0)
+if target.endswith("System Events.app"):
+    print({f"designated => {se_req}"!r}); sys.exit(0)
+pl_path = os.path.join(target, "Contents", "Info.plist")
+if not os.path.isfile(pl_path):
+    sys.exit(1)
+ver = str(plistlib.loads(open(pl_path, "rb").read()).get("CFBundleShortVersionString", ""))
+if os.environ.get("FAKE_CSREQ_CHANGE") == "1" and ver != "1.9.12":
+    print({f"designated => {new_req}"!r})
+else:
+    print({f"designated => {old_req}"!r})
+''')
+        wexec(f.gbin / "csreq", '''#!/usr/bin/env python3
+import sys
+args, req_src, out_path, i = sys.argv[1:], None, None, 0
+while i < len(args):
+    if args[i] == "-r-": req_src = "-"; i += 1
+    elif args[i] == "-b" and i + 1 < len(args): out_path = args[i + 1]; i += 2
+    else: i += 1
+if req_src != "-" or not out_path:
+    sys.exit(1)
+req = sys.stdin.read().strip()
+if req.startswith("designated => "):
+    req = req[len("designated => "):].strip()
+open(out_path, "wb").write(req.encode("utf-8"))
+''')
+
+        tcc_schema = """
+        CREATE TABLE access (
+          service TEXT NOT NULL, client TEXT NOT NULL, client_type INTEGER NOT NULL,
+          auth_value INTEGER NOT NULL, auth_reason INTEGER NOT NULL, auth_version INTEGER NOT NULL,
+          csreq BLOB, policy_id INTEGER, indirect_object_identifier_type INTEGER,
+          indirect_object_identifier TEXT NOT NULL DEFAULT 'UNUSED',
+          indirect_object_code_identity BLOB, flags INTEGER,
+          last_modified INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (service, client, client_type, indirect_object_identifier)
+        );
+        """
+        for db_path, rows in (
+            (sys_tcc, [("kTCCServiceSystemPolicyAllFiles", None, "UNUSED", None),
+                       ("kTCCServiceAccessibility", None, "UNUSED", None)]),
+            (usr_tcc, [("kTCCServiceAddressBook", None, "UNUSED", None),
+                       ("kTCCServiceAppleEvents", 0, "com.apple.MobileSMS", msg_req.encode()),
+                       ("kTCCServiceAppleEvents", 0, "com.apple.systemevents", se_req.encode())]),
+        ):
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(str(db_path))) as db:
+                db.executescript(tcc_schema)
+                for svc, itype, iid, ireq in rows:
+                    db.execute(
+                        "INSERT INTO access VALUES (?, ?, 0, 2, 3, 1, ?, NULL, ?, ?, ?, 0, 1700000000)",
+                        (svc, bid, old_req.encode(), itype, iid, ireq),
+                    )
+                db.commit()
+
+        c2 = f.push_pin("1.9.13", bb_zip(f.cache / "BlueBubbles-1.9.13-mac.zip", "1.9.13"))
+
+        # Signal interrupt during apply with probe SSH error and empty output still rolls back host.
+        for mode in ("ssh_error", "empty"):
+            fifo = f.tmp / f"apply-{mode}.fifo"
+            flag = f.tmp / f"probe-{mode}.flag"
+            os.mkfifo(fifo)
+            env = {**os.environ, "PATH": f"{f.hbin}:{os.environ['PATH']}", "STATE_DIR": str(f.state),
+                   "CACHE_DIR": str(f.cache), "BOX_CONF": os.devnull, "UPDATE_REPO_URL": str(f.origin),
+                   "UPDATE_API_TIMEOUT_S": "0", "UPDATE_API_POLL_S": "0",
+                   "HANG_APPLY": "1", "APPLY_FIFO": str(fifo),
+                   "FAIL_PROBE_FLAG": str(flag), "FAIL_PROBE_MODE": mode}
+            ufd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+            try:
+                with subprocess.Popen([str(f.work / "update.sh")], cwd=f.work, env=env,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
+                    try:
+                        rdy, _, _ = select.select([ufd], [], [], 5.0)
+                        self.assertTrue(rdy and os.read(ufd, 64))
+                        proc.terminate()
+                        rc = proc.wait(timeout=5)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill(); proc.wait(timeout=5)
+            finally:
+                os.close(ufd)
+            self.assertNotEqual(rc, 0)
+            self.assertEqual((f.head(), f.gver()), (f.c1, "1.9.12"))
+
+        # SSH drop after guest already launched new app rolls back both host and guest.
+        res = f.run(env={"DROP_SSH_AFTER_APPLY": "1"})
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual((f.head(), f.gver(), db_value(f.g_db)), (f.c1, "1.9.12", "imsg-ok"))
+        self.assertEqual(list(f.g_app.parent.glob("BlueBubbles.app.prev.*")), [])
+
+        # Previously connected Private API helper staying disconnected fails and rolls back.
+        res = f.run(env={"HELPER_DISCONNECTED_VER": "1.9.13"})
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual((f.head(), f.gver()), (f.c1, "1.9.12"))
+
+        # Partial TCC refresh (sys updated, usr missing) + launch failure reverts sys TCC back to old csreq.
+        open_flag = f.tmp / "fail-open.flag"
+        open_flag.write_text("1\n", encoding="utf-8")
+        res = f.run(env={
+            "FAKE_CSREQ_CHANGE": "1",
+            "GUEST_SYS_TCC_DB": str(sys_tcc),
+            "GUEST_USR_TCC_DB": str(f.tmp / "missing-usr-tcc.db"),
+            "FAIL_OPEN_FLAG": str(open_flag),
+        })
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual((f.head(), f.gver()), (f.c1, "1.9.12"))
+        for svc in ("kTCCServiceSystemPolicyAllFiles", "kTCCServiceAccessibility"):
+            with closing(sqlite3.connect(str(sys_tcc))) as db:
+                row = db.execute(
+                    "SELECT auth_value, csreq FROM access WHERE service=? AND client=? AND indirect_object_identifier='UNUSED'",
+                    (svc, bid),
+                ).fetchone()
+            self.assertEqual(row, (2, old_req.encode()), f"partial revert {svc}")
+
+        # Changed csreq with SIP off refreshes all 5 TCC grants on apply (falling back to sudo for usr TCC).
+        tcc_env = {"FAKE_CSREQ_CHANGE": "1", "GUEST_SYS_TCC_DB": str(sys_tcc)}
+        if os.geteuid() != 0:
+            tcc_env["FAKE_USR_TCC_NEEDS_SUDO"] = "1"
+            tcc_env["FAKE_USR_TCC_PATH"] = str(usr_tcc)
+        res = f.run(env=tcc_env)
+        self.assertEqual((res.returncode, f.head(), f.gver()), (0, c2, "1.9.13"), res.stdout + res.stderr)
+        checks = [
+            (sys_tcc, "kTCCServiceSystemPolicyAllFiles", "UNUSED"),
+            (sys_tcc, "kTCCServiceAccessibility", "UNUSED"),
+            (usr_tcc, "kTCCServiceAddressBook", "UNUSED"),
+            (usr_tcc, "kTCCServiceAppleEvents", "com.apple.MobileSMS"),
+            (usr_tcc, "kTCCServiceAppleEvents", "com.apple.systemevents"),
+        ]
+        for db_path, svc, iid in checks:
+            with closing(sqlite3.connect(str(db_path))) as db:
+                row = db.execute(
+                    "SELECT auth_value, csreq FROM access WHERE service=? AND client=? AND indirect_object_identifier=?",
+                    (svc, bid, iid),
+                ).fetchone()
+            self.assertEqual(row, (2, new_req.encode()), f"{svc}/{iid}")
+
+        # Backup rotation failure preserves prior app, host commit, and prior backup cleanly.
+        f.push_pin("1.9.14", bb_zip(f.cache / "BlueBubbles-1.9.14-mac.zip", "1.9.14"))
+        mv_flag = f.tmp / "fail-backup-mv.flag"
+        mv_flag.write_text("1\n", encoding="utf-8")
+        res = f.run(env={"FAIL_BACKUP_MV_FLAG": str(mv_flag), "GUEST_SYS_TCC_DB": str(sys_tcc)})
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual((f.head(), f.gver(), db_value(f.g_db)), (c2, "1.9.13", "imsg-ok"))
+        b_plist = g_upd / "backup/BlueBubbles.app/Contents/Info.plist"
+        self.assertEqual(plistlib.loads(b_plist.read_bytes())["CFBundleShortVersionString"], "1.9.12")
+        self.assertEqual(list(f.g_app.parent.glob("BlueBubbles.app.prev.*")), [])
+
+        # Rollback from 1.9.13 -> 1.9.12 also restores TCC grants to old csreq.
+        res = f.run("--rollback", env=tcc_env)
+        self.assertEqual((res.returncode, f.head(), f.gver()), (0, f.c1, "1.9.12"), res.stdout + res.stderr)
+        for db_path, svc, iid in checks:
+            with closing(sqlite3.connect(str(db_path))) as db:
+                row = db.execute(
+                    "SELECT auth_value, csreq FROM access WHERE service=? AND client=? AND indirect_object_identifier=?",
+                    (svc, bid, iid),
+                ).fetchone()
+            self.assertEqual(row, (2, old_req.encode()), f"rollback {svc}/{iid}")
+
 if __name__ == "__main__":
     unittest.main()
