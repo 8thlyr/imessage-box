@@ -113,31 +113,32 @@ Recommended Proxmox VE guest for imessage-box (Debian VM, NOT LXC):
 EOF
 }
 
-# Parse qm config text using Python 3.8+ stdlib; outputs KEY=VALUE lines safely.
+# Parse qm config and pending text using Python 3.8+ stdlib; outputs KEY=VALUE lines safely.
 parse_qm_config() {
-  local cfg="$1" min_mem="$2"
-  python3 - "$cfg" "$min_mem" <<'PY'
+  local cfg="$1" min_mem="$2" pending="$3"
+  python3 - "$cfg" "$min_mem" "$pending" <<'PY'
+import re
 import sys
 
 cfg_text = sys.argv[1]
 min_mem = int(sys.argv[2])
+pending_text = sys.argv[3]
 
 kv = {}
-has_pending = False
 in_section = False
 for raw in cfg_text.splitlines():
     line = raw.strip()
     if not line or line.startswith("#"):
         continue
     if line.startswith("[") and line.endswith("]"):
-        if line.upper() == "[PENDING]":
-            has_pending = True
         in_section = True
         continue
     if in_section or ":" not in line:
         continue
     k, v = line.split(":", 1)
     kv[k.strip()] = v.strip()
+
+has_pending = any(re.match(r"^(?:new|del) [A-Za-z0-9_-]+:", line) for line in pending_text.splitlines())
 
 def is_truthy(val):
     return val.lower() in ("1", "yes", "true", "on")
@@ -236,15 +237,16 @@ PY
 # Load VM state & plan into caller variables (VM_STATUS, IS_TEMPLATE, CURRENT_CPU,
 # DESIRED_CPU, CPU_CHANGED, CURRENT_KVM, KVM_CHANGED, VM_ADVISORIES).
 inspect_vm_state() {
-  local vmid="$1" cfg="" st_out="" line="" min_mem=$((RAM_MB + 1024))
+  local vmid="$1" cfg="" pending="" st_out="" line="" min_mem=$((RAM_MB + 1024))
   have qm || die "'qm' command not found; run VM plan/apply on a Proxmox VE host"
   validate_vmid "$vmid"
-  if ! cfg="$(qm config "$vmid" 2>&1)"; then
+  if ! cfg="$(qm config "$vmid" --current 2>&1)"; then
     if have pct && pct config "$vmid" >/dev/null 2>&1; then
       die "ID $vmid is an LXC container, not a QEMU/KVM VM. imessage-box requires a full Linux VM (e.g. Debian 12/13 x86_64), not an LXC container. See './proxmox.sh guide' and docs/proxmox.md."
     fi
-    die "could not read VM $vmid config via 'qm config $vmid': $cfg"
+    die "could not read VM $vmid config via 'qm config $vmid --current': $cfg"
   fi
+  pending="$(qm pending "$vmid" 2>&1)" || die "could not read VM $vmid pending config via 'qm pending $vmid': $pending"
   st_out="$(qm status "$vmid" 2>&1)" || die "could not read VM $vmid status via 'qm status $vmid': $st_out"
   VM_STATUS="$(awk '/^status:/{print $2; exit}' <<<"$st_out")"
   [[ -n "$VM_STATUS" ]] || VM_STATUS="unknown"
@@ -259,7 +261,7 @@ inspect_vm_state() {
   VM_ADVISORIES=()
 
   local parsed
-  parsed="$(parse_qm_config "$cfg" "$min_mem")"
+  parsed="$(parse_qm_config "$cfg" "$min_mem" "$pending")"
   while IFS= read -r line; do
     case "$line" in
       IS_TEMPLATE=*) IS_TEMPLATE="${line#*=}" ;;
@@ -355,12 +357,18 @@ check_host() {
       if [[ "$IS_TEMPLATE" == 1 ]]; then
         warn "VM $vmid is a template (template: 1); clone it to a regular Linux VM first"
         fail=1
-      elif [[ "$CPU_CHANGED" == 1 || "$KVM_CHANGED" == 1 ]]; then
+      fi
+      if [[ "$CPU_CHANGED" == 1 || "$KVM_CHANGED" == 1 ]]; then
         format_qm_cmd "$vmid"
         warn "VM $vmid needs nested-virt config update: ${QM_CMD[*]}"
         log "preview with './proxmox.sh plan $vmid', then stop the VM and run './proxmox.sh apply $vmid'"
         fail=1
-      else
+      fi
+      if (( ${#VM_ADVISORIES[@]} )); then
+        warn "VM $vmid has blocking settings issues (above); fix them before using it with imessage-box"
+        fail=1
+      fi
+      if [[ "$IS_TEMPLATE" == 0 && "$CPU_CHANGED" == 0 && "$KVM_CHANGED" == 0 && ${#VM_ADVISORIES[@]} -eq 0 ]]; then
         ok "VM $vmid CPU/KVM settings are ready for nested virtualization"
       fi
     fi

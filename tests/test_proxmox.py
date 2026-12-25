@@ -42,6 +42,24 @@ p = os.path.join({vm_dir!r}, f"{{vmid}}.conf")
 if sub == "config":
     if not os.path.exists(p): sys.exit("VM does not exist")
     sys.stdout.write(open(p).read())
+elif sub == "pending":
+    cur, deleted, pending_out, sec = {{}}, set(), [], ""
+    for ln in open(p).read().splitlines():
+        if ln.startswith("["):
+            sec = ln.strip().upper()
+            continue
+        if ":" not in ln: continue
+        k, v = (s.strip() for s in ln.split(":", 1))
+        if not sec: cur[k] = v
+        elif sec == "[PENDING]":
+            if k == "delete":
+                for dk in v.replace(",", " ").split():
+                    deleted.add(dk)
+                    pending_out.append(f"del {{dk}}: {{cur.get(dk, '')}}")
+            else:
+                pending_out.append(f"new {{k}}: {{v}}")
+    out = [f"cur {{k}}: {{v}}" for k, v in cur.items() if k not in deleted] + pending_out
+    sys.stdout.write("\\n".join(out) + ("\\n" if out else ""))
 elif sub == "status":
     sys.stdout.write(open(os.path.join({vm_dir!r}, f"{{vmid}}.status")).read())
 elif sub == "set":
@@ -131,14 +149,28 @@ class TestProxmox(unittest.TestCase):
             "cpu: host\ncores: 4\nmemory: 6144\nostype: l26\n"
             "[snap1]\ncpu: kvm64\n[PENDING]\ncpu: x86-64-v2-AES\n"
         )
+        cfg_del_pending = (
+            "cpu: host\ncores: 4\nmemory: 6144\nostype: l26\n"
+            "[PENDING]\ndelete: cpu\n"
+        )
         cfg_locked = "cpu: kvm64\ncores: 4\nmemory: 6144\nostype: l26\nlock: backup\n"
         with tempfile.TemporaryDirectory() as d:
             env, _, log = make_fixture(
-                d, qm_vms={110: ("stopped", cfg_snap_pending), 111: ("stopped", cfg_locked)}
+                d, nested=("kvm_intel", "Y"),
+                qm_vms={
+                    110: ("stopped", cfg_snap_pending),
+                    111: ("stopped", cfg_locked),
+                    112: ("running", cfg_del_pending),
+                }
             )
-            p_pend = self.run_cmd([PROXMOX_SH, "plan", "110"], env)
-            self.assertEqual(p_pend.returncode, 0, p_pend.stderr)
-            self.assertIn("pending Proxmox config changes", p_pend.stderr)
+            for vmid in ("110", "112"):
+                p_pend = self.run_cmd([PROXMOX_SH, "plan", vmid], env)
+                self.assertEqual(p_pend.returncode, 0, p_pend.stderr)
+                self.assertIn("pending Proxmox config changes", p_pend.stderr)
+                c_pend = self.run_cmd([PROXMOX_SH, "check", "--vmid", vmid], env)
+                self.assertNotEqual(c_pend.returncode, 0)
+                self.assertIn("pending Proxmox config changes", c_pend.stderr)
+                self.assertNotIn("Proxmox VE host is ready", c_pend.stderr)
 
             p_lock = self.run_cmd([PROXMOX_SH, "plan", "111"], env)
             self.assertEqual(p_lock.returncode, 0, p_lock.stderr)
