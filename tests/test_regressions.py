@@ -437,6 +437,19 @@ port_free 100.64.0.2 1234
             self.assertIn("alice", res_sudo.stderr)
             self.assertFalse(os.path.exists(state_dir))
 
+            # uninstall.sh also refuses root before deleting existing state.
+            uninst_state = os.path.join(d, "uninst-state")
+            os.makedirs(uninst_state)
+            res_un = subprocess.run(
+                ["unshare", "-r", os.path.join(REPO, "uninstall.sh"), "--yes"],
+                env={**env, "STATE_DIR": uninst_state},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_un.returncode, 0)
+            self.assertIn("do not run ./uninstall.sh as root", res_un.stderr)
+            self.assertTrue(os.path.isdir(uninst_state))
+
             # --help still works as root.
             res_help = subprocess.run(
                 ["unshare", "-r", os.path.join(REPO, "install.sh"), "--help"],
