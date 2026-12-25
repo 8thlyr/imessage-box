@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Behavioral edge-case tests for ./update.sh and guest/update.sh (isolated temp fixtures)."""
-import fcntl, hashlib, os, plistlib, shutil, sqlite3, subprocess, tempfile, unittest, zipfile
+import fcntl, hashlib, os, plistlib, select, shutil, signal, sqlite3, subprocess, tempfile, time, unittest, zipfile
 from contextlib import closing
 from pathlib import Path
 
@@ -142,16 +142,21 @@ class TestUpdate(unittest.TestCase):
 
     def test_guards_lock_and_flow(self):
         f = Fix(self)
+        self.assertNotEqual(f.run("--check", "--rollback").returncode, 0)
+        self.assertNotEqual(f.run("--check", env={"UPDATE_REPO_URL": ""}).returncode, 0)
         (f.work / "dirty").write_text("x", encoding="utf-8"); self.assertNotEqual(f.run("--check").returncode, 0); (f.work / "dirty").unlink()
+        git(f.work, "checkout", "-q", "-b", "other"); self.assertNotEqual(f.run("--check").returncode, 0); git(f.work, "checkout", "-q", "master")
+        bad = f.tmp / "bad.conf"; bad.write_text("BB_VERSION=1.9.99\n", encoding="utf-8")
+        self.assertNotEqual(f.run("--check", conf=bad).returncode, 0)
         with open(f.state / "install.lock", "w", encoding="utf-8") as lk:
             fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.assertNotEqual(f.run().returncode, 0)
+            self.assertEqual(f.run("--check").returncode, 0); self.assertNotEqual(f.run().returncode, 0)
         c2 = f.push_pin("1.9.13", bb_zip(f.cache / "BlueBubbles-1.9.13-mac.zip", "1.9.13"))
         chk = f.run("--check")
         self.assertEqual((chk.returncode, f.head(), f.gver()), (0, f.c1, "1.9.12")); self.assertNotIn(SECRET_PW, chk.stdout + chk.stderr)
         upd = f.run()
         self.assertEqual((upd.returncode, f.head(), f.gver(), db_value(f.g_db), f.vm.poll()), (0, c2, "1.9.13", "imsg-ok", None))
-        self.assertNotIn(SECRET_PW, upd.stdout + upd.stderr)
+        self.assertNotIn(SECRET_PW, upd.stdout + upd.stderr); self.assertEqual(f.run().returncode, 0)
         self.assertEqual((f.run("--rollback").returncode, f.head(), f.gver()), (0, f.c1, "1.9.12"))
 
     def test_auto_undo_os_compat_and_nondestructive_rollback(self):
@@ -166,6 +171,93 @@ class TestUpdate(unittest.TestCase):
         git(f.work, "add", "local.txt"); git(f.work, "commit", "-q", "-m", "user commit")
         uh = f.head()
         self.assertNotEqual(f.run("--rollback").returncode, 0); self.assertEqual(f.head(), uh)
+        self.assertNotEqual(f.run("--check").returncode, 0)
+
+    def test_interrupt_stale_lock_arch_and_rollback_retry(self):
+        f = Fix(self)
+        g_upd = f.g_home / "Library/Application Support/imessage-box-update"
+        ka_plist = f.g_home / "Library/LaunchAgents/local.imessagebox.keepalive.plist"
+        ka_state = f.tmp / "ka.loaded"
+        ka_plist.parent.mkdir(parents=True, exist_ok=True)
+        ka_plist.write_text("<plist/>", encoding="utf-8")
+        ka_state.write_text("loaded\n", encoding="utf-8")
+        wexec(f.gbin / "launchctl", f'''#!/usr/bin/env bash
+case "$1" in
+  print) [ -f {str(ka_state)!r} ] && exit 0 || exit 113 ;;
+  bootout|unload) rm -f {str(ka_state)!r} ;;
+  bootstrap|load) echo loaded > {str(ka_state)!r} ;;
+esac
+''')
+        wexec(f.gbin / "uname", '#!/bin/sh\nif [ "${1:-}" = "-m" ]; then echo "${GUEST_FAKE_ARCH:-x86_64}"; else /usr/bin/uname "$@"; fi\n')
+        # --check must reject non-x86_64 consistently with apply.
+        self.assertNotEqual(f.run("--check", env={"GUEST_FAKE_ARCH": "arm64"}).returncode, 0)
+
+        c2 = f.push_pin("1.9.13", bb_zip(f.cache / "BlueBubbles-1.9.13-mac.zip", "1.9.13"))
+
+        # SIGTERM during SSH upload cleans stage, kills the whole ssh process group, and rolls back host git.
+        upload_fifo = f.tmp / "upload.fifo"
+        ssh_pids = f.tmp / "ssh.pids"
+        os.mkfifo(upload_fifo)
+        wexec(f.hbin / "ssh", f'''#!/usr/bin/env bash
+while (( $# )); do case "$1" in -i|-p|-o) shift 2;; -*) shift;; *@*) shift; break;; *) break;; esac; done
+if [[ "$*" == *"bluebubbles.zip"* && "${{HANG_UPLOAD:-0}}" == "1" ]]; then
+  echo $$ > {str(ssh_pids)!r}
+  sleep 30 &
+  echo $! >> {str(ssh_pids)!r}
+  echo 1 > {str(upload_fifo)!r}
+  wait
+fi
+HOME={str(f.g_home)!r} GUEST_APP_PATH={str(f.g_app)!r} GUEST_STOP_WAIT_S=0 PATH={str(f.gbin)!r}:"$PATH" sh -c "$*"
+''')
+        head_before = f.head()
+        env = {**os.environ, "PATH": f"{f.hbin}:{os.environ['PATH']}", "STATE_DIR": str(f.state),
+               "CACHE_DIR": str(f.cache), "BOX_CONF": os.devnull, "UPDATE_REPO_URL": str(f.origin),
+               "UPDATE_API_TIMEOUT_S": "0", "UPDATE_API_POLL_S": "0", "HANG_UPLOAD": "1"}
+        ufd = os.open(upload_fifo, os.O_RDWR | os.O_NONBLOCK)
+        try:
+            with subprocess.Popen([str(f.work / "update.sh")], cwd=f.work, env=env,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
+                try:
+                    rdy, _, _ = select.select([ufd], [], [], 5.0)
+                    self.assertTrue(rdy and os.read(ufd, 64), "update.sh did not reach SSH upload")
+                    proc.terminate()
+                    proc.wait(timeout=5)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill(); proc.wait(timeout=5)
+        finally:
+            os.close(ufd)
+        self.assertEqual(f.head(), head_before)
+        self.assertEqual(list(g_upd.glob("stage.*")), [])
+        pids = [int(x) for x in ssh_pids.read_text(encoding="utf-8").split()]
+        for pid in pids:
+            deadline = time.time() + 2
+            while time.time() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                self.fail(f"ssh child {pid} survived interrupt")
+
+        # Empty stale lock (>120s) + keepalive.paused marker from prior SIGKILL both recover on next update.
+        ka_state.unlink()
+        (g_upd / "keepalive.paused").write_text("", encoding="utf-8")
+        (g_upd / "lock").mkdir(parents=True, exist_ok=True)
+        old_t = time.time() - 150
+        os.utime(g_upd / "lock", (old_t, old_t))
+        self.assertEqual((f.run().returncode, f.head(), f.gver()), (0, c2, "1.9.13"))
+        self.assertTrue(ka_state.exists())
+
+        # Rollback retry succeeds after post-guest API verification failure.
+        self.assertNotEqual(f.run("--rollback", env={"TEST_FAIL_VER": "1.9.12"}).returncode, 0)
+        self.assertEqual((f.head(), f.gver()), (c2, "1.9.12"))
+        self.assertEqual((f.run("--rollback").returncode, f.head(), f.gver()), (0, f.c1, "1.9.12"))
 
     def test_guest_interrupt_after_app_moved_aside_restores_previous_app(self):
         f = Fix(self)

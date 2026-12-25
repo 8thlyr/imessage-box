@@ -1,10 +1,29 @@
 #!/usr/bin/env python3
 """Behavioral tests for backup.sh and lib/backup.py (Python 3.8+ stdlib)."""
-import fcntl, hashlib, io, json, os, shutil, stat, subprocess, sys, tarfile, tempfile, unittest
+import concurrent.futures, fcntl, hashlib, io, json, multiprocessing, os, select, shutil, signal, stat, subprocess, sys, tarfile, tempfile, time, unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BACKUP = str(ROOT / "backup.sh")
+sys.path.insert(0, str(ROOT / "lib"))
+import backup as backup_mod
+
+
+def _state_lock_racer(barrier, state_dir, q, idx, fail):
+    barrier.wait()
+    try:
+        with backup_mod.StateLock(state_dir, mode="restore") as lk:
+            time.sleep(0.002)
+            if fail:
+                raise backup_mod.BackupError("simulated failure")
+            lk.mark_committed()
+            q.put((idx, "ok", ""))
+    except backup_mod.BackupError as exc:
+        q.put((idx, "backup_err", str(exc)))
+    except Exception as exc:
+        q.put((idx, "unhandled", f"{type(exc).__name__}: {exc}"))
+
+
 def _sha256(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -211,6 +230,186 @@ class TestBackup(unittest.TestCase):
             q = _run(["qemu-io", "-r", "-c", "read -P 0x11 0 32k", "-c", "read -P 0xAA 32k 32k",
                       "-c", "read -P 0x00 1M 64k", "-c", "read -P 0xBB 2M 64k", str(dst_st / "vm/disk.qcow2")])
             self.assertEqual(q.returncode, 0, q.stderr)
+
+            # Raw external backing file with spaces in filename must roundtrip cleanly
+            raw_src = root / "raw-src"
+            r_st, r_conf, _ = self._fixture(raw_src)
+            r_st_p = Path(r_st)
+            (r_st_p / "vm/base.qcow2").chmod(0o644); (r_st_p / "vm/base.qcow2").unlink()
+            (r_st_p / "vm/disk.qcow2").unlink()
+            ext = raw_src / "ext backing dir"; ext.mkdir()
+            raw_base = ext / "my base image.raw"
+            _run(["qemu-img", "create", "-q", "-f", "raw", str(raw_base), "2M"], check=True)
+            _run(["qemu-io", "-f", "raw", "-c", "write -P 0x77 0 64k", str(raw_base)], check=True)
+            _run(["qemu-img", "create", "-q", "-f", "qcow2", "-b", str(raw_base), "-F", "raw",
+                  str(r_st_p / "vm/disk.qcow2")], check=True)
+            _run(["qemu-io", "-c", "write -P 0x88 64k 64k", str(r_st_p / "vm/disk.qcow2")], check=True)
+            Path(r_conf).write_text(f'VM_NAME="test-box"\nSTATE_DIR="{r_st}"\n')
+            raw_arc = root / "raw.tar.age"
+            _run([BACKUP, "create", str(raw_arc), "-i", str(key)], env=self._env(r_st, r_conf), check=True)
+            shutil.rmtree(raw_src)
+            raw_dst = root / "raw-dst"
+            rr = _run([BACKUP, "restore", str(raw_arc), "-i", str(key)], env=self._env(raw_dst, root / "raw.conf"))
+            self.assertEqual(rr.returncode, 0, rr.stderr)
+            self.assertTrue((raw_dst / "vm/backing-1.raw").is_file())
+            qr = _run(["qemu-io", "-r", "-c", "read -P 0x77 0 64k", "-c", "read -P 0x88 64k 64k",
+                       str(raw_dst / "vm/disk.qcow2")])
+            self.assertEqual(qr.returncode, 0, qr.stderr)
+
+    def test_concurrent_restore_race_no_unhandled_errors(self):
+        ctx = multiprocessing.get_context("fork")
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            # Synchronized StateLock race on nonexistent STATE_DIR (success and failure paths)
+            for fail in (False, True):
+                for rnd in range(2):
+                    st = root / f"sl-{fail}-{rnd}" / "state"
+                    st.parent.mkdir()
+                    barrier = ctx.Barrier(4)
+                    q = ctx.Queue()
+                    procs = [ctx.Process(target=_state_lock_racer, args=(barrier, str(st), q, i, fail)) for i in range(4)]
+                    for p in procs:
+                        p.start()
+                    for p in procs:
+                        p.join(timeout=10)
+                    res = [q.get() for _ in range(4)]
+                    unhandled = [m for _, s, m in res if s == "unhandled"]
+                    self.assertEqual(unhandled, [], f"unhandled errors in race: {unhandled}")
+                    wins = sum(1 for _, s, _ in res if s == "ok")
+                    self.assertEqual(wins, 0 if fail else 1)
+                    if fail:
+                        self.assertFalse((st / "install.lock").exists())
+
+            # End-to-end competing CLI restores to same target + competing creates on same state dir
+            key, pub = _mk_key(d)
+            src_st, src_conf, _ = self._fixture(root / "src")
+            arc = root / "box.age"
+            _run([BACKUP, "create", str(arc), "-r", pub], env=self._env(src_st, src_conf), check=True)
+            race_dir = root / "cli-race"; race_dir.mkdir()
+            target = race_dir / "state"
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                res = list(ex.map(
+                    lambda i: _run([BACKUP, "restore", str(arc), "-i", key], env=self._env(target, race_dir / f"c{i}.conf")),
+                    range(4),
+                ))
+            self.assertEqual(sum(1 for r in res if r.returncode == 0), 1)
+            self.assertFalse(any("Traceback" in r.stderr for r in res))
+            self.assertEqual([p.name for p in race_dir.iterdir() if p.name.startswith(".imessage-box-")], [])
+
+            c_dir = root / "create-race"; c_dir.mkdir()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                cres = list(ex.map(
+                    lambda i: _run([BACKUP, "create", str(c_dir / f"a{i}.age"), "-r", pub], env=self._env(src_st, src_conf)),
+                    range(4),
+                ))
+            self.assertEqual(sum(1 for r in cres if r.returncode == 0), 1)
+            self.assertFalse(any("Traceback" in r.stderr for r in cres))
+            self.assertEqual(len(list(c_dir.iterdir())), 1)
+
+    def test_signal_interruption_cleans_up_no_leaked_plaintext_or_stale_lock(self):
+        real_age = shutil.which("age")
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            key, _ = _mk_key(d)
+            wrong_key = root / "wrong.key"
+            _run(["age-keygen", "-o", str(wrong_key)], check=True)
+            src_st, src_conf, _ = self._fixture(root / "src")
+            arc = root / "box.age"
+            _run([BACKUP, "create", str(arc), "-i", key], env=self._env(src_st, src_conf), check=True)
+
+            # Wrong key leaves no state dir, staging dir, or stale lock
+            wk_dir = root / "wk"; wk_dir.mkdir()
+            rwk = _run([BACKUP, "restore", str(arc), "-i", str(wrong_key)], env=self._env(wk_dir / "st", wk_dir / "c.conf"))
+            self.assertEqual(rwk.returncode, 1)
+            self.assertEqual(list(wk_dir.iterdir()), [])
+
+            # Deterministic wrapper around real age that signals a FIFO mid-stream and pauses for cancellation.
+            wrap_bin = root / "wrap-bin"; wrap_bin.mkdir()
+            age_wrap = wrap_bin / "age"
+            age_wrap.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, pathlib, signal, subprocess, sys, time\n"
+                "signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
+                "real_age, fifo = os.environ['TEST_REAL_AGE'], os.environ['TEST_AGE_FIFO']\n"
+                "if '--encrypt' in sys.argv:\n"
+                "    with open(fifo, 'wb') as f: f.write(b'1\\n')\n"
+                "    signal.pause()\n"
+                "elif '--decrypt' in sys.argv:\n"
+                "    res = subprocess.run([real_age] + sys.argv[1:], capture_output=True)\n"
+                "    if res.returncode != 0:\n"
+                "        sys.stderr.buffer.write(res.stderr); sys.exit(res.returncode)\n"
+                "    stage_parent = pathlib.Path(os.environ['TEST_STAGE_PARENT'])\n"
+                "    data = res.stdout\n"
+                "    # Stream all but the final 4KB so backup.py extracts secrets and blocks mid-read on vm/.\n"
+                "    limit = max(0, len(data) - 4096)\n"
+                "    for pos in range(0, limit, 4096):\n"
+                "        sys.stdout.buffer.write(data[pos:min(pos + 4096, limit)])\n"
+                "        sys.stdout.buffer.flush()\n"
+                "    deadline = time.monotonic() + 5.0\n"
+                "    while not any(stage_parent.rglob('guest_ssh_ed25519')) and time.monotonic() < deadline:\n"
+                "        time.sleep(0.005)\n"
+                "    with open(fifo, 'wb') as f: f.write(b'1\\n')\n"
+                "    signal.pause()\n"
+                "else:\n"
+                "    os.execv(real_age, [real_age] + sys.argv[1:])\n",
+                encoding="utf-8",
+            )
+            age_wrap.chmod(0o755)
+
+            for mode, sig, exp_rc in [("kill_pid", signal.SIGTERM, 143), ("killpg", signal.SIGTERM, 143), ("killpg", signal.SIGINT, 130)]:
+                # Interrupt create mid-stream
+                od = root / f"c-{mode}-{sig.value}"; od.mkdir()
+                td = root / f"ct-{mode}-{sig.value}"; td.mkdir()
+                cfifo = root / f"cf-{mode}-{sig.value}"; os.mkfifo(cfifo)
+                c_env = self._env(src_st, src_conf, mock_bin=wrap_bin)
+                c_env.update({"TMPDIR": str(td), "TEST_REAL_AGE": real_age, "TEST_AGE_FIFO": str(cfifo)})
+                cfd = os.open(cfifo, os.O_RDWR | os.O_NONBLOCK)
+                try:
+                    p = subprocess.Popen(
+                        [BACKUP, "create", str(od / "out.age"), "-i", key],
+                        env=c_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+                    )
+                    rdy, _, _ = select.select([cfd], [], [], 5.0)
+                    self.assertTrue(rdy and os.read(cfd, 64), f"create did not reach age ({mode}, {sig})")
+                finally:
+                    os.close(cfd)
+                self.assertTrue(any(x.name.startswith(".backup.") for x in od.iterdir()))
+                (os.kill if mode == "kill_pid" else os.killpg)(p.pid, sig)
+                _, err = p.communicate(timeout=10)
+                self.assertEqual(p.returncode, exp_rc, err)
+                self.assertNotIn("Traceback", err)
+                self.assertEqual(list(od.iterdir()), [])
+                self.assertEqual(list(td.iterdir()), [])
+                with self.assertRaises(ProcessLookupError):
+                    os.killpg(p.pid, 0)
+
+                # Interrupt restore mid-stream: must leave no staging plaintext, no stale lock, and retry must succeed
+                rd = root / f"r-{mode}-{sig.value}"; rd.mkdir()
+                rst, rconf = rd / "state", rd / "box.conf"
+                rfifo = root / f"rf-{mode}-{sig.value}"; os.mkfifo(rfifo)
+                r_env = self._env(rst, rconf, mock_bin=wrap_bin)
+                r_env.update({"TEST_REAL_AGE": real_age, "TEST_AGE_FIFO": str(rfifo), "TEST_STAGE_PARENT": str(rd)})
+                rfd = os.open(rfifo, os.O_RDWR | os.O_NONBLOCK)
+                try:
+                    p2 = subprocess.Popen(
+                        [BACKUP, "restore", str(arc), "-i", key],
+                        env=r_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+                    )
+                    rdy, _, _ = select.select([rfd], [], [], 5.0)
+                    self.assertTrue(rdy and os.read(rfd, 64), f"restore did not extract secret ({mode}, {sig})")
+                finally:
+                    os.close(rfd)
+                self.assertTrue(any(rd.rglob("guest_ssh_ed25519")), "expected plaintext secret in stage before signal")
+                (os.kill if mode == "kill_pid" else os.killpg)(p2.pid, sig)
+                _, err2 = p2.communicate(timeout=10)
+                self.assertEqual(p2.returncode, exp_rc, err2)
+                self.assertNotIn("Traceback", err2)
+                self.assertEqual(list(rd.iterdir()), [])
+                with self.assertRaises(ProcessLookupError):
+                    os.killpg(p2.pid, 0)
+
+                retry = _run([BACKUP, "restore", str(arc), "-i", key], env=self._env(rst, rconf))
+                self.assertEqual(retry.returncode, 0, retry.stderr)
 
 
 if __name__ == "__main__":

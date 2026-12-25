@@ -75,11 +75,15 @@ class TestRecover(unittest.TestCase):
 
     def test_never_restarts_stopped_logged_out_bad_creds_or_port_faults(self):
         self.assertEqual(self.run_rec("check")[0].returncode, 0)
+        self.assertEqual(self.run_rec("check", STUB_SVC="enabled:inactive")[0].returncode, 0)
         self.spawn_vm()
         self.assertEqual(self.run_rec("check", STUB_CURL="loggedout")[0].returncode, 0)
         self.assertEqual(self.run_rec("check", STUB_CURL="401")[0].returncode, 3)
         self.assertEqual(self.run_rec("check", STUB_CURL="down", STUB_SS="other")[0].returncode, 3)
         self.assertEqual(self.run_rec("check", STUB_CURL="down", BIND_ADDR="100.64.0.9", STUB_IP="miss")[0].returncode, 3)
+        fast = {"RECOVER_FAIL_THRESHOLD": "1", "RECOVER_MIN_OUTAGE_S": "0", "STUB_CURL": "down"}
+        self.assertEqual(self.run_rec("check", STUB_SSH="up", **fast)[0].returncode, 3)
+        self.assertEqual(self.run_rec("check", STUB_SSH="auth", **fast)[0].returncode, 3)
         self.assertFalse(self.log.exists())
 
     def test_sustained_keepalive_grace_ssh_escalate_cooldown_budget_fd_close(self):

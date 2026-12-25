@@ -3,6 +3,7 @@
 import fcntl
 import http.server
 import os
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -393,6 +394,76 @@ port_free 100.64.0.2 1234
                     f.read().splitlines(),
                     ["stop imessage-box-compact-test.service", "start imessage-box-compact-test.service"],
                 )
+
+    def test_install_and_apply_config_refuse_root_by_default(self):
+        """Running install.sh or vm.sh apply-config as root must fail before creating root-owned state."""
+        if not shutil.which("unshare"):
+            self.skipTest("unshare not available")
+        probe = subprocess.run(["unshare", "-r", "true"], capture_output=True)
+        if probe.returncode != 0:
+            self.skipTest("unshare -r not permitted in this environment")
+
+        with tempfile.TemporaryDirectory() as d:
+            state_dir = os.path.join(d, "root-state")
+            env = {
+                **os.environ,
+                "BOX_CONF": os.path.join(d, "no-box.conf"),
+                "STATE_DIR": state_dir,
+            }
+            env.pop("SUDO_USER", None)
+            env.pop("ALLOW_ROOT", None)
+
+            # Direct root invocation is refused and does not create STATE_DIR.
+            res = subprocess.run(
+                ["unshare", "-r", os.path.join(REPO, "install.sh"), "--check"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("do not run ./install.sh as root", res.stderr)
+            self.assertIn("ALLOW_ROOT=1", res.stderr)
+            self.assertFalse(os.path.exists(state_dir))
+
+            # sudo invocation names SUDO_USER.
+            res_sudo = subprocess.run(
+                ["unshare", "-r", os.path.join(REPO, "install.sh"), "--check"],
+                env={**env, "SUDO_USER": "alice"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_sudo.returncode, 0)
+            self.assertIn("with sudo", res_sudo.stderr)
+            self.assertIn("alice", res_sudo.stderr)
+            self.assertFalse(os.path.exists(state_dir))
+
+            # --help still works as root.
+            res_help = subprocess.run(
+                ["unshare", "-r", os.path.join(REPO, "install.sh"), "--help"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_help.returncode, 0)
+
+            # vm.sh apply-config also refuses root unless ALLOW_ROOT=1.
+            res_apply = subprocess.run(
+                ["unshare", "-r", os.path.join(REPO, "vm.sh"), "apply-config", "--dry-run"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_apply.returncode, 0)
+            self.assertIn("do not run ./vm.sh apply-config as root", res_apply.stderr)
+
+            res_allow = subprocess.run(
+                ["unshare", "-r", os.path.join(REPO, "vm.sh"), "apply-config", "--dry-run"],
+                env={**env, "ALLOW_ROOT": "1"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_allow.returncode, 0, res_allow.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

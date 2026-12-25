@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import socket
 import stat
 import subprocess
@@ -201,6 +202,34 @@ class TestSetup(unittest.TestCase):
             r_sip = self.run_cmd([INSTALL_SH, "--check", "--no-service"], env)
             self.assertEqual(r_sip.returncode, 0, r_sip.stderr)
             self.assertIn("PRIVATE_API=1 requires SIP=off", r_sip.stdout + r_sip.stderr)
+            for flag in (["--check", "--bind", ""], ["--check", "--bind="]):
+                r = self.run_cmd([INSTALL_SH] + flag, env)
+                self.assertNotEqual(r.returncode, 0, f"{flag} unexpectedly passed")
+                self.assertIn("--bind requires a value", r.stderr)
+        for bad_conf, expect in [
+            ("VNC_PORT=abc\n", "VNC_PORT must be 5900-5999"),
+            ("SSH_PORT=70000\n", "SSH_PORT must be 1-65535"),
+        ]:
+            with tempfile.TemporaryDirectory() as d:
+                env, *_ = make_env(d, conf_text=bad_conf)
+                r = self.run_cmd([INSTALL_SH, "--check", "--no-service"], env)
+                self.assertNotEqual(r.returncode, 0, f"{bad_conf} unexpectedly passed")
+                self.assertIn(expect, r.stderr)
+
+    def test_dry_run_lean_bind_and_private_api_flags_are_read_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            inst = make_sysroot_install(d)
+            env, conf, state, _, _ = make_env(d)
+            r = self.run_cmd([inst, "--dry-run", "--lean", "--bind", "loopback", "--no-private-api"], env)
+            combined = r.stdout + r.stderr
+            self.assertEqual(r.returncode, 0, combined)
+            self.assertFalse(os.path.exists(conf), "--dry-run must not write box.conf")
+            self.assertFalse(os.path.exists(state), "--dry-run must not create state dir")
+            for expected in ("RAM_MB=3072", "BIND_ADDR=127.0.0.1", "PRIVATE_API=0"):
+                self.assertIn(expected, combined)
+            if os.path.isdir("/run/systemd/system") and shutil.which("systemctl"):
+                for expected in ("MemoryHigh=3584M", "MemoryMax=4096M", "CPUQuota=150%", "OOMScoreAdjust=200"):
+                    self.assertIn(expected, combined)
 
     def test_save_conf_updates_preserves_missing_newline_and_creates_parent_dir(self):
         with tempfile.TemporaryDirectory() as d:

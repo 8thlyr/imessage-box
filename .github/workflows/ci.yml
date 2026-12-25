@@ -50,6 +50,8 @@ jobs:
           t0 = time.monotonic()
           # Start largest/slowest test files first (LPT scheduling) to minimize parallel tail latency.
           files = sorted(glob.glob("tests/test_*.py"), key=lambda p: -os.path.getsize(p))
+          if not files:
+              sys.exit("no test files found under tests/test_*.py")
           def run_file(path):
               name = os.path.basename(path)
               t = time.monotonic()
@@ -67,6 +69,9 @@ jobs:
                   if rc != 0:
                       print(out)
                       failed.append(name)
+                  elif "Ran 0 tests" in out:
+                      print(out)
+                      failed.append(f"{name} (0 tests)")
                   else:
                       for line in out.splitlines():
                           if line.startswith(("Ran ", "OK", "test_")):
