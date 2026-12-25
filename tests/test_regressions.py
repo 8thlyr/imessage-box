@@ -2,9 +2,11 @@
 """Behavioral regression tests guarding against failures seen in real imessage-box installs."""
 import fcntl
 import http.server
+import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -463,6 +465,265 @@ port_free 100.64.0.2 1234
                 text=True,
             )
             self.assertEqual(res_allow.returncode, 0, res_allow.stderr)
+
+    def test_vm_help_and_subcommand_arg_validation(self):
+        """vm.sh -h/--help exits 0 and subcommands reject unexpected flags/args without mutating state."""
+        with tempfile.TemporaryDirectory() as d:
+            state_dir = os.path.join(d, "state")
+            vmd = os.path.join(state_dir, "vm")
+            shots = os.path.join(state_dir, "shots")
+            mock_bin = os.path.join(d, "bin")
+            mut_log = os.path.join(d, "mutations.log")
+            os.makedirs(vmd)
+            os.makedirs(shots)
+            os.makedirs(mock_bin)
+
+            for name in ("qemu-img", "systemctl", "sudo", "ssh"):
+                path = os.path.join(mock_bin, name)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(f'#!/usr/bin/env bash\necho "{name} $*" >> "{mut_log}"\nexit 0\n')
+                os.chmod(path, 0o755)
+
+            with open(os.path.join(vmd, "disk.qcow2"), "w", encoding="utf-8") as f:
+                f.write("original-disk")
+            with open(os.path.join(vmd, "base.qcow2"), "w", encoding="utf-8") as f:
+                f.write("base-disk")
+            with open(os.path.join(vmd, "OVMF_VARS.fd"), "w", encoding="utf-8") as f:
+                f.write("original-nvram")
+            with open(os.path.join(vmd, "OVMF_VARS.base.fd"), "w", encoding="utf-8") as f:
+                f.write("base-nvram")
+
+            env = {
+                **os.environ,
+                "PATH": f"{mock_bin}:{os.environ['PATH']}",
+                "BOX_CONF": os.path.join(d, "no-box.conf"),
+                "STATE_DIR": state_dir,
+                "VM_NAME": "imessage-box-arg-test",
+            }
+            vm_sh = os.path.join(REPO, "vm.sh")
+
+            for flag in ("-h", "--help"):
+                res = subprocess.run(
+                    [vm_sh, flag], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("start", res.stdout)
+                self.assertIn("reset", res.stdout)
+
+            for args in (
+                ["reset", "--help"],
+                ["compact", "--help"],
+                ["apply-config", "--help"],
+                ["stop", "--help"],
+                ["start", "--help"],
+                ["restart", "--help"],
+                ["shot", "--help"],
+                ["vnc", "--help"],
+                ["private-api", "--help"],
+            ):
+                res = subprocess.run(
+                    [vm_sh, *args], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True
+                )
+                self.assertEqual(res.returncode, 0, f"{args}: {res.stderr}")
+                self.assertIn("vm.sh", res.stdout)
+
+            for args in (
+                ["--help", "extra"],
+                ["reset", "--bogus"],
+                ["reset", "extra"],
+                ["compact", "--bogus"],
+                ["compact", "extra"],
+                ["apply-config", "--bogus"],
+                ["apply-config", "--dry-run", "--bogus"],
+                ["stop", "--bogus"],
+                ["stop", "notanumber"],
+                ["stop", "1", "extra"],
+                ["start", "--bogus"],
+                ["start", "extra"],
+                ["restart", "--bogus"],
+                ["restart", "extra"],
+                ["shot", "--bogus"],
+                ["shot", "testshot", "--bogus"],
+                ["vnc", "status", "--bogus"],
+                ["vnc", "off", "--bogus"],
+                ["private-api", "status", "--bogus"],
+                ["private-api", "off", "--bogus"],
+            ):
+                res = subprocess.run(
+                    [vm_sh, *args], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True
+                )
+                self.assertNotEqual(res.returncode, 0, f"expected failure for {args}")
+
+            self.assertFalse(os.path.exists(mut_log), "no side-effect commands should have run")
+            with open(os.path.join(vmd, "disk.qcow2"), encoding="utf-8") as f:
+                self.assertEqual(f.read(), "original-disk")
+            with open(os.path.join(vmd, "OVMF_VARS.fd"), encoding="utf-8") as f:
+                self.assertEqual(f.read(), "original-nvram")
+
+    def test_vm_private_api_verifies_restart_and_fails_with_hint(self):
+        """private-api on|off must fail non-zero with a recovery hint when BlueBubbles or helper fails."""
+        with tempfile.TemporaryDirectory() as d:
+            state_dir = os.path.join(d, "state")
+            vmd = os.path.join(state_dir, "vm")
+            secrets = os.path.join(state_dir, "secrets")
+            mock_bin = os.path.join(d, "bin")
+            mode_file = os.path.join(d, "bb.mode")
+            box_conf = os.path.join(d, "box.conf")
+            os.makedirs(vmd)
+            os.makedirs(secrets)
+            os.makedirs(mock_bin)
+
+            for fname, content in (
+                ("bluebubbles-password", "pw"),
+                ("mac-user-password", "macpw"),
+                ("guest_ssh_ed25519", "key\n"),
+            ):
+                with open(os.path.join(secrets, fname), "w", encoding="utf-8") as f:
+                    f.write(content)
+
+            lock = threading.Lock()
+            poll_state = {"tag": None, "hits": 0}
+
+            class Handler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, fmt, *args):
+                    pass
+
+                def send_json(self, code, payload):
+                    body = json.dumps(payload).encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def do_GET(self):
+                    path = urllib.parse.urlsplit(self.path).path
+                    with open(mode_file, encoding="utf-8") as f:
+                        mode = f.read().strip()
+                    if mode.startswith("drop_mid_poll"):
+                        with lock:
+                            if poll_state["tag"] != mode:
+                                poll_state["tag"] = mode
+                                poll_state["hits"] = 0
+                            poll_state["hits"] += 1
+                            hit = poll_state["hits"]
+                        mode = "helper_disconnected" if hit == 1 else "down"
+                    if mode == "down":
+                        self.send_json(503, {"status": 503, "message": "down"})
+                        return
+                    if path == "/api/v1/ping":
+                        self.send_json(200, {"status": 200, "data": "pong"})
+                        return
+                    if path == "/api/v1/server/info":
+                        if mode == "up_on":
+                            data = {"private_api": True, "helper_connected": True}
+                        elif mode == "up_off":
+                            data = {"private_api": False, "helper_connected": False}
+                        elif mode == "helper_disconnected":
+                            data = {"private_api": True, "helper_connected": False}
+                        else:
+                            self.send_json(503, {"status": 503})
+                            return
+                        self.send_json(200, {"status": 200, "data": data})
+                        return
+                    self.send_json(404, {"status": 404})
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            srv_thread.start()
+
+            vm_name = f"imessage-box-papi-{os.getpid()}"
+            dummy_vm = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60)", "-name", vm_name, "-dummy"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                with open(os.path.join(vmd, "qemu.pid"), "w", encoding="utf-8") as f:
+                    f.write(f"{dummy_vm.pid}\n")
+                with open(box_conf, "w", encoding="utf-8") as f:
+                    f.write(
+                        f'VM_NAME="{vm_name}"\n'
+                        f'STATE_DIR="{state_dir}"\n'
+                        f'BIND_ADDR="127.0.0.1"\n'
+                        f'BB_PORT="{srv.server_port}"\n'
+                        f'SSH_PORT="22299"\n'
+                    )
+
+                sleep_stub = os.path.join(mock_bin, "sleep")
+                with open(sleep_stub, "w", encoding="utf-8") as f:
+                    f.write("#!/usr/bin/env bash\nexit 0\n")
+                os.chmod(sleep_stub, 0o755)
+
+                ssh_stub = os.path.join(mock_bin, "ssh")
+                with open(ssh_stub, "w", encoding="utf-8") as f:
+                    f.write(
+                        "#!/usr/bin/env bash\n"
+                        "set -euo pipefail\n"
+                        "stdin_data=''\n"
+                        "if [[ ! -t 0 ]]; then stdin_data=\"$(cat)\"; fi\n"
+                        "payload=\"$*\n$stdin_data\"\n"
+                        "if [[ \"$payload\" == *csrutil* ]]; then\n"
+                        "  echo 'System Integrity Protection status: disabled.'\n"
+                        "  exit 0\n"
+                        "fi\n"
+                        "if [[ \"$payload\" == *sqlite3* ]]; then\n"
+                        "  [[ \"$stdin_data\" == *'set -euo pipefail'* ]] || { echo 'missing set -e in heredoc' >&2; exit 9; }\n"
+                        "  if [[ \"${MOCK_SSH_FAIL:-0}\" == 1 ]]; then exit 1; fi\n"
+                        "  printf '%s\\n' \"${POST_RESTART_MODE:?}\" > \"${BB_MODE_FILE:?}\"\n"
+                        "fi\n"
+                        "exit 0\n"
+                    )
+                os.chmod(ssh_stub, 0o755)
+
+                base_env = {
+                    k: v for k, v in os.environ.items()
+                    if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")
+                }
+                base_env.update({
+                    "PATH": f"{mock_bin}:{os.environ['PATH']}",
+                    "BOX_CONF": box_conf,
+                    "STATE_DIR": state_dir,
+                    "VM_NAME": vm_name,
+                    "BB_MODE_FILE": mode_file,
+                })
+                vm_sh = os.path.join(REPO, "vm.sh")
+
+                def run_papi(action, init_mode, post_mode, ssh_fail=False):
+                    with open(mode_file, "w", encoding="utf-8") as f:
+                        f.write(init_mode + "\n")
+                    return subprocess.run(
+                        [vm_sh, "private-api", action],
+                        env={
+                            **base_env,
+                            "POST_RESTART_MODE": post_mode,
+                            "MOCK_SSH_FAIL": "1" if ssh_fail else "0",
+                        },
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                    )
+
+                for action, init_m, post_m, ssh_fail in (
+                    ("off", "up_on", "down", False),
+                    ("on", "up_off", "helper_disconnected", False),
+                    ("on", "up_off", "drop_mid_poll:1", False),
+                    ("on", "up_off", "up_on", True),
+                ):
+                    res = run_papi(action, init_m, post_m, ssh_fail=ssh_fail)
+                    self.assertNotEqual(res.returncode, 0, f"{action}/{post_m}: {res.stdout}{res.stderr}")
+                    self.assertIn("doctor.sh", res.stdout + res.stderr)
+
+                res_on = run_papi("on", "up_off", "up_on")
+                self.assertEqual(res_on.returncode, 0, res_on.stdout + res_on.stderr)
+
+                res_off = run_papi("off", "up_on", "up_off")
+                self.assertEqual(res_off.returncode, 0, res_off.stdout + res_off.stderr)
+            finally:
+                dummy_vm.terminate()
+                dummy_vm.wait(timeout=3)
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":
