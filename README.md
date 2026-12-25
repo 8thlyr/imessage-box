@@ -274,15 +274,17 @@ two commands. Check `./status.sh` and verify sign-in before retiring the origina
 
 ### Update the host and BlueBubbles
 
-Back up first. With a running VM and a clean `master` checkout, run `./update.sh --check`
-to fetch the upstream revision and compare versions. `./update.sh` fast-forwards the host
-scripts and installs the pinned, checksum-verified BlueBubbles release if needed. It checks
-the server API (and Private API helper when it was connected), refreshes macOS privacy
-permissions automatically on code-signature changes when `SIP=off`, and rolls back on
-failure. `./update.sh --rollback` undoes the last
-recorded update, including BlueBubbles configuration if the app changed. It does not upgrade
-macOS. Restart a running web console to load new code. Stopping the console during a VM
-restart doesn't cancel the restart. Wait for it to finish before starting maintenance.
+Back up first. Run `./update.sh --check` to compare versions (when the VM is stopped, guest
+checks are skipped). `./update.sh` fast-forwards a clean `master` checkout and installs the
+pinned, checksum-verified BlueBubbles release if needed; on detached release tags, tarball
+installs, non-default branches, or checkouts without an `origin` remote, it skips host
+updates with upgrade instructions and still checks or updates BlueBubbles from local pins.
+It checks the server API (and Private API helper when it was connected), refreshes macOS
+privacy permissions automatically on code-signature changes when `SIP=off`, and rolls back on
+failure. `./update.sh --rollback` undoes the last recorded update, including BlueBubbles
+configuration if the app changed. It does not upgrade macOS. Restart a running web console
+to load new code. Stopping the console during a VM restart doesn't cancel the restart. Wait
+for it to finish before starting maintenance.
 
 ## Commands
 
@@ -308,7 +310,7 @@ restart doesn't cancel the restart. Wait for it to finish before starting mainte
 | `./vm.sh compact` | Stop the VM, reclaim sparse/zeroed space in `disk.qcow2`, and restart. |
 | `./vm.sh reset` | Revert to the clean 11 GB base image in seconds (signs iMessage out; keeps SMBIOS). |
 | `./db.sh sync\|stats\|chats\|messages\|thread\|search\|serve` | Sync and query the host-side SQLite database (with FTS5 search and optional read-only HTTP API). |
-| `./uninstall.sh [--yes] [--purge-cache]` | Stop and delete the VM, systemd units (VM, DB sync/HTTP, recovery timer) and `state/` (`--purge-cache` removes cached downloads too). |
+| `./uninstall.sh [--yes] [--purge-cache]` | Stop and delete the VM, systemd units (VM, DB sync/HTTP, recovery timer), recovery polkit/sudoers rule if present, and `state/` (`--purge-cache` removes cached downloads too). |
 
 ## Local SQLite database (`./db.sh`)
 
