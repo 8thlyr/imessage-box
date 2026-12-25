@@ -494,6 +494,40 @@ class TestSetup(unittest.TestCase):
             self.assertNotEqual(r6.returncode, 0)
             self.assertFalse(os.path.exists(os.path.join(st6, "vm", "base.qcow2")))
 
+    def test_help_and_early_smoke_test_refusal(self):
+        for flag in ("--help", "-h"):
+            r = self.run_cmd([INSTALL_SH, flag], dict(os.environ))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            lines = r.stdout.splitlines()
+            self.assertTrue(lines)
+            self.assertTrue(all(line.startswith("#") for line in lines), lines[-3:])
+            self.assertNotIn("erases and installs nothing", r.stdout.lower())
+
+        for rel, expected in (
+            ("vm/disk.qcow2", "refuses to erase"),
+            ("vm/base.qcow2", "refuses to erase"),
+            ("progress/macos-installed", "already installed"),
+        ):
+            with tempfile.TemporaryDirectory() as d:
+                env, conf, state, _, _ = make_env(
+                    d,
+                    extra_bins={"sudo": "#!/usr/bin/env bash\necho SUDO_CALLED >&2\nexit 99\n"},
+                )
+                target = os.path.join(state, rel)
+                write_file(target, "KEEP\n")
+                for args in (
+                    ["--smoke-test", "--lean", "--no-service"],
+                    ["--smoke-test", "--dry-run", "--no-service"],
+                ):
+                    r = self.run_cmd([INSTALL_SH] + args, env)
+                    self.assertNotEqual(r.returncode, 0, f"{rel} {args} unexpectedly succeeded")
+                    self.assertIn(expected, r.stderr)
+                    self.assertNotIn("SUDO_CALLED", r.stderr)
+                    self.assertFalse(os.path.exists(conf))
+                    self.assertFalse(os.path.exists(os.path.join(state, "install.lock")))
+                    with open(target, encoding="utf-8") as f:
+                        self.assertEqual(f.read(), "KEEP\n")
+
 
 if __name__ == "__main__":
     unittest.main()
