@@ -281,7 +281,7 @@ restart doesn't cancel the restart. Wait for it to finish before starting mainte
 |---|---|
 | `./install.sh [--lean] [--bind tailscale\|lan\|IP]` | Install or resume. CLI flags persist to `box.conf`. `--check` and `--dry-run` change nothing. |
 | `./status.sh [--fast] [--json]` | VM, CPU, memory, disk, service, VNC and messaging health. `--fast` shows average CPU since startup instead of taking a half-second live sample. |
-| `./doctor.sh` | Diagnose install, VM, network, sign-in and Private API issues. |
+| `./doctor.sh` | Diagnose install, VM, guest disk and LaunchAgents, network, sign-in and Private API issues. |
 | `./web.sh [--port PORT]` | Open a local management console. |
 | `./pair.sh` | Show a pairing QR code for the BlueBubbles mobile client. |
 | `./backup.sh create FILE -i KEY` / `./backup.sh restore FILE -i KEY` | [Back up or migrate a stopped box](#back-up-or-move-a-box). |
