@@ -60,7 +60,7 @@ read -r -p "Code (press Enter if no code was asked for): " CODE
 CODE="${CODE//[^0-9]/}"
 if [[ -n "$CODE" ]]; then
   [[ ${#CODE} -eq 6 ]] || die "the code must be 6 digits; run ./signin.sh --force to try again"
-  boxctl type "$QMP_TOOL" "$CODE"
+  printf '%s\n' "$CODE" | boxctl type-stdin "$QMP_TOOL"
 fi
 
 log "waiting for iMessage to activate (up to 3 min)"
