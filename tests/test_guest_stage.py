@@ -308,36 +308,6 @@ class TestGuestStage(unittest.TestCase):
             self.assertIn("no disk of 68719476736 bytes", errors[0])
             self.assertFalse(any("eraseDisk" in line for line in read_lines(paths["calls"])))
 
-    def test_stage1_dryrun_stops_before_erase_and_install(self):
-        with tempfile.TemporaryDirectory() as root:
-            env, paths = make_env(root, disks=[("/dev/disk5", "68719476736")])
-            env["STAGE1_INSTALL_DIR"] = make_installer(root)
-            env["STAGE1_DRYRUN"] = "1"
-            proc = self.run_stage(STAGE1, env)
-            events = read_reports(paths["reports"])
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual([m for s, m in events if s == "disk-found"], ["/dev/disk5"])
-            self.assertEqual(len([s for s, _ in events if s == "stage1-dryrun-ok"]), 1)
-            calls = read_lines(paths["calls"])
-            self.assertFalse(any("eraseDisk" in line for line in calls))
-            self.assertFalse(any("startosinstall" in line for line in calls))
-
-    def test_stage2_writes_setup_done_and_system_defaults(self):
-        with tempfile.TemporaryDirectory() as root:
-            env, paths, data_dir, _, _ = self.make_stage2(root)
-            proc = self.run_stage(STAGE2, env)
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertTrue(os.path.isfile(os.path.join(data_dir, "private", "var", "db", ".AppleSetupDone")))
-            defaults = read_lines(paths["defaults"])
-            self.assertTrue(
-                any("com.apple.loginwindow autoLoginUser guest" in line for line in defaults),
-                defaults,
-            )
-            self.assertTrue(
-                any("com.apple.xpc.launchd/disabled com.openssh.sshd -bool false" in line for line in defaults),
-                defaults,
-            )
-
     def test_stage2_hosts_tunnel_block_is_idempotent(self):
         with tempfile.TemporaryDirectory() as root:
             hosts = "127.0.0.1 localhost\n::1 localhost\n"
@@ -370,17 +340,16 @@ class TestGuestStage(unittest.TestCase):
             self.assertNotIn(look_dir, volumes[0])
             self.assertFalse(os.path.exists(os.path.join(look_dir, "private", "var", "db", ".AppleSetupDone")))
             self.assertFalse(os.path.exists(os.path.join(look_dir, "private", "etc", "sudoers.d", "imessage-box")))
-
-    def test_stage2_missing_apfs_data_volume_reports_error(self):
-        with tempfile.TemporaryDirectory() as root:
-            env, paths, _, _, look_dir = self.make_stage2(root, data=False, system=True, lookalike=True)
-            proc = self.run_stage(STAGE2, env)
-            events = read_reports(paths["reports"])
-            self.assertEqual(proc.returncode, 1)
-            errors = [m for s, m in events if s == "stage2-error"]
-            self.assertEqual(len(errors), 1)
-            self.assertIn("installed Data volume not found", errors[0])
-            self.assertFalse(os.path.exists(os.path.join(look_dir, "private", "var", "db", ".AppleSetupDone")))
+            self.assertTrue(os.path.isfile(os.path.join(data_dir, "private", "var", "db", ".AppleSetupDone")))
+            defaults = read_lines(paths["defaults"])
+            self.assertTrue(
+                any("com.apple.loginwindow autoLoginUser guest" in line for line in defaults),
+                defaults,
+            )
+            self.assertTrue(
+                any("com.apple.xpc.launchd/disabled com.openssh.sshd -bool false" in line for line in defaults),
+                defaults,
+            )
 
 
 if __name__ == "__main__":

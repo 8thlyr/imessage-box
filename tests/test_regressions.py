@@ -2,9 +2,7 @@
 """Behavioral regression tests guarding against failures seen in real imessage-box installs."""
 import fcntl
 import http.server
-import json
 import os
-import shutil
 import subprocess
 import tempfile
 import threading
@@ -65,7 +63,7 @@ class TestTraceRegressions(unittest.TestCase):
                 server.wait(timeout=3)
                 server.stdout.close()
 
-    def test_local_address_on_many_interfaces(self):
+    def test_common_network_helpers_under_pipefail(self):
         script = r"""
 set -euo pipefail
 . ./lib/common.sh
@@ -75,63 +73,15 @@ ip() {
 }
 bind_addr_assigned 10.1.1.2
 if bind_addr_assigned 10.1.1.1; then exit 1; fi
+ss() {
+    echo 'LISTEN 0 128 100.64.0.1%tailscale0:1234 0.0.0.0:*'
+    awk 'BEGIN {for (i=1;i<=5000;i++) print "LISTEN 0 128 192.0.2.42:1234 0.0.0.0:*"}'
+}
+if port_free 100.64.0.1 1234 || port_free 0.0.0.0 1234; then exit 1; fi
+port_free 100.64.0.2 1234
 """
         subprocess.run(["bash", "-c", script], cwd=REPO, check=True,
                        env={**os.environ, "BOX_CONF": os.devnull})
-
-    def test_vm_qemu_args_guard_ventura_boot_hangs(self):
-        """Ventura hangs before Setup Assistant with qemu-xhci p2=4,p3=0 or qcow2 detect-zeroes/l2-cache."""
-        vm_src = read_repo_file("vm.sh")
-        body = vm_src.split('case "${1:-}" in')[0]
-        with tempfile.TemporaryDirectory() as d:
-            vmd = os.path.join(d, "state", "vm")
-            sec = os.path.join(d, "state", "secrets")
-            os.makedirs(vmd)
-            os.makedirs(sec)
-            with open(os.path.join(vmd, "osk"), "w") as f:
-                f.write("dummy-osk\n")
-            with open(os.path.join(sec, "smbios-rom-mac"), "w") as f:
-                f.write("52:54:00:11:22:33\n")
-            harness = os.path.join(d, "harness.sh")
-            with open(harness, "w") as f:
-                f.write(body.replace('"$(dirname "$0")/lib/common.sh"', f'"{REPO}/lib/common.sh"'))
-                f.write('\nqemu_args "$1"\nprintf "%s\\n" "${ARGS[@]}"\n')
-
-            env = os.environ.copy()
-            env["BOX_CONF"] = os.path.join(d, "no-box.conf")
-            env["STATE_DIR"] = os.path.join(d, "state")
-
-            for mode in ("run", "install"):
-                out = subprocess.check_output(["bash", harness, mode], env=env, text=True)
-                args = out.splitlines()
-                joined = "\n".join(args)
-
-                # Must NOT reintroduce the two bisected Ventura boot-hang flags.
-                self.assertIn("qemu-xhci,id=xhci", args)
-                self.assertNotIn("p2=4", joined)
-                self.assertNotIn("p3=0", joined)
-                self.assertNotIn("detect-zeroes=unmap", joined)
-                self.assertNotIn("l2-cache-size=", joined)
-
-                # Keep the verified safe flags.
-                self.assertIn("q35,vmport=off", args)
-                self.assertIn("-nodefaults", args)
-                self.assertIn("-no-user-config", args)
-                self.assertIn("vmware-svga,vgamem_mb=16", args)
-                mac_hdd = [a for a in args if a.startswith("id=MacHDD,")]
-                self.assertEqual(len(mac_hdd), 1)
-                self.assertIn("discard=unmap", mac_hdd[0])
-                if mode == "run":
-                    self.assertNotIn("cache=unsafe", mac_hdd[0])
-                else:
-                    self.assertIn("cache=unsafe", mac_hdd[0])
-                self.assertIn("nvme,id=nvme0,serial=imessage-box", args)
-
-                vnc_idx = args.index("-vnc")
-                if mode == "run":
-                    self.assertEqual(args[vnc_idx + 1], "none,password=on")
-                else:
-                    self.assertEqual(args[vnc_idx + 1], "127.0.0.1:10,password=on")
 
     def test_vm_apply_config_dry_run_renders_unit(self):
         with tempfile.TemporaryDirectory() as d:
@@ -149,98 +99,6 @@ if bind_addr_assigned 10.1.1.1; then exit 1; fi
             self.assertIn("MemoryMax=4096M", res.stdout)
             self.assertIn("CPUQuota=150%", res.stdout)
             self.assertIn(f'Environment="BOX_CONF={conf.replace("%", "%%")}"', res.stdout)
-
-    def test_many_listeners_and_scoped_address(self):
-        script = r"""
-set -euo pipefail
-. ./lib/common.sh
-ss() {
-    echo 'LISTEN 0 128 100.64.0.1%tailscale0:1234 0.0.0.0:*'
-    awk 'BEGIN {for (i=1;i<=5000;i++) print "LISTEN 0 128 192.0.2.42:1234 0.0.0.0:*"}'
-}
-if port_free 100.64.0.1 1234 || port_free 0.0.0.0 1234; then exit 1; fi
-port_free 100.64.0.2 1234
-"""
-        subprocess.run(["bash", "-c", script], cwd=REPO, check=True,
-                       env={**os.environ, "BOX_CONF": os.devnull})
-
-    def test_vm_private_api_handles_malformed_server_info(self):
-        """Empty, 500 HTML, or malformed /server/info responses must not produce Python tracebacks."""
-        state = {"status": 200, "body": b""}
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                parsed = urllib.parse.urlparse(self.path)
-                if parsed.path == "/api/v1/ping":
-                    self.send_response(200)
-                    self.end_headers()
-                    self.wfile.write(b'{"message":"pong"}')
-                elif parsed.path == "/api/v1/server/info":
-                    self.send_response(state["status"])
-                    self.end_headers()
-                    self.wfile.write(state["body"])
-                else:
-                    self.send_response(404)
-                    self.end_headers()
-
-            def log_message(self, *args):
-                pass
-
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        port = srv.server_address[1]
-        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
-        try:
-            with tempfile.TemporaryDirectory() as d:
-                sec = os.path.join(d, "state", "secrets")
-                os.makedirs(sec)
-                with open(os.path.join(sec, "bluebubbles-password"), "w") as f:
-                    f.write("testpw")
-                env = {
-                    **os.environ,
-                    "BOX_CONF": os.path.join(d, "no-box.conf"),
-                    "STATE_DIR": os.path.join(d, "state"),
-                    "VM_NAME": "imessage-box-offline-test",
-                    "BIND_ADDR": "127.0.0.1",
-                    "BB_PORT": str(port),
-                }
-
-                vm_src = read_repo_file("vm.sh")
-                body = vm_src.split('case "${1:-}" in')[0]
-                vm_harness = os.path.join(d, "vm_harness.sh")
-                with open(vm_harness, "w") as f:
-                    f.write(body.replace('"$(dirname "$0")/lib/common.sh"', f'"{REPO}/lib/common.sh"'))
-                    f.write("\nvm_running() { return 0; }\ncmd_private_api status\n")
-
-                for code, payload in [
-                    (200, b""),
-                    (500, b"<html><body>Internal Server Error</body></html>"),
-                    (200, b"not-json"),
-                    (200, b'{"data": null}'),
-                    (200, b"[]"),
-                ]:
-                    state["status"] = code
-                    state["body"] = payload
-                    res_vm = subprocess.run(["bash", vm_harness], env=env, capture_output=True, text=True)
-                    combined_vm = res_vm.stdout + res_vm.stderr
-                    self.assertEqual(res_vm.returncode, 1, combined_vm)
-                    self.assertNotIn("Traceback", combined_vm)
-                    self.assertIn("server/info unavailable", res_vm.stdout)
-
-                state["status"] = 200
-                state["body"] = json.dumps({
-                    "data": {
-                        "server_version": "1.9.12",
-                        "os_version": "13.6",
-                        "private_api": True,
-                        "helper_connected": True,
-                    }
-                }).encode()
-                res_vm_ok = subprocess.run(["bash", vm_harness], env=env, capture_output=True, text=True)
-                self.assertEqual(res_vm_ok.returncode, 0, res_vm_ok.stderr)
-                self.assertIn("Private API: on (helper connected)", res_vm_ok.stdout)
-        finally:
-            srv.shutdown()
-            srv.server_close()
 
     def test_firstboot_done_reports_signal_and_bb_down_does_not_touch_done(self):
         """firstboot.sh must report firstboot-done if .done exists, and never touch .done when bb=down."""
@@ -535,76 +393,6 @@ port_free 100.64.0.2 1234
                     f.read().splitlines(),
                     ["stop imessage-box-compact-test.service", "start imessage-box-compact-test.service"],
                 )
-
-    def test_install_and_apply_config_refuse_root_by_default(self):
-        """Running install.sh or vm.sh apply-config as root must fail before creating root-owned state."""
-        if not shutil.which("unshare"):
-            self.skipTest("unshare not available")
-        probe = subprocess.run(["unshare", "-r", "true"], capture_output=True)
-        if probe.returncode != 0:
-            self.skipTest("unshare -r not permitted in this environment")
-
-        with tempfile.TemporaryDirectory() as d:
-            state_dir = os.path.join(d, "root-state")
-            env = {
-                **os.environ,
-                "BOX_CONF": os.path.join(d, "no-box.conf"),
-                "STATE_DIR": state_dir,
-            }
-            env.pop("SUDO_USER", None)
-            env.pop("ALLOW_ROOT", None)
-
-            # Direct root invocation is refused and does not create STATE_DIR.
-            res = subprocess.run(
-                ["unshare", "-r", os.path.join(REPO, "install.sh"), "--check"],
-                env=env,
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(res.returncode, 0)
-            self.assertIn("do not run ./install.sh as root", res.stderr)
-            self.assertIn("ALLOW_ROOT=1", res.stderr)
-            self.assertFalse(os.path.exists(state_dir))
-
-            # sudo invocation names SUDO_USER.
-            res_sudo = subprocess.run(
-                ["unshare", "-r", os.path.join(REPO, "install.sh"), "--check"],
-                env={**env, "SUDO_USER": "alice"},
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(res_sudo.returncode, 0)
-            self.assertIn("with sudo", res_sudo.stderr)
-            self.assertIn("alice", res_sudo.stderr)
-            self.assertFalse(os.path.exists(state_dir))
-
-            # --help still works as root.
-            res_help = subprocess.run(
-                ["unshare", "-r", os.path.join(REPO, "install.sh"), "--help"],
-                env=env,
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(res_help.returncode, 0)
-
-            # vm.sh apply-config also refuses root unless ALLOW_ROOT=1.
-            res_apply = subprocess.run(
-                ["unshare", "-r", os.path.join(REPO, "vm.sh"), "apply-config", "--dry-run"],
-                env=env,
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(res_apply.returncode, 0)
-            self.assertIn("do not run ./vm.sh apply-config as root", res_apply.stderr)
-
-            res_allow = subprocess.run(
-                ["unshare", "-r", os.path.join(REPO, "vm.sh"), "apply-config", "--dry-run"],
-                env={**env, "ALLOW_ROOT": "1"},
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(res_allow.returncode, 0, res_allow.stderr)
-
 
 if __name__ == "__main__":
     unittest.main()

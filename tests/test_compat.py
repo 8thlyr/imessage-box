@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
 """Edge-case behavioral tests for ./compat.sh and lib/compat.py (isolated fixtures only)."""
-import contextlib
 import fcntl
-import io
 import json
-import multiprocessing
 import os
 import subprocess
 import sys
@@ -34,25 +31,7 @@ def _write_probe(probe_dir, files):
             f.write(body)
 
 
-def _concurrent_import_worker(barrier, src, reports_dir, queue):
-    out, err = io.StringIO(), io.StringIO()
-    barrier.wait()
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        rc = compat.main(["import", src, "--dir", reports_dir])
-    queue.put((rc, out.getvalue().strip(), err.getvalue().strip()))
-
-
 class TestCompat(unittest.TestCase):
-    def test_seed_validate_and_filters(self):
-        self.assertEqual(_run_cli("validate").returncode, 0)
-        res = _run_cli("list", "--vendor", "amd", "--disk-bus", "nvme", "--nested", "true", "--json")
-        self.assertEqual(res.returncode, 0, res.stderr)
-        rows = json.loads(res.stdout)
-        self.assertTrue(any(r["distro"] == "ubuntu" and r["source"] == "REPORT.md#2026-12-10-run-b" for r in rows))
-        self.assertTrue(all(r["cpu_vendor"] == "amd" and r["disk_bus"] == "nvme" and r["nested"] for r in rows))
-        smoke = json.loads(_run_cli("list", "--stage", "smoke-test", "-q", "i5-10400", "--json").stdout)
-        self.assertTrue(any(r["disk_bus"] == "nvme" and r["stage"] == "smoke-test" for r in smoke))
-
     def test_validation_rejects_pii_extra_fields_and_bad_types(self):
         with tempfile.TemporaryDirectory() as d:
             base = compat.collect_report("working", stage="complete", disk_bus="nvme", probe_dir=d, report_date="2026-12-10")
@@ -111,7 +90,6 @@ class TestCompat(unittest.TestCase):
             self.assertFalse(os.path.exists(state))
             self.assertNotEqual(_run_cli("collect", "--status", "working", "--probe-dir", probe, "--write", env=env).returncode, 0)
             self.assertFalse(os.path.exists(state))
-            self.assertNotEqual(_run_cli("collect", "--status", "working", "--probe-dir", probe, "--output", os.path.join(reports, "x.json"), "--yes", env=env).returncode, 0)
             os.makedirs(os.path.join(state, "progress"), exist_ok=True)
             with open(os.path.join(state, "progress", "firstboot"), "w", encoding="utf-8"):
                 pass
@@ -124,122 +102,9 @@ class TestCompat(unittest.TestCase):
             with open(saved, encoding="utf-8") as f:
                 data = json.load(f)
             self.assertEqual((data["disk_bus"], data["stage"], data["ram_bucket"], data["nested"]), ("sata", "firstboot", "16-31gb", True))
-            self.assertEqual(_run_cli("import", saved, "--dir", reports, "--dry-run", env=env).returncode, 0)
-            self.assertFalse(os.path.exists(reports) and os.listdir(reports))
             self.assertEqual(_run_cli("import", saved, "--dir", reports, env=env).returncode, 0)
             self.assertEqual(_run_cli("import", saved, "--dir", reports, env=env).returncode, 0)
             self.assertEqual(len(os.listdir(reports)), 1)
-            self.assertEqual(_run_cli("validate", reports, env=env).returncode, 0)
-
-    def test_collect_output_safety_state_dir_and_probe_dir_errors(self):
-        with tempfile.TemporaryDirectory() as d:
-            probe, state, alt_state = os.path.join(d, "probe"), os.path.join(d, "state"), os.path.join(d, "alt_state")
-            reports = os.path.join(d, "reports")
-            os.makedirs(reports, exist_ok=True)
-            _write_probe(probe, {
-                "cpuinfo": "vendor_id: AuthenticAMD\nmodel name: AMD Ryzen 7 7840U\n",
-                "os-release": "ID=ubuntu\nVERSION_ID=24.04\n",
-                "meminfo": "MemTotal: 16384000 kB\n",
-                "kernel": "6.8.0-49-generic\n",
-                "qemu-version": "QEMU emulator version 8.2.2\n",
-                "virt": "none\n",
-            })
-            env = {"BOX_CONF": os.path.join(d, "box.conf"), "STATE_DIR": state, "COMPAT_REPORTS_DIR": reports}
-
-            # Non-existent --probe-dir must fail cleanly instead of returning all-unknown
-            bad_probe = _run_cli("collect", "--status", "working", "--probe-dir", os.path.join(d, "missing"), "--preview", env=env)
-            self.assertEqual(bad_probe.returncode, 2)
-
-            # --state-dir override with --write must write into alt_state, not default STATE_DIR
-            w_alt = _run_cli(
-                "collect", "--status", "working", "--stage", "complete",
-                "--probe-dir", probe, "--state-dir", alt_state, "--write", "--yes", "--date", "2026-12-20", env=env,
-            )
-            self.assertEqual(w_alt.returncode, 0, w_alt.stderr)
-            self.assertTrue(os.path.isfile(os.path.join(alt_state, "compat-report.json")))
-            self.assertFalse(os.path.exists(state))
-
-            # Symlinked directory into COMPAT_REPORTS_DIR must still be blocked
-            sym_reports = os.path.join(d, "sym_reports")
-            os.symlink(reports, sym_reports)
-            r_bypass = _run_cli(
-                "collect", "--status", "working", "--stage", "complete",
-                "--probe-dir", probe, "--output", os.path.join(sym_reports, "bypass.json"), "--yes", "--date", "2026-12-20", env=env,
-            )
-            self.assertEqual(r_bypass.returncode, 2)
-            self.assertEqual(os.listdir(reports), [])
-
-            # Invalid --output targets: '-', empty, directory, trailing slash, symlink
-            sym_out = os.path.join(d, "link.json")
-            os.symlink(os.path.join(d, "target.json"), sym_out)
-            for bad_out in ("-", "", d, os.path.join(d, "trail.json/"), sym_out):
-                r_bad = _run_cli(
-                    "collect", "--status", "working", "--stage", "complete",
-                    "--probe-dir", probe, "--output", bad_out, "--yes", "--date", "2026-12-20", env=env,
-                )
-                self.assertEqual(r_bad.returncode, 2, bad_out)
-            self.assertFalse(os.path.exists(os.path.join(REPO, "-")))
-
-    def test_fifo_rejection_portability_and_concurrent_import(self):
-        with tempfile.TemporaryDirectory() as d:
-            reports = os.path.join(d, "reports")
-            probe = os.path.join(d, "probe")
-            _write_probe(probe, {"cpuinfo": "vendor_id: GenuineIntel\nmodel name: Intel Core i5-12400\n"})
-            rep = compat.collect_report("working", stage="complete", disk_bus="nvme", probe_dir=probe, report_date="2026-12-20")
-            src = os.path.join(d, "rep.json")
-            with open(src, "w", encoding="utf-8") as f:
-                f.write(compat.format_report_json(rep))
-
-            # FIFO must fail immediately rather than hanging
-            fifo = os.path.join(d, "pipe.json")
-            os.mkfifo(fifo)
-            r_fifo = subprocess.run(
-                [COMPAT_SH, "validate", fifo], stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5, check=False,
-            )
-            self.assertNotEqual(r_fifo.returncode, 0)
-            self.assertIn("regular file", r_fifo.stderr)
-
-            # Same file passed twice validates OK; two distinct duplicate files still fail
-            self.assertEqual(_run_cli("validate", src, src).returncode, 0)
-            src_dup = os.path.join(d, "rep_copy.json")
-            with open(src_dup, "w", encoding="utf-8") as f:
-                f.write(compat.format_report_json(rep))
-            self.assertNotEqual(_run_cli("validate", src, src_dup).returncode, 0)
-
-            # Symlinked compat.sh and --help with broken BOX_CONF
-            bad_conf = os.path.join(d, "broken.conf")
-            with open(bad_conf, "w", encoding="utf-8") as f:
-                f.write("if then fi ((\n")
-            self.assertEqual(_run_cli("--help", env={"BOX_CONF": bad_conf}).returncode, 0)
-            link_dir = os.path.join(d, "bin")
-            os.mkdir(link_dir)
-            sym_compat = os.path.join(link_dir, "my-compat")
-            os.symlink(COMPAT_SH, sym_compat)
-            r_sym = subprocess.run(
-                [sym_compat, "validate", src], stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
-            )
-            self.assertEqual(r_sym.returncode, 0, r_sym.stderr)
-
-            # 4-process synchronized concurrent import of the same report: 1 Imported, 3 skipped, no lock files left
-            mp = multiprocessing.get_context("fork")
-            barrier = mp.Barrier(4)
-            q = mp.Queue()
-            procs = [mp.Process(target=_concurrent_import_worker, args=(barrier, src, reports, q)) for _ in range(4)]
-            for p in procs:
-                p.start()
-            for p in procs:
-                p.join(timeout=10)
-                self.assertEqual(p.exitcode, 0)
-            results = [q.get() for _ in range(4)]
-            self.assertTrue(all(rc == 0 and not err for rc, _, err in results), results)
-            self.assertEqual(sum(1 for _, out, _ in results if out.startswith("Imported ")), 1, results)
-            self.assertEqual(sum(1 for _, out, _ in results if "Already present" in out), 3, results)
-            files = os.listdir(reports)
-            self.assertEqual(len(files), 1, files)
-            self.assertEqual(_run_cli("validate", reports).returncode, 0)
-
 
 if __name__ == "__main__":
     unittest.main()

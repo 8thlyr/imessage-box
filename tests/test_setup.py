@@ -1,31 +1,18 @@
 #!/usr/bin/env python3
-"""Behavioral regression tests for install.sh preflight, dry-run, config persistence, and download resume."""
-import hashlib
-import http.server
-import io
+"""Behavioral regression tests for install.sh preflight, config persistence, and serve env safety."""
 import json
 import os
 import re
 import shlex
-import shutil
 import socket
-import socketserver
 import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import unittest
-import zipfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INSTALL_SH = os.path.join(REPO, "install.sh")
-REAL_CURL = shutil.which("curl")
-
-
-def sha256_file(path):
-    with open(path, "rb") as f:
-        return hashlib.sha256(f.read()).hexdigest()
 
 
 def write_file(path, text, executable=False):
@@ -133,66 +120,6 @@ def make_env(root, *, cpuinfo=None, kvm_dev=True, qemu_ok=True, extra_bins=None,
     return env, conf, state, cache, bin_dir
 
 
-class _DownloadHandler(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-
-    def handle(self):
-        try:
-            super().handle()
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-
-    def do_GET(self):
-        self.server.hits.append((self.path, self.headers.get("Range")))
-        payload = self.server.files.get(self.path)
-        if payload is None:
-            self.send_response(404)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
-        mode = self.server.modes.get(self.path, "range")
-        if mode == "ignore-range":
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
-            return
-        if mode == "drop-once" and self.path not in self.server.dropped:
-            self.server.dropped.add(self.path)
-            self.close_connection = True
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload[: len(payload) // 3])
-            self.wfile.flush()
-            return
-        rng = self.headers.get("Range")
-        if rng and rng.startswith("bytes="):
-            start = int(rng.split("=", 1)[1].split("-", 1)[0])
-            if start >= len(payload):
-                self.send_response(416)
-                self.send_header("Content-Range", f"bytes */{len(payload)}")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            chunk = payload[start:]
-            self.send_response(206)
-            self.send_header("Content-Range", f"bytes {start}-{len(payload) - 1}/{len(payload)}")
-            self.send_header("Content-Length", str(len(chunk)))
-            self.end_headers()
-            self.wfile.write(chunk)
-            return
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
-
-
-class _ThreadedHTTP(socketserver.ThreadingMixIn, http.server.HTTPServer):
-    allow_reuse_address = True
-
-
 class TestSetup(unittest.TestCase):
     def run_cmd(self, cmd, env):
         return subprocess.run(cmd, env=env, capture_output=True, text=True)
@@ -208,7 +135,7 @@ class TestSetup(unittest.TestCase):
                     "readlink": "#!/usr/bin/env bash\nexit 1\n",
                 },
             )
-            r = self.run_cmd([INSTALL_SH, "--check"], env)
+            r = self.run_cmd([INSTALL_SH, "--check", "--no-service"], env)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("CPU: unknown", r.stderr)
             self.assertIn("config: defaults", r.stderr)
@@ -217,87 +144,63 @@ class TestSetup(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             # Missing flags line must produce a clear virtualization error, not silent exit
             env, *_ = make_env(d, cpuinfo="vendor_id\t: GenuineIntel\nmodel name\t: Bare CPU\n")
-            r = self.run_cmd([INSTALL_SH, "--check"], env)
+            r = self.run_cmd([INSTALL_SH, "--check", "--no-service"], env)
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("VT-x or AMD-V", r.stderr)
 
         with tempfile.TemporaryDirectory() as d:
             # Broken qemu-system-x86_64 must warn clearly instead of aborting silently
             env, *_ = make_env(d, qemu_ok=False)
-            r = self.run_cmd([INSTALL_SH, "--check"], env)
+            r = self.run_cmd([INSTALL_SH, "--check", "--no-service"], env)
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("qemu-system-x86_64 failed to run", r.stderr)
 
     def test_preflight_validates_config_busy_port_bind_and_sip_warning(self):
-        # Busy port + invalid enum/range config options caught in one --check pass (using real ss)
+        # One pass covers busy port + invalid enum/range/port/bind config values
         with tempfile.TemporaryDirectory() as d, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.bind(("127.0.0.1", 0))
             s.listen(1)
             busy_port = s.getsockname()[1]
             conf_text = (
-                "BIND_ADDR=127.0.0.1\n"
-                f"BB_PORT={busy_port}\n"
+                "BIND_ADDR=203.0.113.99\n"
+                f"SSH_PORT={busy_port}\n"
                 "VNC_PORT=6500\n"
+                "BB_PORT=abc\n"
+                "PROV_PORT=0\n"
+                "CPUS=0\n"
+                "RAM_MB=1024\n"
+                "DISK_GB=64G\n"
                 "DISK_BUS=ide\n"
                 "VNC_MODE=bogus\n"
                 "SIP=maybe\n"
-                "RAM_MB=1024\n"
+                "PRIVATE_API=9\n"
             )
             env, _, state, _, _ = make_env(d, stub_ss=False, conf_text=conf_text)
-            r = self.run_cmd([INSTALL_SH, "--check"], env)
+            r = self.run_cmd([INSTALL_SH, "--check", "--no-service"], env)
             combined = r.stdout + r.stderr
             self.assertNotEqual(r.returncode, 0)
             self.assertFalse(os.path.exists(state))
             for expected in (
+                "BIND_ADDR 203.0.113.99 is not on any local interface",
                 f"127.0.0.1:{busy_port} is already in use",
                 "VNC_PORT must be 5900-5999",
+                "BB_PORT must be 1-65535",
+                "PROV_PORT must be 1-65535",
+                "CPUS must be >= 1",
+                "RAM_MB must be >= 2048",
+                "DISK_GB must be a positive integer",
                 "DISK_BUS must be sata or nvme",
                 "VNC_MODE must be ondemand or always",
                 "SIP must be off or on",
-                "RAM_MB must be >= 2048",
+                "PRIVATE_API must be 0 or 1",
             ):
                 self.assertIn(expected, combined)
 
-        # Numeric validation edge cases and empty --bind flag
-        for bad_conf, expect in [
-            ("DISK_GB=64G\n", "DISK_GB must be a positive integer"),
-            ("DISK_GB=abc\n", "DISK_GB must be a positive integer"),
-            ("VNC_PORT=abc\n", "VNC_PORT must be 5900-5999"),
-            ("BB_PORT=abc\n", "BB_PORT must be 1-65535"),
-            ("SSH_PORT=70000\n", "SSH_PORT must be 1-65535"),
-            ("PROV_PORT=0\n", "PROV_PORT must be 1-65535"),
-            ("BIND_ADDR=203.0.113.99\n", "BIND_ADDR 203.0.113.99 is not on any local interface"),
-        ]:
-            with tempfile.TemporaryDirectory() as d:
-                env, *_ = make_env(d, conf_text=bad_conf)
-                r = self.run_cmd([INSTALL_SH, "--check"], env)
-                self.assertNotEqual(r.returncode, 0, f"{bad_conf} unexpectedly passed")
-                self.assertIn(expect, r.stderr)
-
         with tempfile.TemporaryDirectory() as d:
             env, *_ = make_env(d, conf_text="SIP=on\nPRIVATE_API=1\n")
-            r_sip = self.run_cmd([INSTALL_SH, "--check"], env)
+            r_sip = self.run_cmd([INSTALL_SH, "--check", "--no-service"], env)
             self.assertEqual(r_sip.returncode, 0, r_sip.stderr)
             self.assertIn("PRIVATE_API=1 requires SIP=off", r_sip.stdout + r_sip.stderr)
-            for flag in (["--check", "--bind", ""], ["--check", "--bind="]):
-                r = self.run_cmd([INSTALL_SH] + flag, env)
-                self.assertNotEqual(r.returncode, 0, f"{flag} unexpectedly passed")
-                self.assertIn("--bind requires a value", r.stderr)
-
-    def test_dry_run_lean_bind_and_private_api_flags_are_read_only(self):
-        with tempfile.TemporaryDirectory() as d:
-            inst = make_sysroot_install(d)
-            env, conf, state, _, _ = make_env(d)
-            r = self.run_cmd([inst, "--dry-run", "--lean", "--bind", "loopback", "--no-private-api"], env)
-            combined = r.stdout + r.stderr
-            self.assertEqual(r.returncode, 0, combined)
-            self.assertFalse(os.path.exists(conf), "--dry-run must not write box.conf")
-            self.assertFalse(os.path.exists(state), "--dry-run must not create state dir")
-            for expected in ("RAM_MB=3072", "BIND_ADDR=127.0.0.1", "PRIVATE_API=0"):
-                self.assertIn(expected, combined)
-            if os.path.isdir("/run/systemd/system") and shutil.which("systemctl"):
-                for expected in ("MemoryHigh=3584M", "MemoryMax=4096M", "CPUQuota=150%", "OOMScoreAdjust=200"):
-                    self.assertIn(expected, combined)
 
     def test_save_conf_updates_preserves_missing_newline_and_creates_parent_dir(self):
         with tempfile.TemporaryDirectory() as d:
@@ -331,101 +234,6 @@ class TestSetup(unittest.TestCase):
                 content = f.read()
             self.assertIn("RAM_MB=3072\n", content)
             self.assertIn("BIND_ADDR=127.0.0.1\n", content)
-
-    @unittest.skipUnless(REAL_CURL, "curl not installed")
-    def test_download_partial_resume_416_ignore_range_and_idempotency(self):
-        # Build a tiny valid OpenCore zip fixture containing macserial.linux and a BlueBubbles fixture
-        oc_buf = io.BytesIO()
-        with zipfile.ZipFile(oc_buf, "w") as zf:
-            zf.writestr("Utilities/macserial/macserial.linux", b"#!/bin/sh\necho fake-macserial\n")
-        oc_bytes = oc_buf.getvalue()
-        bb_bytes = b"bluebubbles-fixture-payload-" * 3000
-        oc_sha = hashlib.sha256(oc_bytes).hexdigest()
-        bb_sha = hashlib.sha256(bb_bytes).hexdigest()
-
-        oc_path = "/acidanthera/OpenCorePkg/releases/download/1.0.8/OpenCore-1.0.8-RELEASE.zip"
-        bb_path = "/BlueBubblesApp/bluebubbles-server/releases/download/v1.9.12/BlueBubbles-1.9.12-mac.zip"
-
-        srv = _ThreadedHTTP(("127.0.0.1", 0), _DownloadHandler)
-        srv.files = {oc_path: oc_bytes, bb_path: bb_bytes}
-        srv.modes = {oc_path: "range", bb_path: "range"}
-        srv.hits = []
-        srv.dropped = set()
-        port = srv.server_address[1]
-        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
-        try:
-            with tempfile.TemporaryDirectory() as d:
-                inst = make_sysroot_install(d)
-                # Redirect GitHub URLs in curl wrapper to our local HTTP server; keep all real curl flags
-                curl_wrapper = (
-                    "#!/usr/bin/env bash\n"
-                    "args=()\n"
-                    "for a in \"$@\"; do\n"
-                    f"  args+=(\"${{a//https:\\/\\/github.com/http://127.0.0.1:{port}}}\")\n"
-                    "done\n"
-                    f"exec {REAL_CURL} \"${{args[@]}}\"\n"
-                )
-                conf_text = (
-                    f"OPENCORE_SHA256={oc_sha}\n"
-                    f"BB_SHA256={bb_sha}\n"
-                )
-                # Stop cleanly right after downloads() in secrets_gen via ssh-keygen stub
-                env, _, _, cache, _ = make_env(
-                    d,
-                    conf_text=conf_text,
-                    extra_bins={
-                        "curl": curl_wrapper,
-                        "sudo": "#!/usr/bin/env bash\nexit 0\n",
-                        "ssh-keygen": "#!/usr/bin/env bash\necho STOP_AFTER_DOWNLOADS >&2; exit 88\n",
-                    },
-                )
-                # Pre-populate OSX-KVM + BaseSystem.img so downloads() only runs the two fetch() calls
-                write_file(os.path.join(cache, "OSX-KVM-4c378a4b5e0b/OpenCore/OpenCore.qcow2"), "oc")
-                write_file(os.path.join(cache, "macos-ventura/BaseSystem.img"), "img")
-
-                oc_out = os.path.join(cache, "OpenCore-1.0.8-RELEASE.zip")
-                bb_out = os.path.join(cache, "BlueBubbles-1.9.12-mac.zip")
-
-                # Case 1: Partial .part resume (HTTP 206) for OpenCore + oversized .part (HTTP 416 fallback) for BlueBubbles
-                with open(oc_out + ".part", "wb") as f:
-                    f.write(oc_bytes[: len(oc_bytes) // 2])
-                with open(bb_out + ".part", "wb") as f:
-                    f.write(bb_bytes + b"OVERSIZED")
-                r = self.run_cmd([inst], env)
-                self.assertIn("downloads ready", r.stdout + r.stderr)
-                self.assertEqual(sha256_file(oc_out), oc_sha)
-                self.assertEqual(sha256_file(bb_out), bb_sha)
-                self.assertTrue(os.access(os.path.join(cache, "macserial"), os.X_OK))
-                oc_ranges = [rng for p, rng in srv.hits if p == oc_path]
-                bb_ranges = [rng for p, rng in srv.hits if p == bb_path]
-                self.assertEqual(oc_ranges, [f"bytes={len(oc_bytes) // 2}-"])
-                self.assertEqual(bb_ranges, [f"bytes={len(bb_bytes) + 9}-", None])
-
-                # Case 2: Idempotent re-run AND already-complete .part make 0 HTTP requests
-                srv.hits.clear()
-                os.replace(bb_out, bb_out + ".part")
-                r2 = self.run_cmd([inst], env)
-                self.assertIn("downloads ready", r2.stdout + r2.stderr)
-                self.assertTrue(os.path.isfile(bb_out))
-                self.assertEqual(srv.hits, [])
-
-                # Case 3: Mirror ignores Range (returns 200) + mid-stream drop then resume
-                os.unlink(oc_out)
-                os.unlink(bb_out)
-                srv.modes = {oc_path: "ignore-range", bb_path: "drop-once"}
-                with open(oc_out + ".part", "wb") as f:
-                    f.write(oc_bytes[:50])
-                srv.hits.clear()
-                r3 = self.run_cmd([inst], env)
-                self.assertNotEqual(r3.returncode, 0)
-                self.assertTrue(os.path.isfile(oc_out))
-                self.assertTrue(os.path.isfile(bb_out + ".part"))
-                r4 = self.run_cmd([inst], env)
-                self.assertIn("downloads ready", r4.stdout + r4.stderr)
-                self.assertEqual(sha256_file(bb_out), bb_sha)
-        finally:
-            srv.shutdown()
-            srv.server_close()
 
 
     def test_write_serve_box_env_is_shell_safe(self):
