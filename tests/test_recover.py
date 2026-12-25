@@ -77,7 +77,17 @@ class TestRecover(unittest.TestCase):
         self.assertEqual(self.run_rec("check")[0].returncode, 0)
         self.assertEqual(self.run_rec("check", STUB_SVC="enabled:inactive")[0].returncode, 0)
         self.spawn_vm()
-        self.assertEqual(self.run_rec("check", STUB_CURL="loggedout")[0].returncode, 0)
+        r_out, _ = self.run_rec("check", STUB_CURL="loggedout")
+        self.assertEqual(r_out.returncode, 3)
+        self.assertIn("./signin.sh", r_out.stderr)
+        r_st, _ = self.run_rec("status", STUB_CURL="loggedout")
+        self.assertEqual(r_st.returncode, 0)
+        self.assertIn("last error", r_st.stdout)
+        self.assertIn("./signin.sh", r_st.stdout)
+        self.assertEqual(self.run_rec("check", STUB_CURL="ok")[0].returncode, 0)
+        r_st_ok, _ = self.run_rec("status", STUB_CURL="ok")
+        self.assertNotIn("last error", r_st_ok.stdout)
+        self.assertNotIn("WARN:", r_st_ok.stdout)
         self.assertEqual(self.run_rec("check", STUB_CURL="401")[0].returncode, 3)
         self.assertEqual(self.run_rec("check", STUB_CURL="down", STUB_SS="other")[0].returncode, 3)
         self.assertEqual(self.run_rec("check", STUB_CURL="down", BIND_ADDR="100.64.0.9", STUB_IP="miss")[0].returncode, 3)
@@ -286,6 +296,16 @@ class TestRecover(unittest.TestCase):
         self.assertEqual((r_guest.returncode, acts_guest), (3, []))
         self.assertNotIn("Traceback", r_guest.stderr)
         self.assertIn("vm.sh ssh", r_guest.stderr)
+
+        # Full guest disk while BlueBubbles still answers HTTP 200
+        r_guest_up, acts_guest_up = self.run_rec("check", now=2100, STUB_CURL="ok")
+        self.assertEqual((r_guest_up.returncode, acts_guest_up), (3, []))
+        self.assertNotIn("Traceback", r_guest_up.stderr)
+        self.assertIn("vm.sh ssh", r_guest_up.stderr)
+        r_st, _ = self.run_rec("status", now=2105, STUB_CURL="ok")
+        self.assertEqual(r_st.returncode, 0)
+        self.assertIn("guest disk", r_st.stdout)
+        self.assertIn("last error", r_st.stdout)
 
 
 if __name__ == "__main__":
