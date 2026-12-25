@@ -118,7 +118,13 @@ lock_maintenance() {
 cmd_start() {
   local mode="${BOOT_MODE:-}" pid
   [[ -n "$mode" ]] || mode="$(cat "$VMD/boot-mode" 2>/dev/null || echo run)"
-  if pid="$(vm_pid)"; then log "$VM_NAME already running (pid $pid)"; return 0; fi
+  if pid="$(vm_pid)"; then
+    if [[ "$mode" == run ]]; then
+      rm -f "$VMD/manual-stopped"
+      date -Is > "$VMD/manual-running" 2>/dev/null || true
+    fi
+    log "$VM_NAME already running (pid $pid)"; return 0
+  fi
   [[ -f "$VMD/disk.qcow2" && -f "$VMD/opencore-$mode.qcow2" ]] || die "VM not built yet; run ./install.sh"
   lock_disks
   if vm_running; then return 0; fi
@@ -144,6 +150,10 @@ cmd_start() {
   local run_nice="$NICE"
   if [[ "$mode" != run || "${INSTALLING:-0}" == 1 ]]; then run_nice=0; fi
   nice -n "$run_nice" qemu-system-x86_64 "${ARGS[@]}" 8>&- 9>&-
+  if [[ "$mode" == run ]]; then
+    rm -f "$VMD/manual-stopped"
+    date -Is > "$VMD/manual-running" 2>/dev/null || true
+  fi
   for _ in $(seq 1 50); do [[ -S "$QMP_SOCK" ]] && break; sleep 0.2; done
   # VNC refuses every client until a password is set.
   if vnc_at_start "$mode"; then
@@ -153,7 +163,11 @@ cmd_start() {
 
 cmd_stop() {
   local t="${1:-150}" pid i
-  pid="$(vm_pid)" || { log "$VM_NAME is not running"; return 0; }
+  if [[ -d "$VMD" ]]; then
+    rm -f "$VMD/manual-running"
+    date -Is > "$VMD/manual-stopped" 2>/dev/null || true
+  fi
+  pid="$(vm_pid)" || { rm -f "$PIDFILE"; log "$VM_NAME is not running"; return 0; }
   if timeout 15 "${GSSH[@]}" true >/dev/null 2>&1; then
     timeout 20 "${GSSH[@]}" "sudo -n /sbin/shutdown -h now" >/dev/null 2>&1 || true
     log "guest shutdown requested over ssh"
@@ -162,14 +176,17 @@ cmd_stop() {
     log "guest ssh unreachable; sent ACPI power button"
   fi
   for ((i = 0; i < t; i++)); do
-    kill -0 "$pid" 2>/dev/null || { log "$VM_NAME stopped after ${i}s"; return 0; }
+    kill -0 "$pid" 2>/dev/null || { rm -f "$PIDFILE"; log "$VM_NAME stopped after ${i}s"; return 0; }
     if (( i == 60 )); then boxctl powerdown "$QMP_SOCK" 2>/dev/null || true; fi
     sleep 1
   done
   warn "still running after ${t}s; forcing quit"
   boxctl quit "$QMP_SOCK" 2>/dev/null || kill "$pid" 2>/dev/null || true
   sleep 3
-  kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -9 "$pid" 2>/dev/null || true
+  fi
+  rm -f "$PIDFILE"
   return 0
 }
 

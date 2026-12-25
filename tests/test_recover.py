@@ -114,13 +114,19 @@ class TestRecover(unittest.TestCase):
             self.assertEqual(self.run_rec("check", **env)[1], [])
         self.assertEqual(self.run_rec("check", **env)[1], ["sudo:-n systemctl restart imessage-box.service"])
         self.assertEqual(self.run_rec("check", now=1400, STUB_POLKIT="allow", **env)[1][-1], "polkit:imessage-box.service")
-        # A failed vm-restart keeps escalation: retry after cooldown stays on vm-restart, not bb-restart.
+        # A failed vm-restart keeps escalation, records last error in status, and clears on success.
         self.log.unlink()
         esc = dict(env, STUB_SSH="down", RECOVER_COOLDOWN_S="300", RECOVER_BUDGET_MAX="5")
         self.assertEqual(self.run_rec("check", now=2000, **esc)[1], ["ssh-bb-restart"])
         self.assertEqual(self.run_rec("check", now=2300, SUDO_RC="1", **esc)[0].returncode, 1)
+        r_st, _ = self.run_rec("status", now=2305, **esc)
+        self.assertEqual(r_st.returncode, 0)
+        self.assertIn("last error", r_st.stdout)
+        self.assertIn("./recover.sh privilege", r_st.stdout)
         r_esc, acts_esc = self.run_rec("check", now=2600, STUB_POLKIT="allow", **esc)
         self.assertEqual((r_esc.returncode, acts_esc[-1]), (0, "polkit:imessage-box.service"))
+        r_st2, _ = self.run_rec("status", now=2605, **esc)
+        self.assertNotIn("last error", r_st2.stdout)
 
     def test_unit_persists_relative_spaced_paths_and_env_vm_name(self):
         work = self.root / "my box work"
@@ -214,6 +220,72 @@ class TestRecover(unittest.TestCase):
         self.assertEqual(r_un.returncode, 0, r_un.stderr)
         self.assertFalse((udir / f"{vm}-recover.service").exists())
         self.assertFalse(self.state.exists())
+
+    def test_enable_warns_without_systemd_restart_permission(self):
+        (self.bin / "pkcheck").write_text("#!/usr/bin/env bash\nexit 2\n")
+        (self.bin / "pkcheck").chmod(0o755)
+        r_warn, _ = self.run_rec("enable", STUB_SVC="enabled:active", SUDO_RC="1")
+        self.assertEqual(r_warn.returncode, 0)
+        self.assertIn("./recover.sh privilege", r_warn.stderr)
+        (self.bin / "sudo").write_text(
+            '#!/usr/bin/env bash\n'
+            '[[ "$*" == "-n -l" ]] && { echo "    (root) NOPASSWD: /usr/bin/systemctl restart imessage-box.service"; exit 0; }\n'
+            'exit 0\n'
+        )
+        (self.bin / "sudo").chmod(0o755)
+        r_ok, _ = self.run_rec("enable", STUB_SVC="enabled:active")
+        self.assertEqual(r_ok.returncode, 0)
+        self.assertNotIn("./recover.sh privilege", r_ok.stderr)
+
+    def test_manual_crash_recovers_while_intentional_stop_stays_stopped(self):
+        (self.state / "vm" / "manual-running").write_text("2026-01-01T00:00:00Z\n")
+        fast = {"RECOVER_FAIL_THRESHOLD": "1", "RECOVER_MIN_OUTAGE_S": "0", "STUB_SS": "none"}
+        r_crash, acts = self.run_rec("check", now=1000, **fast)
+        self.assertEqual((r_crash.returncode, acts), (0, ["vm:stop", "vm:start"]))
+        dpid = int((self.root / "dpid").read_text().strip())
+        self.addCleanup(lambda: os.kill(dpid, 15) if os.path.exists(f"/proc/{dpid}") else None)
+
+        self.log.unlink()
+        (self.state / "vm" / "manual-running").unlink()
+        (self.state / "vm" / "manual-stopped").write_text("2026-01-01T00:05:00Z\n")
+        r_stop, acts_stop = self.run_rec("check", now=2000, **fast)
+        self.assertEqual((r_stop.returncode, acts_stop), (0, []))
+        self.assertIn("intentionally stopped VM", r_stop.stderr)
+
+    def test_full_host_and_guest_disks_report_cleanly_without_restart(self):
+        self.spawn_vm()
+        fast = {"RECOVER_FAIL_THRESHOLD": "1", "RECOVER_MIN_OUTAGE_S": "0", "STUB_CURL": "down"}
+        # Full host disk
+        (self.bin / "df").write_text(
+            '#!/usr/bin/env bash\n'
+            'printf "Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/x 1024 1024 0 100%% /\\n"\n'
+        )
+        (self.bin / "df").chmod(0o755)
+        r_host, acts_host = self.run_rec("check", now=1000, **fast)
+        self.assertEqual((r_host.returncode, acts_host), (3, []))
+        self.assertNotIn("Traceback", r_host.stderr)
+        self.assertIn("vm.sh compact", r_host.stderr)
+
+        # Full guest disk (restore host df, stub guest df inside SSH)
+        (self.bin / "df").unlink()
+        guest_bin = self.root / "guest-bin"
+        guest_bin.mkdir()
+        (guest_bin / "df").write_text(
+            '#!/usr/bin/env bash\n'
+            'printf "Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/disk3s5 67108864 67108864 0 100%% /\\n"\n'
+        )
+        (guest_bin / "df").chmod(0o755)
+        (self.bin / "ssh").write_text(
+            '#!/usr/bin/env bash\n'
+            'if [[ "$*" == *"bash -s"* ]]; then echo ssh-bb-restart >> "$STUB_LOG"; exit 0; fi\n'
+            'last="${@: -1}"\n'
+            f'PATH="{guest_bin}:$PATH" bash -c "$last"\n'
+        )
+        (self.bin / "ssh").chmod(0o755)
+        r_guest, acts_guest = self.run_rec("check", now=2000, **fast)
+        self.assertEqual((r_guest.returncode, acts_guest), (3, []))
+        self.assertNotIn("Traceback", r_guest.stderr)
+        self.assertIn("vm.sh ssh", r_guest.stderr)
 
 
 if __name__ == "__main__":
