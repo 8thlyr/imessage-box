@@ -303,7 +303,7 @@ restart doesn't cancel the restart. Wait for it to finish before starting mainte
 | `./vm.sh compact` | Stop the VM, reclaim sparse/zeroed space in `disk.qcow2`, and restart. |
 | `./vm.sh reset` | Revert to the clean 11 GB base image in seconds (signs iMessage out; keeps SMBIOS). |
 | `./db.sh sync\|stats\|chats\|messages\|thread\|search\|serve` | Sync and query the host-side SQLite database (with FTS5 search and optional read-only HTTP API). |
-| `./uninstall.sh [--yes] [--purge-cache]` | Stop and delete the VM, systemd unit and `state/` (`--purge-cache` removes cached downloads too). |
+| `./uninstall.sh [--yes] [--purge-cache]` | Stop and delete the VM, systemd units (VM, DB sync/HTTP, recovery timer) and `state/` (`--purge-cache` removes cached downloads too). |
 
 ## Local SQLite database (`./db.sh`)
 
