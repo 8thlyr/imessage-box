@@ -179,9 +179,9 @@ class TestSignin(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn("iMessage is signed in as alice@example.com", r.stderr)
             self.assertEqual(h.typed_stdin(), [[h.qmp_tool, "alice@example.com"],
-                                               [h.qmp_tool, "secretpw"]])
-            types = [c for c in h.boxctl() if c.startswith("type ")]
-            self.assertEqual(types, [f"type {h.qmp_tool} 654321"])
+                                               [h.qmp_tool, "secretpw"],
+                                               [h.qmp_tool, "654321"]])
+            self.assertEqual([c for c in h.boxctl() if c.startswith("type ")], [])
             self.assertNotIn("secretpw", r.stdout + r.stderr)
 
     def test_private_api_messages_launch_branch(self):
@@ -216,12 +216,15 @@ class TestSignin(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, harness(tmp, seq) as h:
             r = h.run(stdin="alice@example.com\nsecretpw\n 123-45 6 \n")
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            types = [c for c in h.boxctl() if c.startswith("type ")]
-            self.assertEqual(types, [f"type {h.qmp_tool} 123456"])
+            self.assertEqual(h.typed_stdin(), [[h.qmp_tool, "alice@example.com"],
+                                               [h.qmp_tool, "secretpw"],
+                                               [h.qmp_tool, "123456"]])
+            self.assertEqual([c for c in h.boxctl() if c.startswith("type ")], [])
             r = h.run(stdin="alice@example.com\nsecretpw\n12-34\n")
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
             self.assertIn("the code must be 6 digits", r.stderr)
-            self.assertEqual([c for c in h.boxctl() if c.startswith("type ")], types)
+            self.assertEqual(h.typed_stdin()[3:], [[h.qmp_tool, "alice@example.com"],
+                                                   [h.qmp_tool, "secretpw"]])
 
 
 if __name__ == "__main__":
