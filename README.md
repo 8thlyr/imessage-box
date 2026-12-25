@@ -300,7 +300,7 @@ restart doesn't cancel the restart. Wait for it to finish before starting mainte
 | `./compat.sh list` | Search [compatibility reports](compatibility/). Preview your own with `./compat.sh collect --status working --preview`. Nothing is uploaded. |
 | `./signin.sh [--force]` | Sign in to iMessage over QMP (Apple ID + 6-digit phone code). Nothing stored or logged. |
 | `./vm.sh start\|stop\|restart` | Start/stop (or `sudo systemctl restart imessage-box` when the unit is installed). |
-| `./vm.sh apply-config [--dry-run]` | Sync systemd cgroup limits and config from `box.conf` and restart if running. |
+| `./vm.sh apply-config [--dry-run]` | Validate and sync systemd unit/cgroup config from `box.conf`, restart if running (rolling back on failure), and update BlueBubbles' advertised URL in the guest. |
 | `./vm.sh private-api [on\|off\|status]` | Toggle or check BlueBubbles Private API (`DisableLibraryValidation` + `process-dylib`). |
 | `./vm.sh vnc [on\|off\|status]` | Toggle the on-demand VNC listener (off by default in steady state). |
 | `./vm.sh ssh [cmd]` | Guest shell over loopback SSH (key auth, `127.0.0.1` only). |
@@ -368,8 +368,10 @@ runs, and QEMU daemonizes so the install survives SSH disconnects. Logs live in
    installs the login and 60s keepalive LaunchAgents.
 9. **Snapshot (~43 s on NVMe):** stops the VM cleanly, compresses the ~15 GB disk with 16-coroutine
    zstd into read-only `base.qcow2` (~11 GB), and creates a thin writable overlay.
-10. **Systemd unit:** writes `imessage-box.service` (mode `0644`) with cgroup limits and starts it
-    at boot (`--no-service` skips systemd).
+10. **Systemd unit:** validates and writes `imessage-box.service` (mode `0644`) with cgroup
+    limits, restarts an active VM when bind/sizing config changes, syncs BlueBubbles' guest
+    `server_address`, and rolls back if systemd fails (`--no-service` skips systemd; missing
+    systemd warns before falling back to manual start).
 
 </details>
 

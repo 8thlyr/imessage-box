@@ -82,6 +82,8 @@ ss() {
 }
 if port_free 100.64.0.1 1234 || port_free 0.0.0.0 1234; then exit 1; fi
 port_free 100.64.0.2 1234
+port_free 100.64.0.1 1234 100.64.0.1
+if port_free 192.0.2.42 1234 100.64.0.1; then exit 1; fi
 """
         subprocess.run(["bash", "-c", script], cwd=REPO, check=True,
                        env={**os.environ, "BOX_CONF": os.devnull})
@@ -90,7 +92,11 @@ port_free 100.64.0.2 1234
         with tempfile.TemporaryDirectory() as d:
             conf = os.path.join(d, "box 100%.conf")
             with open(conf, "w") as f:
-                f.write("RAM_MB=3072\nMEM_HIGH_MB=3584\nMEM_MAX_MB=4096\nCPU_QUOTA=150%\n")
+                f.write(
+                    "BIND_ADDR=100.64.0.10\n"
+                    "RAM_MB=3072\nMEM_HIGH_MB=3584\nMEM_MAX_MB=4096\n"
+                    "MEM_SWAP_MAX_MB=0\nCPU_QUOTA=150%\nIO_WEIGHT=50\n"
+                )
             res = subprocess.run(
                 [os.path.join(REPO, "vm.sh"), "apply-config", "--dry-run"],
                 env={**os.environ, "BOX_CONF": conf},
@@ -98,10 +104,63 @@ port_free 100.64.0.2 1234
                 text=True,
             )
             self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("BIND_ADDR=100.64.0.10", res.stdout)
+            self.assertIn("RAM_MB=3072", res.stdout)
             self.assertIn("MemoryHigh=3584M", res.stdout)
             self.assertIn("MemoryMax=4096M", res.stdout)
+            self.assertIn("MemorySwapMax=0M", res.stdout)
             self.assertIn("CPUQuota=150%", res.stdout)
             self.assertIn(f'Environment="BOX_CONF={conf.replace("%", "%%")}"', res.stdout)
+
+            # Empty optional cgroup caps omit those directives.
+            empty_conf = os.path.join(d, "empty-limits.conf")
+            with open(empty_conf, "w") as f:
+                f.write(
+                    "MEM_HIGH_MB=\nMEM_MAX_MB=\nMEM_SWAP_MAX_MB=\n"
+                    "CPU_QUOTA=\nIO_WEIGHT=\nOOM_SCORE_ADJUST=\n"
+                )
+            res_empty = subprocess.run(
+                [os.path.join(REPO, "vm.sh"), "apply-config", "--dry-run"],
+                env={**os.environ, "BOX_CONF": empty_conf},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_empty.returncode, 0, res_empty.stderr)
+            for omitted in ("MemoryHigh=", "MemoryMax=", "MemorySwapMax=", "CPUQuota=", "IOWeight=", "OOMScoreAdjust="):
+                self.assertNotIn(omitted, res_empty.stdout)
+
+            # Invalid VM/unit/cgroup settings must be rejected before rendering or installing.
+            for bad_kv in (
+                "VM_NAME='bad name'",
+                "VM_NAME='bad@name'",
+                "VM_NAME='-bad'",
+                "CPUS=0\nCPU_QUOTA=",
+                "RAM_MB=0",
+                "RAM_MB=1024",
+                "BB_PORT=0",
+                "SSH_PORT=70000",
+                "VNC_PORT=8080",
+                "VNC_MODE=bogus",
+                "DISK_BUS=nvm",
+                "NICE=999",
+                "OOM_SCORE_ADJUST=9999",
+                "MEM_HIGH_MB=notanumber",
+                "MEM_MAX_MB=notanumber",
+                "MEM_SWAP_MAX_MB=notanumber",
+                "CPU_QUOTA=notaquota",
+                "IO_WEIGHT=99999",
+            ):
+                bad_conf = os.path.join(d, "bad.conf")
+                with open(bad_conf, "w") as f:
+                    f.write(bad_kv + "\n")
+                res_bad = subprocess.run(
+                    [os.path.join(REPO, "vm.sh"), "apply-config", "--dry-run"],
+                    env={**os.environ, "BOX_CONF": bad_conf},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(res_bad.returncode, 0, f"{bad_kv} unexpectedly passed")
+                self.assertIn(bad_kv.split("=", 1)[0], res_bad.stderr)
 
     def test_firstboot_done_reports_signal_and_bb_down_does_not_touch_done(self):
         """firstboot.sh must report firstboot-done if .done exists, and never touch .done when bb=down."""
@@ -732,6 +791,155 @@ port_free 100.64.0.2 1234
 
                 res_off = run_papi("off", "up_on", "up_off")
                 self.assertEqual(res_off.returncode, 0, res_off.stdout + res_off.stderr)
+            finally:
+                dummy_vm.terminate()
+                dummy_vm.wait(timeout=3)
+                srv.shutdown()
+                srv.server_close()
+
+    def test_sync_guest_server_address_waits_for_bb_and_verifies_live_url(self):
+        """sync_guest_server_address must wait for BlueBubbles boot before SSH and verify server/info."""
+        with tempfile.TemporaryDirectory() as d:
+            state_dir = os.path.join(d, "state")
+            vmd = os.path.join(state_dir, "vm")
+            secrets = os.path.join(state_dir, "secrets")
+            mock_bin = os.path.join(d, "bin")
+            os.makedirs(vmd)
+            os.makedirs(secrets)
+            os.makedirs(mock_bin)
+
+            with open(os.path.join(secrets, "bluebubbles-password"), "w", encoding="utf-8") as f:
+                f.write("test-pw\n")
+            with open(os.path.join(secrets, "guest_ssh_ed25519"), "w", encoding="utf-8") as f:
+                f.write("dummy-key\n")
+
+            live_addr_file = os.path.join(d, "live-addr")
+            event_log = os.path.join(d, "events.log")
+            box_conf = os.path.join(d, "box.conf")
+            ping_state = {"fail_left": 0}
+            lock = threading.Lock()
+
+            class Handler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+
+                def _send(self, code, payload):
+                    body = json.dumps(payload).encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def do_GET(self):
+                    path = urllib.parse.urlsplit(self.path).path
+                    if path == "/api/v1/ping":
+                        with lock:
+                            if ping_state["fail_left"] > 0:
+                                ping_state["fail_left"] -= 1
+                                with open(event_log, "a", encoding="utf-8") as f:
+                                    f.write("ping:503\n")
+                                self._send(503, {"status": 503, "message": "Booting"})
+                                return
+                            with open(event_log, "a", encoding="utf-8") as f:
+                                f.write("ping:200\n")
+                        self._send(200, {"status": 200, "message": "Success", "data": "pong"})
+                        return
+                    if path == "/api/v1/server/info":
+                        addr = open(live_addr_file, encoding="utf-8").read().strip()
+                        data = {"server_version": "1.9.12"}
+                        if addr != "__OMIT__":
+                            data["server_address"] = addr
+                        self._send(200, {"status": 200, "message": "Success", "data": data})
+                        return
+                    self._send(404, {"status": 404})
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+            vm_name = f"imessage-box-sync-{os.getpid()}"
+            dummy_vm = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60)", "-name", vm_name, "-dummy"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                with open(os.path.join(vmd, "qemu.pid"), "w", encoding="utf-8") as f:
+                    f.write(f"{dummy_vm.pid}\n")
+                target_url = "https://new.example.ts.net"
+                with open(box_conf, "w", encoding="utf-8") as f:
+                    f.write(
+                        f'VM_NAME="{vm_name}"\n'
+                        f'STATE_DIR="{state_dir}"\n'
+                        f'BIND_ADDR="127.0.0.1"\n'
+                        f'BB_PORT="{srv.server_port}"\n'
+                        f'SSH_PORT="22298"\n'
+                        f'SERVER_URL="{target_url}"\n'
+                    )
+
+                sleep_stub = os.path.join(mock_bin, "sleep")
+                with open(sleep_stub, "w", encoding="utf-8") as f:
+                    f.write("#!/usr/bin/env bash\nexit 0\n")
+                os.chmod(sleep_stub, 0o755)
+
+                ssh_stub = os.path.join(mock_bin, "ssh")
+                with open(ssh_stub, "w", encoding="utf-8") as f:
+                    f.write(
+                        "#!/usr/bin/env bash\n"
+                        "set -euo pipefail\n"
+                        "last=\"${!#}\"\n"
+                        "printf 'ssh:%s\\n' \"$last\" >> \"${EVENT_LOG:?}\"\n"
+                        "if [[ \"$last\" == true ]]; then exit 0; fi\n"
+                        "cat >/dev/null\n"
+                        "if [[ -n \"${POST_UPDATE_ADDR:-}\" ]]; then\n"
+                        "  printf '%s\\n' \"$POST_UPDATE_ADDR\" > \"${LIVE_ADDR_FILE:?}\"\n"
+                        "fi\n"
+                        "exit 10\n"
+                    )
+                os.chmod(ssh_stub, 0o755)
+
+                base_env = {
+                    k: v for k, v in os.environ.items()
+                    if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")
+                }
+                base_env.update({
+                    "PATH": f"{mock_bin}:{os.environ['PATH']}",
+                    "BOX_CONF": box_conf,
+                    "STATE_DIR": state_dir,
+                    "EVENT_LOG": event_log,
+                    "LIVE_ADDR_FILE": live_addr_file,
+                })
+
+                def run_sync(fail_pings, init_addr, post_addr):
+                    with lock:
+                        ping_state["fail_left"] = fail_pings
+                    open(event_log, "w", encoding="utf-8").close()
+                    with open(live_addr_file, "w", encoding="utf-8") as f:
+                        f.write(init_addr + "\n")
+                    return subprocess.run(
+                        ["bash", "-c", 'set -euo pipefail; . ./lib/common.sh; sync_guest_server_address 10'],
+                        cwd=REPO,
+                        env={**base_env, "POST_UPDATE_ADDR": post_addr},
+                        capture_output=True,
+                        text=True,
+                    )
+
+                # Waits for BlueBubbles ping before touching SSH, then verifies updated server_address.
+                r_ok = run_sync(2, "http://127.0.0.1:1234", target_url)
+                self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+                events = open(event_log, encoding="utf-8").read().splitlines()
+                first_ssh = next(i for i, e in enumerate(events) if e.startswith("ssh:"))
+                self.assertEqual(events[:3], ["ping:503", "ping:503", "ping:200"])
+                self.assertGreater(first_ssh, 2)
+
+                # Fails if BlueBubbles keeps reporting the stale server_address after restart.
+                r_stale = run_sync(0, "http://127.0.0.1:1234", "http://127.0.0.1:1234")
+                self.assertNotEqual(r_stale.returncode, 0, r_stale.stdout + r_stale.stderr)
+                self.assertIn("http://127.0.0.1:1234", r_stale.stderr)
+
+                # Succeeds when server/info omits server_address.
+                r_omit = run_sync(0, "__OMIT__", "__OMIT__")
+                self.assertEqual(r_omit.returncode, 0, r_omit.stdout + r_omit.stderr)
             finally:
                 dummy_vm.terminate()
                 dummy_vm.wait(timeout=3)

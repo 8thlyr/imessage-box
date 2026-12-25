@@ -380,7 +380,7 @@ cmd_reset() {
 }
 
 cmd_apply_config() {
-  local dry=0 sudo_cmd=sudo unit="/etc/systemd/system/$VM_NAME.service" body cur_unit=""
+  local dry=0 unit="/etc/systemd/system/$VM_NAME.service" body
   case "${1:-}" in
     "")
       (( $# == 0 )) || die_usage "unexpected argument for apply-config: $1 (usage: ./vm.sh apply-config [--dry-run])"
@@ -399,7 +399,7 @@ cmd_apply_config() {
       ;;
   esac
   refuse_root "./vm.sh apply-config"
-  [[ $EUID -eq 0 ]] && sudo_cmd=""
+  validate_unit_config || die "invalid systemd unit/cgroup configuration in $BOX_CONF"
   body="$(render_systemd_unit)"
   if (( dry )); then
     printf '[dry-run] would write %s:\n%s\n' "$unit" "$body"
@@ -407,20 +407,38 @@ cmd_apply_config() {
   fi
   have systemctl && [[ -d /run/systemd/system ]] || die "systemd is not running on this host"
   lock_operation
-  if [[ -r "$unit" ]]; then cur_unit="$(cat "$unit" 2>/dev/null || true)"
-  elif [[ -e "$unit" ]]; then cur_unit="$($sudo_cmd cat "$unit" 2>/dev/null || true)"; fi
-  if [[ "$cur_unit" != "$body" || ( -e "$unit" && ! -r "$unit" ) ]]; then
-    (umask 022; $sudo_cmd tee "$unit" >/dev/null <<<"$body")
-    $sudo_cmd chmod 644 "$unit"
-    $sudo_cmd systemctl daemon-reload
-    ok "updated $unit from $BOX_CONF"
-  else
-    ok "$unit already matches $BOX_CONF"
+  if vm_running; then
+    if have ip && ! bind_addr_assigned "$BIND_ADDR"; then
+      die "BIND_ADDR $BIND_ADDR is not on any local interface (check 'ip -br addr' or update BIND_ADDR in $BOX_CONF)"
+    fi
+    if have ss; then
+      local cur_bb_addr="" cur_bb_port="" cur_ssh_port="" cur_vnc_addr="" cur_vnc_port=""
+      if read -r cur_bb_addr cur_bb_port cur_ssh_port cur_vnc_addr cur_vnc_port < <(vm_runtime_ports); then
+        local ignore_bb="" ignore_ssh="" ignore_vnc=""
+        if [[ "$BB_PORT" == "$cur_bb_port" && "$cur_bb_addr" != "-" ]]; then ignore_bb="$cur_bb_addr"; fi
+        if [[ "$SSH_PORT" == "$cur_ssh_port" ]]; then ignore_ssh="127.0.0.1"; fi
+        if [[ "$VNC_PORT" == "$cur_vnc_port" && "$cur_vnc_addr" != "-" ]]; then ignore_vnc="$cur_vnc_addr"; fi
+        port_free "$BIND_ADDR" "$BB_PORT" "$ignore_bb" || die "port $BIND_ADDR:$BB_PORT is already in use (set BB_PORT in $BOX_CONF)"
+        port_free 127.0.0.1 "$SSH_PORT" "$ignore_ssh" || die "port 127.0.0.1:$SSH_PORT is already in use (set SSH_PORT in $BOX_CONF)"
+        if [[ "$VNC_MODE" == always ]]; then
+          port_free "$BIND_ADDR" "$VNC_PORT" "$ignore_vnc" || die "port $BIND_ADDR:$VNC_PORT is already in use (set VNC_PORT in $BOX_CONF)"
+        fi
+      fi
+    fi
   fi
-  if systemctl is-active --quiet "$VM_NAME.service"; then
-    log "restarting $VM_NAME.service to apply changes"
-    $sudo_cmd systemctl restart "$VM_NAME.service"
-    ok "$VM_NAME.service restarted"
+  apply_systemd_unit apply
+  if vm_running && ! systemctl is-active --quiet "$VM_NAME.service" 2>/dev/null; then
+    if ! vm_runtime_matches; then
+      log "restarting $VM_NAME (running outside systemd) to apply updated configuration"
+      cmd_stop
+      cmd_start
+    fi
+  fi
+  if vm_running; then
+    if ! vm_runtime_matches; then
+      die "running $VM_NAME does not match $BOX_CONF; refusing to update BlueBubbles server_address in guest"
+    fi
+    sync_guest_server_address || die "updated host config, but failed to sync BlueBubbles server_address in guest"
   fi
 }
 

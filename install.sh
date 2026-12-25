@@ -78,11 +78,22 @@ if [[ -n "$PAPI_FLAG" ]]; then
   CONF_UPDATES+=("PRIVATE_API=$PRIVATE_API")
 fi
 
+CONF_SAVED=0
+CONF_EXISTED=0
+CONF_BACKUP=""
+
 save_conf_updates() {
   (( ${#CONF_UPDATES[@]} )) || return 0
   local tmp kv key line
   local -A updates=()
   mkdir -p "$(dirname "$BOX_CONF")"
+  if [[ -f "$BOX_CONF" ]]; then
+    CONF_EXISTED=1
+    CONF_BACKUP="$(mktemp)"
+    cp -p "$BOX_CONF" "$CONF_BACKUP"
+  else
+    CONF_EXISTED=0
+  fi
   tmp="$(mktemp "${BOX_CONF}.XXXXXX")"
   for kv in "${CONF_UPDATES[@]}"; do updates["${kv%%=*}"]="${kv#*=}"; done
   # Preserve unrelated lines (including a final unterminated one). Write
@@ -99,8 +110,37 @@ save_conf_updates() {
     fi
     for kv in "${CONF_UPDATES[@]}"; do printf '%s=%q\n' "${kv%%=*}" "${kv#*=}"; done
   } > "$tmp"
+  if (( CONF_EXISTED )); then
+    chmod --reference="$CONF_BACKUP" "$tmp" 2>/dev/null || true
+  fi
   mv -f "$tmp" "$BOX_CONF"
+  CONF_SAVED=1
   log "saved CLI options to $BOX_CONF (${CONF_UPDATES[*]})"
+}
+
+restore_conf_updates() {
+  (( CONF_SAVED )) || return 0
+  local tmp
+  if (( CONF_EXISTED )); then
+    if [[ -n "$CONF_BACKUP" && -f "$CONF_BACKUP" ]]; then
+      tmp="$(mktemp "${BOX_CONF}.XXXXXX")"
+      if cp -p "$CONF_BACKUP" "$tmp" 2>/dev/null && mv -f "$tmp" "$BOX_CONF" 2>/dev/null; then
+        warn "restored previous $BOX_CONF"
+      else
+        rm -f "$tmp" 2>/dev/null || true
+        warn "failed to restore $BOX_CONF during rollback"
+      fi
+      rm -f "$CONF_BACKUP" 2>/dev/null || true
+    fi
+  else
+    if rm -f "$BOX_CONF" 2>/dev/null; then
+      warn "removed newly written $BOX_CONF"
+    else
+      warn "failed to remove $BOX_CONF during rollback"
+    fi
+  fi
+  CONF_SAVED=0
+  CONF_BACKUP=""
 }
 
 if [[ "$MODE" != check && "$DRY_RUN" != 1 ]]; then
@@ -279,25 +319,39 @@ preflight() {
   if have ip && ! bind_addr_assigned "$BIND_ADDR"; then
     warn "BIND_ADDR $BIND_ADDR is not on any local interface (check 'ip -br addr' or update BIND_ADDR in box.conf)"; fail=1
   fi
-  if ! vm_running && have ss; then
-    local entry var addr port
-    local port_checks=("BB_PORT:$BIND_ADDR:$BB_PORT" "SSH_PORT:127.0.0.1:$SSH_PORT")
-    if ! is_done firstboot || [[ "$VNC_MODE" == always ]]; then
-      port_checks+=("VNC_PORT:$BIND_ADDR:$VNC_PORT")
-    fi
-    if ! is_done firstboot; then
-      port_checks+=("PROV_PORT:127.0.0.1:$PROV_PORT")
-    fi
-    for entry in "${port_checks[@]}"; do
-      var="${entry%%:*}"
-      p="${entry#*:}"
-      addr="${p%:*}"
-      port="${p##*:}"
-      [[ "$port" =~ ^[0-9]+$ ]] || continue
-      if ! port_free "$addr" "$port"; then
-        warn "port $addr:$port is already in use (check 'ss -ltnp \"sport = :$port\"' or set $var in box.conf)"; fail=1
+  if have ss; then
+    local entry var addr port ignore_addr check_ports=1
+    local cur_bb_addr="" cur_bb_port="" cur_ssh_port="" cur_vnc_addr="" cur_vnc_port=""
+    if vm_running; then
+      if ! read -r cur_bb_addr cur_bb_port cur_ssh_port cur_vnc_addr cur_vnc_port < <(vm_runtime_ports); then
+        check_ports=0
       fi
-    done
+    fi
+    if (( check_ports )); then
+      local port_checks=("BB_PORT:$BIND_ADDR:$BB_PORT" "SSH_PORT:127.0.0.1:$SSH_PORT")
+      if ! is_done firstboot || [[ "$VNC_MODE" == always ]]; then
+        port_checks+=("VNC_PORT:$BIND_ADDR:$VNC_PORT")
+      fi
+      if ! is_done firstboot; then
+        port_checks+=("PROV_PORT:127.0.0.1:$PROV_PORT")
+      fi
+      for entry in "${port_checks[@]}"; do
+        var="${entry%%:*}"
+        p="${entry#*:}"
+        addr="${p%:*}"
+        port="${p##*:}"
+        [[ "$port" =~ ^[0-9]+$ ]] || continue
+        ignore_addr=""
+        case "$var" in
+          BB_PORT)  if [[ "$port" == "$cur_bb_port" && "$cur_bb_addr" != "-" ]]; then ignore_addr="$cur_bb_addr"; fi ;;
+          SSH_PORT) if [[ "$port" == "$cur_ssh_port" ]]; then ignore_addr="127.0.0.1"; fi ;;
+          VNC_PORT) if [[ "$port" == "$cur_vnc_port" && "$cur_vnc_addr" != "-" ]]; then ignore_addr="$cur_vnc_addr"; fi ;;
+        esac
+        if ! port_free "$addr" "$port" "$ignore_addr"; then
+          warn "port $addr:$port is already in use (check 'ss -ltnp \"sport = :$port\"' or set $var in box.conf)"; fail=1
+        fi
+      done
+    fi
   fi
   if [[ "$EUID" -ne 0 ]]; then
     local ig rep
@@ -313,28 +367,17 @@ preflight() {
       fi
     fi
   fi
-  if [[ ! "$VNC_PORT" =~ ^59[0-9]{2}$ ]]; then
-    warn "VNC_PORT must be 5900-5999 (got $VNC_PORT)"; fail=1
-  fi
-  for p in "BB_PORT:$BB_PORT" "SSH_PORT:$SSH_PORT" "PROV_PORT:$PROV_PORT"; do
-    local pvar="${p%%:*}" pval="${p#*:}"
-    if [[ ! "$pval" =~ ^[1-9][0-9]{0,4}$ ]] || (( pval > 65535 )); then
-      warn "$pvar must be 1-65535 (got $pval)"; fail=1
-    fi
-  done
-  if (( CPUS < 1 )); then
-    warn "CPUS must be >= 1 (got $CPUS)"; fail=1
-  fi
-  if (( RAM_MB < 2048 )); then
-    warn "RAM_MB must be >= 2048 (got $RAM_MB)"; fail=1
+  if [[ ! "$PROV_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( PROV_PORT > 65535 )); then
+    warn "PROV_PORT must be 1-65535 (got $PROV_PORT)"; fail=1
   fi
   if [[ ! "$DISK_GB" =~ ^[1-9][0-9]*$ ]]; then
     warn "DISK_GB must be a positive integer in GiB (got $DISK_GB)"; fail=1
   fi
-  [[ "$DISK_BUS" == sata || "$DISK_BUS" == nvme ]] || { warn "DISK_BUS must be sata or nvme (got $DISK_BUS)"; fail=1; }
-  [[ "$VNC_MODE" == ondemand || "$VNC_MODE" == always ]] || { warn "VNC_MODE must be ondemand or always (got $VNC_MODE)"; fail=1; }
   [[ "$SIP" == off || "$SIP" == on ]] || { warn "SIP must be off or on (got $SIP)"; fail=1; }
   [[ "$PRIVATE_API" == 0 || "$PRIVATE_API" == 1 ]] || { warn "PRIVATE_API must be 0 or 1 (got $PRIVATE_API)"; fail=1; }
+  if ! validate_unit_config; then
+    fail=1
+  fi
   if [[ "$PRIVATE_API" == 1 && "$SIP" == on ]]; then
     warn "PRIVATE_API=1 requires SIP=off; BlueBubbles Private API will stay disabled while SIP=on"
   fi
@@ -628,6 +671,7 @@ stop_server() {
 SMOKE_DISK_CREATED=0
 cleanup() {
   stop_server
+  if [[ -n "${CONF_BACKUP:-}" ]]; then rm -f "$CONF_BACKUP" 2>/dev/null || true; fi
   if [[ "$SMOKE_DISK_CREATED" == 1 ]]; then
     vm_kill 20 || true
     rm -f "$VMD/disk.qcow2"
@@ -878,27 +922,36 @@ phase_service() {
   if [[ "$SERVICE" == 1 ]] && have systemctl && [[ -d /run/systemd/system ]]; then
     step "Installing systemd unit $VM_NAME.service"
     local unit="/etc/systemd/system/$VM_NAME.service" body
-    body="$(render_systemd_unit)"
+    if ! validate_unit_config; then
+      restore_conf_updates
+      die "invalid systemd unit/cgroup configuration in $BOX_CONF"
+    fi
+    if ! body="$(render_systemd_unit)"; then
+      restore_conf_updates
+      die "could not render systemd unit"
+    fi
     if [[ "$DRY_RUN" == 1 ]]; then printf '  [dry-run] would write %s:\n%s\n' "$unit" "$body"; return 0; fi
-    local cur_unit=""
-    if [[ -r "$unit" ]]; then cur_unit="$(cat "$unit" 2>/dev/null || true)";
-    elif [[ -e "$unit" ]]; then cur_unit="$($SUDO cat "$unit" 2>/dev/null || true)"; fi
-    if [[ "$cur_unit" != "$body" || ( -e "$unit" && ! -r "$unit" ) ]]; then
-      (umask 022; $SUDO tee "$unit" >/dev/null <<<"$body") \
-        || die "could not write $unit via sudo (re-run from a shell with sudo access, or pass --no-service)"
-      $SUDO chmod 644 "$unit"
-      $SUDO systemctl daemon-reload
-    fi
-    if ! systemctl is-active --quiet "$VM_NAME.service"; then
-      "$BOX_DIR/vm.sh" stop >/dev/null 2>&1 || true   # a VM started outside systemd
-      $SUDO systemctl enable --now "$VM_NAME.service" \
-        || die "could not start $VM_NAME.service via sudo (re-run from a shell with sudo access, or pass --no-service)"
-    else
-      $SUDO systemctl enable --quiet "$VM_NAME.service"
-    fi
-    ok "$VM_NAME.service enabled and running (starts with the host)"
+    apply_systemd_unit install restore_conf_updates
   else
-    run "$BOX_DIR/vm.sh" start
+    if [[ "$SERVICE" == 1 ]]; then
+      warn "systemd is not available on this host; skipping $VM_NAME.service install (the VM will not auto-start at boot). Falling back to manual start with ./vm.sh start (pass --no-service to silence this warning)."
+    fi
+    if [[ "$DRY_RUN" != 1 ]] && vm_running && ! vm_runtime_matches; then
+      log "restarting $VM_NAME to apply updated configuration"
+      "$BOX_DIR/vm.sh" stop
+      if ! "$BOX_DIR/vm.sh" start; then
+        restore_conf_updates
+        if "$BOX_DIR/vm.sh" start >/dev/null 2>&1; then
+          die "failed to restart $VM_NAME with updated configuration; restored previous $BOX_CONF and VM"
+        fi
+        die "failed to restart $VM_NAME with updated configuration (restored previous $BOX_CONF, but could not restart VM)"
+      fi
+    elif [[ "$DRY_RUN" == 1 ]]; then
+      run "$BOX_DIR/vm.sh" start
+    elif ! "$BOX_DIR/vm.sh" start; then
+      restore_conf_updates
+      die "failed to start $VM_NAME with updated configuration"
+    fi
   fi
 }
 
@@ -956,6 +1009,7 @@ if [[ "$SNAPSHOT" == 1 ]] || ! bb_api ping 2>/dev/null | grep -q pong; then
   log "waiting for the VM to boot and BlueBubbles to answer"
   for _ in $(seq 1 90); do bb_api ping 2>/dev/null | grep -q pong && break; sleep 2; done
 fi
+sync_guest_server_address 60 || die "could not update BlueBubbles server_address in guest (check guest SSH and re-run ./vm.sh apply-config)"
 "$BOX_DIR/status.sh" || true
 cat <<EOF
 

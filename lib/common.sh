@@ -199,8 +199,101 @@ systemd_quote_exec() {
   systemd_quote_env "${1//\$/\$\$}"
 }
 
+_as_root() { if [[ $EUID -eq 0 ]]; then "$@"; else sudo "$@"; fi; }
+
+# validate_unit_config: verify VM and systemd unit/cgroup settings before rendering or installing a unit.
+validate_unit_config() {
+  local bad=0 p pvar pval
+  local vm_name_re='^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$'
+  local port_re='^[1-9][0-9]{0,4}$'
+  local vnc_port_re='^59[0-9]{2}$'
+  local nice_re='^(0|-?[1-9][0-9]?)$'
+  local oom_re='^(0|-?[1-9][0-9]{0,3})$'
+  local pos_int_re='^[1-9][0-9]{0,8}$'
+  local nonneg_int_re='^(0|[1-9][0-9]{0,8})$'
+  local quota_re='^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)%$'
+  local io_re='^[1-9][0-9]{0,4}$'
+
+  if [[ "$VM_NAME" == *$'\n'* || ! "$VM_NAME" =~ $vm_name_re ]] || (( ${#VM_NAME} > 200 )); then
+    warn "VM_NAME must start with a letter, digit or underscore and contain only letters, digits, '.', '_' or '-' (got $VM_NAME)"
+    bad=1
+  fi
+  if [[ -z "$BIND_ADDR" || "$BIND_ADDR" == *[[:space:]]* ]]; then
+    warn "BIND_ADDR must be a non-empty host address without whitespace (got $BIND_ADDR)"
+    bad=1
+  fi
+  if [[ "$SERVER_URL" == *$'\n'* ]]; then
+    warn "SERVER_URL cannot contain newlines"
+    bad=1
+  fi
+  if [[ "$VNC_PORT" == *$'\n'* || ! "$VNC_PORT" =~ $vnc_port_re ]]; then
+    warn "VNC_PORT must be 5900-5999 (got $VNC_PORT)"
+    bad=1
+  fi
+  for p in "BB_PORT:$BB_PORT" "SSH_PORT:$SSH_PORT"; do
+    pvar="${p%%:*}"
+    pval="${p#*:}"
+    if [[ "$pval" == *$'\n'* || ! "$pval" =~ $port_re ]] || (( pval > 65535 )); then
+      warn "$pvar must be 1-65535 (got $pval)"
+      bad=1
+    fi
+  done
+  if [[ "$CPUS" == *$'\n'* || ! "$CPUS" =~ $pos_int_re ]] || (( CPUS < 1 )); then
+    warn "CPUS must be >= 1 (got $CPUS)"
+    bad=1
+  fi
+  if [[ "$RAM_MB" == *$'\n'* || ! "$RAM_MB" =~ $pos_int_re ]] || (( RAM_MB < 2048 )); then
+    warn "RAM_MB must be >= 2048 (got $RAM_MB)"
+    bad=1
+  fi
+  if [[ "$DISK_BUS" != sata && "$DISK_BUS" != nvme ]]; then
+    warn "DISK_BUS must be sata or nvme (got $DISK_BUS)"
+    bad=1
+  fi
+  if [[ "$VNC_MODE" != ondemand && "$VNC_MODE" != always ]]; then
+    warn "VNC_MODE must be ondemand or always (got $VNC_MODE)"
+    bad=1
+  fi
+  if [[ -n "$NICE" ]]; then
+    if [[ ! "$NICE" =~ $nice_re ]] || (( NICE < -20 || NICE > 19 )); then
+      warn "NICE must be an integer from -20 to 19 (got $NICE)"
+      bad=1
+    fi
+  fi
+  if [[ -n "$OOM_SCORE_ADJUST" ]]; then
+    if [[ ! "$OOM_SCORE_ADJUST" =~ $oom_re ]] || (( OOM_SCORE_ADJUST < -1000 || OOM_SCORE_ADJUST > 1000 )); then
+      warn "OOM_SCORE_ADJUST must be empty or an integer from -1000 to 1000 (got $OOM_SCORE_ADJUST)"
+      bad=1
+    fi
+  fi
+  if [[ -n "$MEM_HIGH_MB" && ! "$MEM_HIGH_MB" =~ $pos_int_re ]]; then
+    warn "MEM_HIGH_MB must be empty or a positive integer in MiB (got $MEM_HIGH_MB)"
+    bad=1
+  fi
+  if [[ -n "$MEM_MAX_MB" && ! "$MEM_MAX_MB" =~ $pos_int_re ]]; then
+    warn "MEM_MAX_MB must be empty or a positive integer in MiB (got $MEM_MAX_MB)"
+    bad=1
+  fi
+  if [[ -n "$MEM_SWAP_MAX_MB" && ! "$MEM_SWAP_MAX_MB" =~ $nonneg_int_re ]]; then
+    warn "MEM_SWAP_MAX_MB must be empty or a non-negative integer in MiB (got $MEM_SWAP_MAX_MB)"
+    bad=1
+  fi
+  if [[ -n "$CPU_QUOTA" && ! "$CPU_QUOTA" =~ $quota_re ]]; then
+    warn "CPU_QUOTA must be empty or a positive percentage like 150% (got $CPU_QUOTA)"
+    bad=1
+  fi
+  if [[ -n "$IO_WEIGHT" ]]; then
+    if [[ ! "$IO_WEIGHT" =~ $io_re ]] || (( IO_WEIGHT < 1 || IO_WEIGHT > 10000 )); then
+      warn "IO_WEIGHT must be empty or an integer from 1 to 10000 (got $IO_WEIGHT)"
+      bad=1
+    fi
+  fi
+  return "$bad"
+}
+
 # render_systemd_unit: print the systemd unit body for the current config.
 render_systemd_unit() {
+  validate_unit_config || return 1
   local after="network-online.target" limits=""
   # Systemd splits Exec* and Environment on whitespace and expands % specifiers.
   local conf script state
@@ -208,7 +301,7 @@ render_systemd_unit() {
   state="$(abs_path "$STATE_DIR")"
   [[ "$conf$BOX_DIR$state" != *$'\n'* ]] || die "systemd paths cannot contain newlines"
   script="$(systemd_quote_exec "$BOX_DIR/vm.sh")"
-  systemctl cat tailscaled.service >/dev/null 2>&1 && after+=" tailscaled.service"
+  have systemctl && systemctl cat tailscaled.service >/dev/null 2>&1 && after+=" tailscaled.service"
   [[ -n "$NICE" ]] && limits+=$'\n'"Nice=$NICE"
   [[ -n "$OOM_SCORE_ADJUST" ]] && limits+=$'\n'"OOMScoreAdjust=$OOM_SCORE_ADJUST"
   [[ -n "$MEM_HIGH_MB" ]] && limits+=$'\n'"MemoryHigh=${MEM_HIGH_MB}M"
@@ -217,6 +310,7 @@ render_systemd_unit() {
   [[ -n "$CPU_QUOTA" ]] && limits+=$'\n'"CPUQuota=$CPU_QUOTA"
   [[ -n "$IO_WEIGHT" ]] && limits+=$'\n'"IOWeight=$IO_WEIGHT"
   cat <<EOF
+# VM config: BIND_ADDR=$BIND_ADDR BB_PORT=$BB_PORT SSH_PORT=$SSH_PORT VNC_PORT=$VNC_PORT VNC_MODE=$VNC_MODE CPUS=$CPUS RAM_MB=$RAM_MB DISK_BUS=$DISK_BUS
 [Unit]
 Description=imessage-box macOS VM ($VM_NAME)
 Wants=$after
@@ -245,17 +339,182 @@ WantedBy=multi-user.target
 EOF
 }
 
-# port_free ADDR PORT: returns 0 if nothing is listening on ADDR:PORT (or wildcard on PORT).
+_rollback_systemd_unit() {
+  local unit="$1" had_unit="$2" unit_changed="$3" backup="$4" was_active="$5" was_enabled="$6" restart_service="$7" on_rollback="${8:-}"
+  if (( restart_service )); then
+    _as_root systemctl stop "$VM_NAME.service" 2>/dev/null || true
+    if (( ! was_enabled )); then
+      _as_root systemctl disable "$VM_NAME.service" 2>/dev/null || true
+    fi
+  fi
+  if [[ -n "$on_rollback" ]]; then
+    "$on_rollback" || true
+  fi
+  if (( unit_changed )); then
+    if (( had_unit )) && [[ -n "$backup" && -f "$backup" ]]; then
+      if ! (umask 022; _as_root tee "$unit" >/dev/null < "$backup") 2>/dev/null \
+        || ! _as_root chmod 644 "$unit" 2>/dev/null; then
+        warn "failed to restore $unit during rollback"
+      fi
+    else
+      _as_root rm -f "$unit" 2>/dev/null || warn "failed to remove $unit during rollback"
+    fi
+    _as_root systemctl daemon-reload 2>/dev/null || true
+  fi
+  if (( restart_service )); then
+    _as_root systemctl reset-failed "$VM_NAME.service" 2>/dev/null || true
+    if (( was_active )); then
+      if _as_root systemctl start "$VM_NAME.service" 2>/dev/null; then
+        warn "rolled back $unit and restored $VM_NAME.service"
+      else
+        warn "rolled back $unit, but failed to restore $VM_NAME.service"
+      fi
+    fi
+  fi
+  if [[ -n "$backup" ]]; then
+    rm -f "$backup"
+  fi
+}
+
+# apply_systemd_unit MODE [ON_ROLLBACK]: validate, write, verify and reload/restart $VM_NAME.service,
+# rolling back the unit file and restoring the previous service if systemd reload or restart fails.
+# MODE is "install" (enable --now if inactive; enable + restart if active & changed) or
+# "apply" (update unit; restart if active; never start a stopped service).
+apply_systemd_unit() {
+  local mode="${1:?missing mode}"
+  local on_rollback="${2:-}"
+  local unit="/etc/systemd/system/$VM_NAME.service"
+  local body cur_unit="" backup="" had_unit=0 unit_changed=0 was_active=0 was_enabled=0 need_restart=0
+  local enabled_state="" load_state=""
+
+  if ! validate_unit_config; then
+    if [[ -n "$on_rollback" ]]; then "$on_rollback" || true; fi
+    die "invalid systemd unit/cgroup configuration in $BOX_CONF"
+  fi
+  if ! body="$(render_systemd_unit)"; then
+    if [[ -n "$on_rollback" ]]; then "$on_rollback" || true; fi
+    die "could not render systemd unit"
+  fi
+
+  if [[ -e "$unit" ]]; then
+    had_unit=1
+    backup="$(mktemp)"
+    if [[ -r "$unit" ]]; then
+      if ! cat "$unit" > "$backup" 2>/dev/null; then
+        rm -f "$backup"
+        if [[ -n "$on_rollback" ]]; then "$on_rollback" || true; fi
+        die "could not back up $unit"
+      fi
+    else
+      if ! _as_root cat "$unit" > "$backup" 2>/dev/null; then
+        rm -f "$backup"
+        if [[ -n "$on_rollback" ]]; then "$on_rollback" || true; fi
+        die "could not read $unit via sudo"
+      fi
+    fi
+    cur_unit="$(cat "$backup" 2>/dev/null || true)"
+  fi
+
+  if systemctl is-active --quiet "$VM_NAME.service" 2>/dev/null; then
+    was_active=1
+  fi
+  enabled_state="$(systemctl is-enabled "$VM_NAME.service" 2>/dev/null || true)"
+  if [[ "$enabled_state" == enabled || "$enabled_state" == enabled-runtime ]]; then
+    was_enabled=1
+  fi
+
+  if [[ ! -e "$unit" || "$cur_unit" != "$body" || ! -r "$unit" ]]; then
+    unit_changed=1
+  fi
+
+  if (( unit_changed )); then
+    if ! (umask 022; _as_root tee "$unit" >/dev/null <<<"$body") \
+      || ! _as_root chmod 644 "$unit"; then
+      _rollback_systemd_unit "$unit" "$had_unit" "$unit_changed" "$backup" "$was_active" "$was_enabled" 0 "$on_rollback"
+      if [[ "$mode" == install ]]; then
+        die "could not write $unit via sudo (re-run from a shell with sudo access, or pass --no-service)"
+      fi
+      die "could not write $unit"
+    fi
+    if ! _as_root systemctl daemon-reload; then
+      _rollback_systemd_unit "$unit" "$had_unit" "$unit_changed" "$backup" "$was_active" "$was_enabled" 0 "$on_rollback"
+      die "systemctl daemon-reload failed; rolled back $unit"
+    fi
+  fi
+
+  load_state="$(systemctl show -p LoadState --value "$VM_NAME.service" 2>/dev/null || true)"
+  if [[ "$load_state" != loaded ]]; then
+    _rollback_systemd_unit "$unit" "$had_unit" "$unit_changed" "$backup" "$was_active" "$was_enabled" 0 "$on_rollback"
+    die "systemd rejected $unit (LoadState=${load_state:-unknown}); rolled back"
+  fi
+
+  if [[ "$mode" == apply ]]; then
+    if (( unit_changed )); then
+      ok "updated $unit from $BOX_CONF"
+    else
+      ok "$unit already matches $BOX_CONF"
+    fi
+  fi
+
+  if [[ "$mode" == install ]]; then
+    if (( ! was_active )); then
+      "$BOX_DIR/vm.sh" stop >/dev/null 2>&1 || true   # a VM started outside systemd
+      if ! _as_root systemctl enable --now "$VM_NAME.service"; then
+        _rollback_systemd_unit "$unit" "$had_unit" "$unit_changed" "$backup" "$was_active" "$was_enabled" 1 "$on_rollback"
+        die "could not start $VM_NAME.service via sudo (re-run from a shell with sudo access, or pass --no-service)"
+      fi
+    else
+      _as_root systemctl enable --quiet "$VM_NAME.service" || true
+      if (( unit_changed )) || ! vm_runtime_matches; then
+        need_restart=1
+      fi
+      if (( need_restart )); then
+        log "restarting $VM_NAME.service to apply updated configuration"
+        if ! _as_root systemctl restart "$VM_NAME.service"; then
+          _rollback_systemd_unit "$unit" "$had_unit" "$unit_changed" "$backup" "$was_active" "$was_enabled" 1 "$on_rollback"
+          die "failed to restart $VM_NAME.service with updated configuration"
+        fi
+        ok "$VM_NAME.service restarted"
+      fi
+    fi
+    if [[ -n "$backup" ]]; then rm -f "$backup"; fi
+    ok "$VM_NAME.service enabled and running (starts with the host)"
+    return 0
+  fi
+
+  if (( was_active )); then
+    log "restarting $VM_NAME.service to apply changes"
+    if ! _as_root systemctl restart "$VM_NAME.service"; then
+      _rollback_systemd_unit "$unit" "$had_unit" "$unit_changed" "$backup" "$was_active" "$was_enabled" 1 "$on_rollback"
+      die "failed to restart $VM_NAME.service with updated configuration"
+    fi
+    ok "$VM_NAME.service restarted"
+  fi
+  if [[ -n "$backup" ]]; then rm -f "$backup"; fi
+  return 0
+}
+
+# port_free ADDR PORT [IGNORE_ADDR]: returns 0 if nothing is listening on ADDR:PORT
+# (or wildcard on PORT), ignoring one listener matching IGNORE_ADDR:PORT (e.g. the running VM).
 port_free() {
   # Consume the entire listing under pipefail. Scoped listeners can have
   # an interface suffix (e.g. 100.64.0.1%tailscale0:1234).
   have ss || return 0
-  ss -Hltn "sport = :$2" 2>/dev/null | awk -v addr="$1" -v port="$2" '
+  ss -Hltn "sport = :$2" 2>/dev/null | awk -v addr="$1" -v port="$2" -v ignore="${3:-}" '
+    BEGIN {
+      gsub(/[][]/, "", addr)
+      gsub(/[][]/, "", ignore)
+    }
     {
       host = $4
       if (!sub(":" port "$", "", host)) next
       gsub(/[][]/, "", host)
       sub(/%.*/, "", host)
+      if (ignore != "" && !ignored &&
+          (host == ignore || (ignore == "0.0.0.0" && host == "*") || (ignore == "::" && host == "*"))) {
+        ignored = 1
+        next
+      }
       if (host == addr || host == "*" || host == "0.0.0.0" || host == "::" ||
           addr == "0.0.0.0" || addr == "::") busy = 1
     }
@@ -273,6 +532,63 @@ vm_pid() {
   echo "$pid"
 }
 vm_running() { vm_pid >/dev/null; }
+
+# vm_runtime_ports: print "<bb_addr> <bb_port> <ssh_port> <vnc_addr> <vnc_port>" for the running VM,
+# using "-" for any field not present on the QEMU command line.
+vm_runtime_ports() {
+  local pid cmdline
+  pid="$(vm_pid)" || return 1
+  [[ -r "/proc/$pid/cmdline" ]] || return 1
+  cmdline="$(tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null)" || return 1
+  awk '
+    BEGIN { bb_addr = "-"; bb_port = "-"; ssh_port = "-"; vnc_addr = "-"; vnc_port = "-" }
+    prev == "-netdev" {
+      if (match($0, /hostfwd=tcp:[^,]+:[0-9]+-:1234(,|$)/)) {
+        s = substr($0, RSTART, RLENGTH)
+        sub(/^hostfwd=tcp:/, "", s)
+        sub(/-:1234,?$/, "", s)
+        i = match(s, /:[0-9]+$/)
+        if (i) {
+          bb_addr = substr(s, 1, i - 1)
+          gsub(/[][]/, "", bb_addr)
+          bb_port = substr(s, i + 1)
+        }
+      }
+      if (match($0, /hostfwd=tcp:[^,]+:[0-9]+-:22(,|$)/)) {
+        s = substr($0, RSTART, RLENGTH)
+        sub(/^hostfwd=tcp:/, "", s)
+        sub(/-:22,?$/, "", s)
+        i = match(s, /:[0-9]+$/)
+        if (i) { ssh_port = substr(s, i + 1) }
+      }
+    }
+    prev == "-vnc" && $0 !~ /^none(,|$)/ {
+      s = $0
+      sub(/,.*/, "", s)
+      i = match(s, /:[0-9]+$/)
+      if (i) {
+        vnc_addr = substr(s, 1, i - 1)
+        gsub(/[][]/, "", vnc_addr)
+        vnc_port = 5900 + substr(s, i + 1)
+      }
+    }
+    { prev = $0 }
+    END { print bb_addr, bb_port, ssh_port, vnc_addr, vnc_port }
+  ' <<<"$cmdline"
+}
+
+# vm_runtime_matches: returns 0 if the running VM matches current bind/port/sizing config.
+vm_runtime_matches() {
+  local pid cmdline
+  pid="$(vm_pid)" || return 0
+  [[ -r "/proc/$pid/cmdline" ]] || return 0
+  cmdline="$(tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null)" || return 0
+  [[ -n "$cmdline" ]] || return 0
+  grep -Fxq -- "user,id=net0,hostfwd=tcp:$BIND_ADDR:$BB_PORT-:1234,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22" <<<"$cmdline" || return 1
+  awk -v ram="$RAM_MB" 'prev == "-m" && $0 == ram { found = 1 } { prev = $0 } END { exit !found }' <<<"$cmdline" || return 1
+  awk -v smp="$CPUS,cores=$CPUS,sockets=1,threads=1" 'prev == "-smp" && $0 == smp { found = 1 } { prev = $0 } END { exit !found }' <<<"$cmdline" || return 1
+  return 0
+}
 
 # bb_api PATH: call the BlueBubbles REST API with the stored password (never on the command line).
 bb_api() {
@@ -372,6 +688,148 @@ GSSH=(ssh -i "$SECRETS/guest_ssh_ed25519" -p "$SSH_PORT" -o IdentitiesOnly=yes
   -o UserKnownHostsFile="$guest_known_hosts" -o StrictHostKeyChecking=accept-new
   -o ConnectTimeout=10 -o BatchMode=yes -o LogLevel=ERROR "$GUEST_USER@127.0.0.1")
 guest_ssh() { "${GSSH[@]}" "$@"; }
+
+# _bb_live_server_address: print BlueBubbles' reported server_address from /api/v1/server/info.
+# Returns 0 if server/info includes a string server_address, 2 if server/info succeeded without
+# server_address, or 1 if server/info was unreachable or invalid.
+_bb_live_server_address() {
+  local info
+  info="$(bb_api server/info 2>/dev/null || true)"
+  [[ -n "$info" ]] || return 1
+  python3 - "$info" <<'PY'
+import json, sys
+try:
+    payload = json.loads(sys.argv[1])
+except json.JSONDecodeError:
+    sys.exit(1)
+d = payload.get("data") if isinstance(payload, dict) else None
+if not isinstance(d, dict):
+    sys.exit(1)
+addr = d.get("server_address")
+if isinstance(addr, str):
+    print(addr)
+    sys.exit(0)
+sys.exit(2)
+PY
+}
+
+# sync_guest_server_address [WAIT_S]: wait for BlueBubbles to finish booting, ensure its
+# guest config.db server_address matches $(server_url), and verify the live server responds.
+sync_guest_server_address() {
+  local wait_s="${1:-180}"
+  local url sq_url rc=0 i tries ssh_tries ssh_ready=0 bb_up=0 live_rc=0 live_url="" force_restart=0
+  url="$(server_url)"
+  [[ "$url" != *$'\n'* ]] || die "SERVER_URL cannot contain newlines"
+  vm_running || return 0
+  if [[ ! -r "$SECRETS/guest_ssh_ed25519" ]]; then
+    warn "guest SSH key missing ($SECRETS/guest_ssh_ed25519); skipping BlueBubbles server_address sync"
+    return 0
+  fi
+  if [[ ! -r "$SECRETS/bluebubbles-password" ]]; then
+    warn "BlueBubbles password missing ($SECRETS/bluebubbles-password); cannot verify BlueBubbles"
+    return 1
+  fi
+  tries=$(( (wait_s + 1) / 2 ))
+  if (( tries < 1 )); then tries=1; fi
+  # Wait for BlueBubbles to finish booting before touching config.db over SSH: macOS sshd
+  # starts before loginwindow finishes auto-login and launches the Aqua LaunchAgent.
+  if bb_api ping 2>/dev/null | grep -q pong; then
+    bb_up=1
+  else
+    log "waiting for the VM to boot and BlueBubbles to answer"
+    for ((i = 0; i < tries; i++)); do
+      sleep 2
+      vm_running || break
+      if bb_api ping 2>/dev/null | grep -q pong; then
+        bb_up=1
+        break
+      fi
+    done
+  fi
+  if (( ! bb_up )); then
+    warn "BlueBubbles is not answering on $(local_addr):$BB_PORT; could not update server_address to $url"
+    return 1
+  fi
+  live_rc=0
+  live_url="$(_bb_live_server_address)" || live_rc=$?
+  if (( live_rc == 0 )) && [[ "$live_url" != "$url" ]]; then
+    force_restart=1
+  fi
+  ssh_tries=$(( tries < 30 ? tries : 30 ))
+  for ((i = 0; i < ssh_tries; i++)); do
+    if timeout 10 "${GSSH[@]}" true >/dev/null 2>&1; then
+      ssh_ready=1
+      break
+    fi
+    vm_running || break
+    sleep 2
+  done
+  if (( ! ssh_ready )); then
+    warn "guest SSH not reachable on 127.0.0.1:$SSH_PORT; could not update BlueBubbles server_address to $url"
+    return 1
+  fi
+  sq_url="$(python3 -c 'import shlex, sys; print(shlex.quote(sys.argv[1]))' "$url")"
+  guest_ssh "bash -s -- $sq_url $force_restart" <<'EOF' || rc=$?
+set -eu
+url="$1"
+force_restart="${2:-0}"
+DB="$HOME/Library/Application Support/bluebubbles-server/config.db"
+[ -f "$DB" ] || exit 2
+cur="$(sqlite3 -cmd ".timeout 5000" "$DB" "SELECT value FROM config WHERE name='server_address' LIMIT 1;")"
+if [ "$cur" = "$url" ] && [ "$force_restart" != 1 ]; then
+  exit 0
+fi
+osascript -e 'quit app "BlueBubbles"' >/dev/null 2>&1 || true
+sleep 2
+pkill -f BlueBubbles.app 2>/dev/null || true
+sleep 1
+if [ "$cur" != "$url" ]; then
+  esc="$(printf '%s' "$url" | sed "s/'/''/g")"
+  sqlite3 -cmd ".timeout 5000" "$DB" "UPDATE config SET value='$esc' WHERE name='server_address'; INSERT INTO config (name, value) SELECT 'server_address', '$esc' WHERE NOT EXISTS (SELECT 1 FROM config WHERE name='server_address');"
+fi
+open -g -a /Applications/BlueBubbles.app
+exit 10
+EOF
+  case "$rc" in
+    0)
+      log "BlueBubbles server_address already matches $url"
+      return 0
+      ;;
+    10)
+      local bb_ready=0
+      for ((i = 0; i < 30; i++)); do
+        if bb_api ping 2>/dev/null | grep -q pong; then
+          live_rc=0
+          live_url="$(_bb_live_server_address)" || live_rc=$?
+          if (( live_rc == 2 )) || { (( live_rc == 0 )) && [[ "$live_url" == "$url" ]]; }; then
+            bb_ready=1
+            break
+          fi
+        fi
+        vm_running || break
+        sleep 2
+      done
+      if (( ! bb_ready )); then
+        if (( live_rc == 0 )) && [[ "$live_url" != "$url" ]]; then
+          warn "BlueBubbles is still reporting server_address '${live_url:-<empty>}' instead of '$url'"
+        else
+          warn "updated BlueBubbles server_address to $url, but BlueBubbles is not answering on $(local_addr):$BB_PORT"
+        fi
+        return 1
+      fi
+      ok "updated BlueBubbles server_address to $url"
+      return 0
+      ;;
+    2)
+      warn "BlueBubbles config.db not found in guest; skipping server_address update"
+      return 0
+      ;;
+    *)
+      warn "failed to update BlueBubbles server_address in guest (exit $rc)"
+      return 1
+      ;;
+  esac
+}
 
 # wait_event STEP TIMEOUT_S [FROM_LINE] [FAIL_REGEX]: wait for a guest report line after FROM_LINE.
 # Returns 0 found, 1 timeout, 2 FAIL_REGEX seen. (The install server prints reports as they arrive.)
