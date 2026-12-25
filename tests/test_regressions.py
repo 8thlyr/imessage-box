@@ -632,6 +632,94 @@ if port_free 192.0.2.42 1234 100.64.0.1; then exit 1; fi
             with open(os.path.join(vmd, "OVMF_VARS.fd"), encoding="utf-8") as f:
                 self.assertEqual(f.read(), "original-nvram")
 
+    def test_vm_restart_systemd_surfaces_start_error(self):
+        """A systemd restart must print the vm.sh start error instead of only the generic systemctl failure."""
+        with tempfile.TemporaryDirectory() as d:
+            state_dir = os.path.join(d, "state")
+            vmd = os.path.join(state_dir, "vm")
+            mock_bin = os.path.join(d, "bin")
+            journal = os.path.join(d, "journal.log")
+            os.makedirs(vmd)
+            os.makedirs(mock_bin)
+            for name in ("disk.qcow2", "opencore-run.qcow2"):
+                open(os.path.join(vmd, name), "w").close()
+
+            def write_exe(name, content):
+                path = os.path.join(mock_bin, name)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("#!/usr/bin/env bash\n" + content)
+                os.chmod(path, 0o755)
+
+            write_exe("sudo", 'exec "$@"\n')
+            write_exe(
+                "systemctl",
+                'if [[ "$1" == "is-enabled" ]]; then exit 0; fi\n'
+                'if [[ "$1" == "restart" ]]; then\n'
+                '  if [[ "${MOCK_RUN_START:-1}" == 1 ]]; then "$MOCK_VM_SH" start >/dev/null 2>>"$MOCK_JOURNAL"; fi\n'
+                '  echo "Job for imessage-box.service failed because the control process exited with error code." >&2\n'
+                '  echo \'See "systemctl status imessage-box.service" and "journalctl -xeu imessage-box.service" for details.\' >&2\n'
+                '  exit 1\n'
+                'fi\n'
+                'exit 0\n',
+            )
+            write_exe(
+                "journalctl",
+                'if [[ -s "$MOCK_JOURNAL" ]]; then cat "$MOCK_JOURNAL"; exit 0; fi\n'
+                'exit 1\n',
+            )
+            env = {
+                **os.environ,
+                "PATH": f"{mock_bin}:{os.environ['PATH']}",
+                "BOX_CONF": os.path.join(d, "no-box.conf"),
+                "STATE_DIR": state_dir,
+                "VM_NAME": "imessage-box-restart-test",
+                "MOCK_VM_SH": os.path.join(REPO, "vm.sh"),
+                "MOCK_JOURNAL": journal,
+            }
+
+            # ExecStart fails on the disk lock held by another operation; systemd keeps
+            # that stderr out of systemctl's own output, but vm.sh restart must surface it.
+            dir_fd = os.open(state_dir, os.O_RDONLY)
+            try:
+                fcntl.flock(dir_fd, fcntl.LOCK_EX)
+                res = subprocess.run(
+                    [os.path.join(REPO, "vm.sh"), "restart"],
+                    env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                )
+            finally:
+                fcntl.flock(dir_fd, fcntl.LOCK_UN)
+                os.close(dir_fd)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("another VM startup, backup or disk operation is in progress", res.stderr)
+
+            # If start never ran (e.g. unit failure), fall back to the unit journal.
+            with open(journal, "w", encoding="utf-8") as f:
+                f.write("11:43:38 ERROR: BIND_ADDR 127.0.0.2 is not on any local interface\n")
+            res_journal = subprocess.run(
+                [os.path.join(REPO, "vm.sh"), "restart"],
+                env={**env, "MOCK_RUN_START": "0"},
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            )
+            self.assertNotEqual(res_journal.returncode, 0)
+            self.assertIn("BIND_ADDR 127.0.0.2 is not on any local interface", res_journal.stderr)
+
+            # A non-zero QEMU exit (without die) must fail vm.sh start and surface stderr.
+            secrets_dir = os.path.join(state_dir, "secrets")
+            os.makedirs(secrets_dir, exist_ok=True)
+            with open(os.path.join(vmd, "osk"), "w", encoding="utf-8") as f:
+                f.write("dummy-osk\n")
+            with open(os.path.join(secrets_dir, "smbios-rom-mac"), "w", encoding="utf-8") as f:
+                f.write("52:54:00:12:34:56\n")
+            write_exe("ss", "exit 0\n")
+            write_exe("qemu-system-x86_64", 'echo "qemu start error: boom" >&2\nexit 1\n')
+            res_qemu = subprocess.run(
+                [os.path.join(REPO, "vm.sh"), "start"],
+                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            )
+            self.assertNotEqual(res_qemu.returncode, 0)
+            self.assertIn("qemu start error: boom", res_qemu.stderr)
+            self.assertFalse(os.path.exists(os.path.join(vmd, "manual-running")))
+
     def test_vm_private_api_verifies_restart_and_fails_with_hint(self):
         """private-api on|off must fail non-zero with a recovery hint when BlueBubbles or helper fails."""
         with tempfile.TemporaryDirectory() as d:

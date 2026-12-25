@@ -218,6 +218,8 @@ printed link on that computer. Treat the link like a password. Stop the console 
 Saving configuration changes `box.conf`. Run `./vm.sh apply-config` on the host to apply
 systemd limits and restart the service. For a manual VM, restart it with `./vm.sh restart`.
 If the console can't request a service restart without a password, restart from the terminal.
+A restart waits for a slow guest shutdown and startup to finish, and reports the underlying
+reason if it fails (such as a port already in use or another startup or backup running).
 
 ### Automatic recovery
 
