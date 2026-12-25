@@ -378,7 +378,7 @@ _rollback_systemd_unit() {
 
 # apply_systemd_unit MODE [ON_ROLLBACK]: validate, write, verify and reload/restart $VM_NAME.service,
 # rolling back the unit file and restoring the previous service if systemd reload or restart fails.
-# MODE is "install" (enable --now if inactive; enable + restart if active & changed) or
+# MODE is "install" (enable + start if inactive; enable + restart if active & changed) or
 # "apply" (update unit; restart if active; never start a stopped service).
 apply_systemd_unit() {
   local mode="${1:?missing mode}"
@@ -459,12 +459,19 @@ apply_systemd_unit() {
   if [[ "$mode" == install ]]; then
     if (( ! was_active )); then
       "$BOX_DIR/vm.sh" stop >/dev/null 2>&1 || true   # a VM started outside systemd
-      if ! _as_root systemctl enable --now "$VM_NAME.service"; then
+      if ! _as_root systemctl enable --quiet "$VM_NAME.service"; then
         _rollback_systemd_unit "$unit" "$had_unit" "$unit_changed" "$backup" "$was_active" "$was_enabled" 1 "$on_rollback"
-        die "could not start $VM_NAME.service via sudo (re-run from a shell with sudo access, or pass --no-service)"
+        die "could not enable $VM_NAME.service (see: systemctl status $VM_NAME.service)"
+      fi
+      if ! _as_root systemctl start "$VM_NAME.service"; then
+        _rollback_systemd_unit "$unit" "$had_unit" "$unit_changed" "$backup" "$was_active" "$was_enabled" 1 "$on_rollback"
+        die "failed to start $VM_NAME.service (see: journalctl -xeu $VM_NAME.service)"
       fi
     else
-      _as_root systemctl enable --quiet "$VM_NAME.service" || true
+      if ! _as_root systemctl enable --quiet "$VM_NAME.service"; then
+        _rollback_systemd_unit "$unit" "$had_unit" "$unit_changed" "$backup" "$was_active" "$was_enabled" 0 "$on_rollback"
+        die "could not enable $VM_NAME.service (see: systemctl status $VM_NAME.service)"
+      fi
       if (( unit_changed )) || ! vm_runtime_matches; then
         need_restart=1
       fi
