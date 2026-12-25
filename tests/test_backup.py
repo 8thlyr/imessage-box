@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Behavioral tests for backup.sh and lib/backup.py (Python 3.8+ stdlib)."""
-import concurrent.futures, errno, fcntl, hashlib, io, json, multiprocessing, os, select, shutil, signal, stat, subprocess, sys, tarfile, tempfile, time, unittest
+import concurrent.futures, errno, fcntl, hashlib, io, json, multiprocessing, os, select, shlex, shutil, signal, stat, subprocess, sys, tarfile, tempfile, time, unittest
 from unittest import mock
 from pathlib import Path
 
@@ -110,6 +110,9 @@ class TestBackup(unittest.TestCase):
             r2 = _run([BACKUP, "restore", str(arc), "-i", key], env=self._env(dst_st, dst_conf))
             self.assertEqual(r2.returncode, 0, r2.stderr)
             self.assertFalse(pwn.exists())
+            conf_text = dst_conf.read_text(encoding="utf-8")
+            self.assertIn(f"STATE_DIR={shlex.quote(str(dst_st))}\n", conf_text)
+            self.assertNotIn(str(src_st), conf_text)
             self.assertEqual([stat.S_IMODE(p.stat().st_mode) for p in (
                 dst_st / "vm/base.qcow2", dst_st / "secrets", dst_st / "secrets/guest_ssh_ed25519", dst_conf)],
                 [0o444, 0o700, 0o600, 0o640])
@@ -228,6 +231,8 @@ class TestBackup(unittest.TestCase):
             dst_st, dst_conf = dst / "my state", dst / "my box.conf"
             r2 = _run([BACKUP, "restore", str(arc), "-i", str(key)], env=self._env(dst_st, dst_conf))
             self.assertEqual(r2.returncode, 0, r2.stderr)
+            sourced = _run(["bash", "-c", '. "$1" && printf "%s" "$STATE_DIR"', "_", str(dst_conf)], check=True)
+            self.assertEqual(sourced.stdout, str(dst_st))
             self.assertEqual({p.name: _sha256(p) for p in (dst_st / "secrets").iterdir()}, orig_sec)
             q = _run(["qemu-io", "-r", "-c", "read -P 0x11 0 32k", "-c", "read -P 0xAA 32k 32k",
                       "-c", "read -P 0x00 1M 64k", "-c", "read -P 0xBB 2M 64k", str(dst_st / "vm/disk.qcow2")])
@@ -539,6 +544,45 @@ class TestBackup(unittest.TestCase):
             self.assertIn("not enough free space", buf2.getvalue().lower())
             self.assertNotIn("Traceback", buf2.getvalue())
             self.assertEqual(list(fs2.iterdir()), [])
+
+    def test_restore_clears_mismatched_state_dir_for_default_location(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            key, pub = _mk_key(d)
+            src = root / "src"; src.mkdir()
+            src_st, src_conf, _ = self._fixture(src)
+            Path(src_conf).write_text(
+                f'VM_NAME=test-box\nexport STATE_DIR=/other/old\nSTATE_DIR="{src_st}" # old host\nBIND_ADDR=127.0.0.1\n',
+                encoding="utf-8",
+            )
+            arc = root / "box.age"
+            _run([BACKUP, "create", str(arc), "-r", pub], env=self._env(src_st, src_conf), check=True)
+            shutil.rmtree(src)
+
+            def_dir = root / "default-repo"; def_dir.mkdir()
+            def_st, def_conf = def_dir / "state", def_dir / "box.conf"
+            buf = io.StringIO()
+            with mock.patch.object(backup_mod, "_DEFAULT_STATE_DIR", str(def_st)), \
+                 mock.patch.object(sys, "stderr", buf):
+                code = backup_mod.main([
+                    "restore", "--state-dir", str(def_st), "--box-conf", str(def_conf),
+                    "--vm-name", "test-box", "--identity", key, str(arc),
+                ])
+            self.assertEqual(code, 0, buf.getvalue())
+            self.assertEqual(def_conf.read_text(encoding="utf-8"), "VM_NAME=test-box\nBIND_ADDR=127.0.0.1\n")
+            self.assertNotIn("WARN:", buf.getvalue())
+
+            # Restoring to a custom directory preserves inline comments and updates STATE_DIR.
+            cust = root / "custom"; cust.mkdir()
+            cust_st, cust_conf = cust / "my state", cust / "box.conf"
+            rc = _run([BACKUP, "restore", str(arc), "-i", key], env=self._env(cust_st, cust_conf))
+            self.assertEqual(rc.returncode, 0, rc.stderr)
+            cust_text = cust_conf.read_text(encoding="utf-8")
+            self.assertIn("# old host", cust_text)
+            self.assertNotIn(str(src_st), cust_text)
+            self.assertNotIn("/other/old", cust_text)
+            sourced = _run(["bash", "-c", '. "$1" && printf "%s" "$STATE_DIR"', "_", str(cust_conf)], check=True)
+            self.assertEqual(sourced.stdout, str(cust_st))
 
 
 if __name__ == "__main__":
