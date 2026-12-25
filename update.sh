@@ -118,12 +118,9 @@ cleanup_on_signal() {
   local guest_ok_for_host_undo=1
   if (( GUEST_APPLY_STARTED )); then
     GUEST_APPLY_STARTED=0
-    if probe_guest 2>/dev/null && [[ "$GUEST_APP_VERSION" == "$GUEST_ROLLBACK_TARGET_VER" && "$GUEST_BACKUP_EXISTS" == 1 ]]; then
-      warn "rolling back guest BlueBubbles after interruption"
-      if ! gssh 'bash -s -- rollback' < "$GUEST_UPDATER" >/dev/null 2>&1; then
-        warn "automatic guest rollback failed after interruption; host rollback skipped"
-        guest_ok_for_host_undo=0
-      fi
+    if ! rollback_guest_if_applied "$GUEST_ROLLBACK_TARGET_VER" "interruption"; then
+      warn "host rollback skipped because guest BlueBubbles could not be rolled back"
+      guest_ok_for_host_undo=0
     fi
   fi
   if (( UNDO_HOST_PENDING && guest_ok_for_host_undo )); then
@@ -313,10 +310,8 @@ check_guest_prereqs() {
   [[ -r "$GUEST_UPDATER" ]] || die "missing guest updater script at $GUEST_UPDATER"
 }
 
-probe_guest() {
-  local out k v
-  out="$(gssh 'bash -s -- probe' < "$GUEST_UPDATER")" \
-    || die "could not reach guest over SSH on 127.0.0.1:$SSH_PORT (check ./vm.sh ssh true)"
+_parse_guest_probe() {
+  local out="$1" k v
   GUEST_OS_VERSION="" GUEST_ARCH="" GUEST_APP_EXISTS=0 GUEST_APP_VERSION=""
   GUEST_APP_BUNDLE_ID="" GUEST_SIP_STATUS="" GUEST_BACKUP_EXISTS=0
   GUEST_BACKUP_VERSION="" GUEST_FREE_KB=0 GUEST_TUNNEL_RUNNING=0
@@ -334,7 +329,60 @@ probe_guest() {
       TUNNEL_RUNNING) GUEST_TUNNEL_RUNNING="$v" ;;
     esac
   done <<< "$out"
-  [[ -n "$GUEST_OS_VERSION" ]] || die "guest probe returned empty macOS version"
+  [[ -n "$GUEST_OS_VERSION" ]]
+}
+
+try_probe_guest() {
+  local out
+  out="$(gssh 'bash -s -- probe' < "$GUEST_UPDATER" 2>/dev/null)" || return 1
+  _parse_guest_probe "$out"
+}
+
+probe_guest() {
+  local out
+  out="$(gssh 'bash -s -- probe' < "$GUEST_UPDATER")" \
+    || die "could not reach guest over SSH on 127.0.0.1:$SSH_PORT (check ./vm.sh ssh true)"
+  _parse_guest_probe "$out" || die "guest probe returned empty macOS version"
+}
+
+run_guest_rollback() {
+  local rstage="" rc=0
+  if [[ -r "$SECRETS/mac-user-password" ]] \
+    && rstage="$(gssh 'bash -s -- init-stage' < "$GUEST_UPDATER" 2>/dev/null)" \
+    && [[ -n "$rstage" ]]; then
+    if gssh "sh -c 'umask 077; cat > \"\$1\" && chmod 700 \"\$1\"' _ $(printf '%q' "$rstage/guest-update.sh")" < "$GUEST_UPDATER" 2>/dev/null; then
+      gssh "GUEST_SUDO_PW_STDIN=1 bash $(printf '%q' "$rstage/guest-update.sh") rollback" < "$SECRETS/mac-user-password" || rc=$?
+      gssh "bash -s -- cleanup-stage $(printf '%q' "$rstage")" < "$GUEST_UPDATER" >/dev/null 2>&1 || true
+      return "$rc"
+    fi
+    gssh "bash -s -- cleanup-stage $(printf '%q' "$rstage")" < "$GUEST_UPDATER" >/dev/null 2>&1 || true
+  fi
+  gssh 'bash -s -- rollback' < "$GUEST_UPDATER"
+}
+
+# If guest apply may have switched BlueBubbles to target_ver, roll guest back when a backup exists.
+# Returns 0 if guest was not updated, could not be probed, or rolled back cleanly;
+# returns 1 if guest is confirmed on target_ver and rollback could not complete.
+rollback_guest_if_applied() {
+  local target_ver="$1" reason="$2"
+  if ! try_probe_guest; then
+    warn "could not probe guest state after $reason; check ./status.sh"
+    return 0
+  fi
+  if [[ "$GUEST_APP_VERSION" != "$target_ver" ]]; then
+    return 0
+  fi
+  if [[ "$GUEST_BACKUP_EXISTS" != 1 ]]; then
+    warn "guest BlueBubbles is at $target_ver after $reason with no backup to restore"
+    return 1
+  fi
+  warn "rolling back guest BlueBubbles after $reason"
+  if run_guest_rollback >/dev/null; then
+    ok "guest BlueBubbles restored to ${GUEST_BACKUP_VERSION:-previous version}"
+    return 0
+  fi
+  warn "automatic guest rollback failed after $reason"
+  return 1
 }
 
 read_api_info() {
@@ -362,7 +410,7 @@ print(1 if d.get("helper_connected") else 0)
 
 verify_bb_api() {
   local expected_ver="${1:-}" require_papi="${2:-0}" expect_helper="${3:-0}"
-  local deadline now matched=0 helper_wait_until=0
+  local deadline now matched=0 helper_wait_until=0 api_up_no_helper=0 last_api_ver=""
   now="$(date +%s)"
   deadline=$((now + UPDATE_API_TIMEOUT_S))
   while true; do
@@ -372,16 +420,17 @@ verify_bb_api() {
           warn "BlueBubbles Private API reported off after update (was on before)"
           return 1
         fi
-        matched=1
         if [[ "$expect_helper" != 1 || "$API_HELPER_CONNECTED" == 1 ]]; then
+          matched=1
           break
         fi
+        api_up_no_helper=1
+        last_api_ver="$API_VERSION"
         if (( helper_wait_until == 0 )); then
           helper_wait_until=$(( $(date +%s) + 10 ))
           (( helper_wait_until > deadline )) && helper_wait_until="$deadline"
         fi
         if (( $(date +%s) >= helper_wait_until )); then
-          warn "BlueBubbles API is up ($API_VERSION), but Private API helper is still connecting"
           break
         fi
       fi
@@ -392,6 +441,9 @@ verify_bb_api() {
     sleep "$UPDATE_API_POLL_S"
   done
   if (( ! matched )); then
+    if (( api_up_no_helper )); then
+      warn "BlueBubbles API is up ($last_api_ver), but Private API helper did not reconnect (was connected before update; check ./doctor.sh or ./vm.sh private-api status)"
+    fi
     return 1
   fi
   if ! gssh 'bash -s -- check-tunnels' < "$GUEST_UPDATER" >/dev/null 2>&1; then
@@ -687,14 +739,36 @@ cmd_update() {
       die "failed to transfer BlueBubbles archive to guest over SSH"
     fi
 
-    log "applying BlueBubbles $TARGET_BB_VERSION in guest (restarting app, not VM)"
-    GUEST_APPLY_STARTED=1
-    GUEST_ROLLBACK_TARGET_VER="$TARGET_BB_VERSION"
-    if ! run_interruptible gssh "bash -s -- apply $(printf '%q' "$stage_dir") $(printf '%q' "$TARGET_BB_VERSION") $(printf '%q' "$TARGET_BB_SHA256")" < "$GUEST_UPDATER"; then
-      GUEST_APPLY_STARTED=0
+    if ! run_interruptible gssh "sh -c 'umask 077; cat > \"\$1\" && chmod 700 \"\$1\"' _ $(printf '%q' "$stage_dir/guest-update.sh")" < "$GUEST_UPDATER"; then
       gssh "bash -s -- cleanup-stage $(printf '%q' "$stage_dir")" < "$GUEST_UPDATER" >/dev/null 2>&1 || true
       ACTIVE_STAGE_DIR=""
       undo_host_if_needed
+      die "failed to transfer guest updater script over SSH"
+    fi
+
+    log "applying BlueBubbles $TARGET_BB_VERSION in guest (restarting app, not VM)"
+    local apply_cmd apply_rc=0 guest_ok_for_host_undo=1
+    apply_cmd="bash $(printf '%q' "$stage_dir/guest-update.sh") apply $(printf '%q' "$stage_dir") $(printf '%q' "$TARGET_BB_VERSION") $(printf '%q' "$TARGET_BB_SHA256")"
+    GUEST_APPLY_STARTED=1
+    GUEST_ROLLBACK_TARGET_VER="$TARGET_BB_VERSION"
+    if [[ -r "$SECRETS/mac-user-password" ]]; then
+      run_interruptible gssh "GUEST_SUDO_PW_STDIN=1 $apply_cmd" < "$SECRETS/mac-user-password" || apply_rc=$?
+    else
+      run_interruptible gssh "$apply_cmd" < /dev/null || apply_rc=$?
+    fi
+    if (( apply_rc != 0 )); then
+      gssh "bash -s -- cleanup-stage $(printf '%q' "$stage_dir")" < "$GUEST_UPDATER" >/dev/null 2>&1 || true
+      ACTIVE_STAGE_DIR=""
+      if ! rollback_guest_if_applied "$TARGET_BB_VERSION" "guest apply failure"; then
+        warn "host rollback skipped because guest BlueBubbles could not be rolled back; inspect with ./doctor.sh"
+        guest_ok_for_host_undo=0
+      fi
+      GUEST_APPLY_STARTED=0
+      if (( guest_ok_for_host_undo )); then
+        undo_host_if_needed
+      else
+        UNDO_HOST_PENDING=0
+      fi
       die "guest BlueBubbles update failed; verify the guest with ./doctor.sh"
     fi
     ACTIVE_STAGE_DIR=""
@@ -702,18 +776,24 @@ cmd_update() {
     log "verifying BlueBubbles API on $(local_addr):$BB_PORT"
     if ! verify_bb_api "$TARGET_BB_VERSION" "$prev_papi" "$prev_helper"; then
       warn "BlueBubbles $TARGET_BB_VERSION failed post-update API verification; rolling back automatically"
-      if gssh 'bash -s -- rollback' < "$GUEST_UPDATER"; then
+      guest_ok_for_host_undo=1
+      if run_guest_rollback; then
         GUEST_APPLY_STARTED=0
-        if verify_bb_api "$old_bb_ver" "" ""; then
+        if verify_bb_api "$old_bb_ver" 0 0; then
           ok "guest BlueBubbles restored to ${old_bb_ver:-previous version} and answering"
         else
           warn "guest BlueBubbles rolled back, but API did not answer yet (check ./status.sh)"
         fi
       else
         GUEST_APPLY_STARTED=0
-        warn "automatic guest rollback failed; inspect guest over ./vm.sh ssh"
+        guest_ok_for_host_undo=0
+        warn "automatic guest rollback failed; host rollback skipped (inspect guest over ./vm.sh ssh)"
       fi
-      undo_host_if_needed
+      if (( guest_ok_for_host_undo )); then
+        undo_host_if_needed
+      else
+        UNDO_HOST_PENDING=0
+      fi
       die "BlueBubbles $TARGET_BB_VERSION failed verification; check the rollback messages above"
     fi
     GUEST_APPLY_STARTED=0
@@ -788,7 +868,7 @@ cmd_rollback() {
 
   if (( guest_updated )); then
     step "Rolling back BlueBubbles in guest (${bb_new:-current} -> ${bb_old:-backup})"
-    gssh 'bash -s -- rollback' < "$GUEST_UPDATER" \
+    run_guest_rollback \
       || die "guest BlueBubbles rollback failed; host scripts were left untouched"
     # Guest backup is now consumed; checkpoint progress so a subsequent retry can finish host rollback.
     if (( host_updated )); then
