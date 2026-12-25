@@ -72,7 +72,8 @@ Inside the Debian VM (as your normal user with `sudo`, not `root`):
 ## Caveats
 
 - **Live migration:** Proxmox VE does not support live migration of VMs using `cpu: host` / nested virtualization across mismatched hosts.
-- **Custom `args:`:** If your VM config contains a raw `args: -cpu ...` override, `./proxmox.sh` warns and leaves `args:` untouched; review it manually.
+- **Custom `args:`:** If your VM config contains a raw `args: -cpu ...` override, `./proxmox.sh` fails the check and leaves `args:` untouched; review it manually.
+- **Blocking VM settings:** `./proxmox.sh check --vmid <vmid>` fails (and does not report the host as ready) when the VM has pending config changes, custom `args: -cpu`, less than 5 GiB RAM, fewer than 2 vCPUs, or a non-Linux `ostype`.
 - **Testing:** The helper has automated tests with simulated `qm` output. The nested Ubuntu
   install in [REPORT.md](../REPORT.md) used cloud KVM, not a physical Proxmox node.
 
