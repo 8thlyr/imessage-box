@@ -14,7 +14,7 @@
 #   ./db.sh rebuild-fts                                  rebuild FTS5 full-text search index
 #   ./db.sh render-systemd [--sync-interval 2min] [--with-http]  print systemd unit/timer templates
 #
-# Uses BOX_CONF, BIND_ADDR, BB_PORT, DB_PATH and state/secrets/bluebubbles-password from lib/common.sh.
+# Uses BOX_CONF, BIND_ADDR, BB_PORT, DB_PATH, DB_HTTP_HOST, DB_HTTP_PORT and state/secrets/bluebubbles-password from lib/common.sh.
 # Pass --db PATH before the subcommand to override DB_PATH.
 set -euo pipefail
 . "$(dirname "$0")/lib/common.sh"
@@ -79,6 +79,15 @@ pw_file="$SECRETS/bluebubbles-password"
 if [[ "$cmd" == sync && " $* " != *" --help "* && " $* " != *" -h "* ]]; then
   [[ -r "$pw_file" ]] || die "BlueBubbles password file not found at $pw_file (is imessage-box installed?)"
   bb_api ping 2>/dev/null | grep -q pong || die "BlueBubbles is not answering on $(local_addr):$BB_PORT"
+fi
+
+if [[ "$cmd" == serve && " $* " != *" --help "* && " $* " != *" -h "* ]]; then
+  shift
+  exec python3 "$LIB/imsgdb.py" \
+    --db "$db_path" \
+    --api-url "$api_url" \
+    --password-file "$pw_file" \
+    serve --host="$DB_HTTP_HOST" --port="$DB_HTTP_PORT" "$@"
 fi
 
 exec python3 "$LIB/imsgdb.py" \

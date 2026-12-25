@@ -3,6 +3,7 @@
 
 BOX_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LIB="$BOX_DIR/lib"
+STATE_DIR="${STATE_DIR:-$BOX_DIR/state}"
 
 # Config: box.conf in the repo (or $BOX_CONF) overrides these defaults.
 BOX_CONF="${BOX_CONF:-$BOX_DIR/box.conf}"
@@ -299,6 +300,9 @@ EOF
 
 # render_db_sync_service: print a oneshot systemd service that runs incremental DB sync.
 render_db_sync_service() {
+  local conf script
+  conf="$(abs_path "$BOX_CONF")"
+  script="$(systemd_quote_exec "$BOX_DIR/db.sh")"
   cat <<EOF
 [Unit]
 Description=imessage-box SQLite sync ($VM_NAME)
@@ -310,8 +314,8 @@ Type=oneshot
 User=$(id -un)
 Group=$(id -gn)
 UMask=0077
-Environment=BOX_CONF=$BOX_CONF
-ExecStart=$BOX_DIR/db.sh sync
+Environment=$(systemd_quote_env "BOX_CONF=$conf")
+ExecStart=$script sync
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=6
@@ -338,6 +342,11 @@ EOF
 
 # render_db_http_service: print a systemd service for the read-only local query HTTP API.
 render_db_http_service() {
+  local conf script host port
+  conf="$(abs_path "$BOX_CONF")"
+  script="$(systemd_quote_exec "$BOX_DIR/db.sh")"
+  host="$(systemd_quote_exec "$DB_HTTP_HOST")"
+  port="$(systemd_quote_exec "$DB_HTTP_PORT")"
   cat <<EOF
 [Unit]
 Description=imessage-box SQLite read-only HTTP API ($VM_NAME)
@@ -348,8 +357,8 @@ Type=simple
 User=$(id -un)
 Group=$(id -gn)
 UMask=0077
-Environment=BOX_CONF=$BOX_CONF
-ExecStart=$BOX_DIR/db.sh serve --host $DB_HTTP_HOST --port $DB_HTTP_PORT
+Environment=$(systemd_quote_env "BOX_CONF=$conf")
+ExecStart=$script serve --host $host --port $port
 Restart=on-failure
 RestartSec=10
 Nice=10
