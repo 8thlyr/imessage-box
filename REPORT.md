@@ -2,7 +2,7 @@
 
 ## 2026-12-10 (run B): Ubuntu 24.04 + AMD EPYC + NVMe install optimization
 
-Tested end to end on an isolated `boat.dev` cloud VM (Ubuntu 24.04.4 LTS, 4-vCPU AMD EPYC with
+Tested end to end on an isolated cloud VM (Ubuntu 24.04.4 LTS, 4-vCPU AMD EPYC with
 nested AMD-V + AVX2, 8 GB RAM, QEMU 8.2.2) running `./install.sh --lean` with `DISK_BUS=nvme` and
 install-time boost (`INSTALL_CPUS=4`, `nice 0`, `cache=unsafe` during install/recovery/firstboot,
 fast boot-1 loginwindow reboot, 16-coroutine zstd snapshot).
@@ -94,6 +94,6 @@ from bare host to answering BlueBubbles API in **41 min 26 s** unattended, inclu
 
 ## Known gaps and untested environments
 
-- **Other distros and paths:** Fedora, openSUSE, `SIP=on` manual permissions, and the `dmg2img`
-  fallback path have not yet been run end to end by the author (Arch/Intel and Ubuntu 24.04/AMD
-  EPYC are both verified end to end).
+- **Other distros and paths:** Debian, Fedora, openSUSE, `SIP=on` manual permissions, and the
+  `dmg2img` fallback path have not yet been run end to end by the author (Arch/Intel and
+  Ubuntu 24.04/AMD EPYC are both verified end to end).
