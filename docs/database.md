@@ -138,3 +138,5 @@ sudo systemctl enable --now "${VM_NAME}-db-sync.timer"
 systemctl status "${VM_NAME}-db-sync.timer" "${VM_NAME}-db-sync.service"
 journalctl -u "${VM_NAME}-db-sync.service" -n 20
 ```
+
+Running `./uninstall.sh` disables and removes these units automatically.
