@@ -229,12 +229,15 @@ Headless user timers may need `sudo loginctl enable-linger "$USER"`.
 
 The host waits for at least three failed checks over 150 seconds before acting. It probes
 BlueBubbles over guest SSH before deciding whether to restart the app or the VM. It leaves
-a stopped VM alone and won't restart just because you're signed out. By default it waits
-five minutes between attempts and allows three attempts per hour, including failed ones.
-If recovery stopped a manual VM but couldn't restart it, the next eligible check will
-retry. Use `./recover.sh reset` to cancel that retry before leaving the VM off.
-For a systemd-managed VM, see `./recover.sh privilege` for permissions scoped to restarting
-this one service. A manual VM doesn't need that permission.
+intentionally stopped VMs (`systemctl stop` or `./vm.sh stop`) alone, recovers crashed or
+rebooted `--no-service` VMs automatically, and won't restart on iMessage sign-out or a full
+host or guest disk (reporting the disk fault with recovery steps instead). By default it
+waits five minutes between attempts and allows three attempts per hour, including failed
+ones, and `./recover.sh status` shows the last recovery error. If recovery stopped a manual
+VM but couldn't restart it, the next eligible check will retry (`./recover.sh reset` cancels
+that retry). For a systemd-managed VM, `./recover.sh enable` warns if non-interactive
+restarts aren't configured yet; see `./recover.sh privilege` for permissions scoped to
+restarting this one service. A manual VM doesn't need that permission.
 
 ### Back up or move a box
 
