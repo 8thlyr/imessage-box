@@ -187,8 +187,8 @@ class TestWebServer(unittest.TestCase):
                 self.assertEqual(hdrs503.get("Retry-After"), "1")
                 self.assertEqual(hdrs503.get("Cache-Control"), "no-store")
                 self.assertIn("busy", json.loads(body503)["error"].lower())
-                os.close(rfd_w)
-                rfd_w = -1
+                # Closing instead would strand a script that has not opened the FIFO yet.
+                os.write(rfd_w, b"\n\n")
                 self.assertEqual([f.result()[0] for f in inflight], [200, 200])
         finally:
             for fd in (sfd, rfd_w, rfd_r):
