@@ -164,6 +164,46 @@ resolve_bind_addr() {
         if [[ -z "$ip" ]]; then
           ip="$(ip -4 -o addr show scope global 2>/dev/null | awk '$2 !~ /^(lo|tailscale|docker|br-|veth|virbr)/ {sub(/\/.*/, "", $4); print $4; exit}')"
         fi
+      elif have python3; then
+        ip="$(python3 - <<'PY' 2>/dev/null
+import fcntl, os, re, socket, struct
+
+def from_route():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("1.1.1.1", 80))
+        addr = s.getsockname()[0]
+        if addr and not addr.startswith("127.") and addr != "0.0.0.0":
+            return addr
+    except OSError:
+        return ""
+    finally:
+        s.close()
+    return ""
+
+def from_ifaces():
+    skip = re.compile(r"^(lo|tailscale|docker|br-|veth|virbr)")
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        for name in sorted(os.listdir("/sys/class/net")):
+            if skip.match(name):
+                continue
+            try:
+                ifreq = struct.pack("256s", name.encode("utf-8")[:15])
+                addr = socket.inet_ntoa(fcntl.ioctl(s.fileno(), 0x8915, ifreq)[20:24])
+                if not addr.startswith(("127.", "169.254.")) and addr != "0.0.0.0":
+                    return addr
+            except OSError:
+                continue
+    except OSError:
+        return ""
+    finally:
+        s.close()
+    return ""
+
+print(from_route() or from_ifaces())
+PY
+)" || ip=""
       fi
       [[ -n "$ip" ]] || die "could not detect a LAN IPv4 address (pass an explicit IP with --bind <ip>)"
       echo "$ip"
@@ -585,7 +625,7 @@ vm_runtime_ports() {
   ' <<<"$cmdline"
 }
 
-# vm_runtime_matches: returns 0 if the running VM matches current bind/port/sizing config.
+# vm_runtime_matches: returns 0 if the running VM matches current steady-state runtime config.
 vm_runtime_matches() {
   local pid cmdline
   pid="$(vm_pid)" || return 0
@@ -595,6 +635,7 @@ vm_runtime_matches() {
   grep -Fxq -- "user,id=net0,hostfwd=tcp:$BIND_ADDR:$BB_PORT-:1234,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22" <<<"$cmdline" || return 1
   awk -v ram="$RAM_MB" 'prev == "-m" && $0 == ram { found = 1 } { prev = $0 } END { exit !found }' <<<"$cmdline" || return 1
   awk -v smp="$CPUS,cores=$CPUS,sockets=1,threads=1" 'prev == "-smp" && $0 == smp { found = 1 } { prev = $0 } END { exit !found }' <<<"$cmdline" || return 1
+  awk 'BEGIN { unsafe = 0 } prev == "-drive" && /(^|,)cache=unsafe(,|$)/ { unsafe = 1 } { prev = $0 } END { exit unsafe }' <<<"$cmdline" || return 1
   return 0
 }
 

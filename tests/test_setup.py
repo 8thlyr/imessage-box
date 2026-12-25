@@ -528,6 +528,78 @@ class TestSetup(unittest.TestCase):
                     with open(target, encoding="utf-8") as f:
                         self.assertEqual(f.read(), "KEEP\n")
 
+    def test_bind_lan_without_ip_and_runtime_rejects_cache_unsafe(self):
+        common_sh = os.path.join(REPO, "lib", "common.sh")
+        with tempfile.TemporaryDirectory() as d:
+            # 1. vm_runtime_matches must reject install-only cache=unsafe on -drive.
+            state = os.path.join(d, "state")
+            vmd = os.path.join(state, "vm")
+            os.makedirs(vmd)
+            base_args = [
+                sys.executable, "-c", "import time; time.sleep(30)",
+                "-name", "imtest-rt", "-m", "4096",
+                "-smp", "2,cores=2,sockets=1,threads=1",
+                "-netdev", "user,id=net0,hostfwd=tcp:127.0.0.1:19234-:1234,hostfwd=tcp:127.0.0.1:19222-:22",
+                "-drive",
+            ]
+            for drive_opt, expect_rc in (
+                ("id=MacHDD,if=none,file=/tmp/disk.qcow2,format=qcow2,discard=unmap,cache=unsafe", 1),
+                ("id=MacHDD,if=none,file=/tmp/disk.qcow2,format=qcow2,discard=unmap", 0),
+            ):
+                proc = subprocess.Popen(base_args + [drive_opt])
+                try:
+                    write_file(os.path.join(vmd, "qemu.pid"), f"{proc.pid}\n")
+                    r = subprocess.run(
+                        [shutil.which("bash") or "/bin/bash", "-c", f'. {shlex.quote(common_sh)}; vm_runtime_matches'],
+                        env={
+                            **os.environ,
+                            "BOX_CONF": os.devnull,
+                            "STATE_DIR": state,
+                            "VM_NAME": "imtest-rt",
+                            "BIND_ADDR": "127.0.0.1",
+                            "BB_PORT": "19234",
+                            "SSH_PORT": "19222",
+                            "RAM_MB": "4096",
+                            "CPUS": "2",
+                        },
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(r.returncode, expect_rc, f"{drive_opt}: {r.stdout}{r.stderr}")
+                finally:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+
+            # 2. resolve_bind_addr lan must still detect a host IPv4 when ip is absent.
+            no_ip_bin = os.path.join(d, "no-ip-bin")
+            os.makedirs(no_ip_bin)
+            os.symlink(sys.executable, os.path.join(no_ip_bin, "python3"))
+            for tool in ("dirname", "nproc", "date"):
+                src = shutil.which(tool)
+                if src:
+                    os.symlink(src, os.path.join(no_ip_bin, tool))
+            bash_bin = shutil.which("bash") or "/bin/bash"
+            ip_bin = shutil.which("ip")
+            r_lan = subprocess.run(
+                [bash_bin, "-c", f'. {shlex.quote(common_sh)}; resolve_bind_addr lan'],
+                env={"PATH": no_ip_bin, "BOX_CONF": os.devnull},
+                capture_output=True, text=True,
+            )
+            if ip_bin:
+                r_with_ip = subprocess.run(
+                    [bash_bin, "-c", f'. {shlex.quote(common_sh)}; resolve_bind_addr lan'],
+                    env={**os.environ, "BOX_CONF": os.devnull},
+                    capture_output=True, text=True,
+                )
+                if r_with_ip.returncode == 0:
+                    self.assertEqual(r_lan.returncode, 0, r_lan.stderr)
+                    detected = r_lan.stdout.strip()
+                    self.assertNotIn(detected, ("", "127.0.0.1", "0.0.0.0"))
+                    chk = subprocess.run(
+                        [ip_bin, "-4", "-o", "addr", "show", "to", detected],
+                        capture_output=True, text=True,
+                    )
+                    self.assertIn("inet ", chk.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

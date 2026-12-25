@@ -69,9 +69,18 @@ if [[ "$LEAN_FLAG" == 1 ]]; then
     "IO_WEIGHT=$IO_WEIGHT" "OOM_SCORE_ADJUST=$OOM_SCORE_ADJUST"
   )
 fi
+BIND_DEFERRED=0
 if [[ -n "$BIND_SPEC" ]]; then
-  BIND_ADDR="$(resolve_bind_addr "$BIND_SPEC")"
-  CONF_UPDATES+=("BIND_ADDR=$BIND_ADDR")
+  if [[ "$MODE" != check && "$DRY_RUN" != 1 ]]; then
+    case "$BIND_SPEC" in
+      lan) have ip || have python3 || BIND_DEFERRED=1 ;;
+      tailscale|ts) have tailscale || have ip || BIND_DEFERRED=1 ;;
+    esac
+  fi
+  if (( ! BIND_DEFERRED )); then
+    BIND_ADDR="$(resolve_bind_addr "$BIND_SPEC")"
+    CONF_UPDATES+=("BIND_ADDR=$BIND_ADDR")
+  fi
 fi
 if [[ -n "$PAPI_FLAG" ]]; then
   PRIVATE_API="$PAPI_FLAG"
@@ -176,7 +185,7 @@ pkg_for() {
     *:mcopy) echo mtools ;;
     pacman:python3) echo python ;;  *:python3) echo python3 ;;
     pacman:ssh*|zypper:ssh*) echo openssh ;;  apt:ssh*) echo openssh-client ;;  dnf:ssh*) echo openssh-clients ;;
-    dnf:ss) echo iproute ;;  *:ss) echo iproute2 ;;
+    dnf:ss|dnf:ip) echo iproute ;;  *:ss|*:ip) echo iproute2 ;;
     *) echo "$2" ;;
   esac
 }
@@ -193,7 +202,7 @@ preflight() {
   else
     log "config: defaults (BIND_ADDR=$BIND_ADDR, RAM_MB=$RAM_MB, CPUS=$CPUS, VNC_MODE=$VNC_MODE, PRIVATE_API=$PRIVATE_API; copy box.conf.example to box.conf to customize)"
   fi
-  if [[ "$BIND_SPEC" == lan ]]; then
+  if [[ "$BIND_SPEC" == lan ]] && (( ! BIND_DEFERRED )); then
     warn "BIND_ADDR=$BIND_ADDR (LAN): keep port $BB_PORT firewalled from the public internet"
   fi
   flags="$(grep -m1 '^flags' "${sysroot}/proc/cpuinfo" 2>/dev/null || true)"
@@ -263,7 +272,7 @@ preflight() {
       kvm_no_rw=1
     fi
   fi
-  for c in qemu-system-x86_64 qemu-img mcopy python3 curl git ssh ssh-keygen ss; do
+  for c in qemu-system-x86_64 qemu-img mcopy python3 curl git ssh ssh-keygen ss ip; do
     have "$c" && continue
     missing+=("$c")
     p="$(pkg_for "$pm" "$c")"
@@ -405,7 +414,7 @@ deps() {
   step "Installing host packages"
   local pkgs=() c pm p
   pm="$(detect_pm)"
-  for c in qemu-system-x86_64 qemu-img mcopy python3 curl git ssh ssh-keygen ss; do
+  for c in qemu-system-x86_64 qemu-img mcopy python3 curl git ssh ssh-keygen ss ip; do
     have "$c" && continue
     p="$(pkg_for "$pm" "$c")"
     [[ " ${pkgs[*]} " == *" $p "* ]] || pkgs+=("$p")
@@ -422,7 +431,7 @@ deps() {
     esac
   fi
   [[ "$DRY_RUN" == 1 ]] && return 0
-  for c in qemu-system-x86_64 qemu-img mcopy python3 curl git ssh ss; do have "$c" || die "$c is still missing after installing packages"; done
+  for c in qemu-system-x86_64 qemu-img mcopy python3 curl git ssh ss ip; do have "$c" || die "$c is still missing after installing packages"; done
   local devs
   devs="$(qemu-system-x86_64 -device help 2>/dev/null)"
   grep -q '"isa-applesmc"' <<<"$devs" || die "this qemu build has no isa-applesmc device (RHEL/CentOS qemu-kvm strips it; use upstream or Fedora/Debian/Arch qemu)"
@@ -732,8 +741,8 @@ phase_macos() {
   write_serve 0
   start_server
   local from; from="$(cat "$PROGRESS/stage1-from" 2>/dev/null || echo 0)"
-  if is_done stage1-started && ! vm_running && ! wait_event installing 0 "$from"; then
-    warn "the last install stopped before startosinstall ran; starting over"
+  if is_done stage1-started && ! wait_event prepared 0 "$from"; then
+    warn "the last install stopped before staging finished; starting over"
     unmark stage1-started
   fi
   if ! is_done stage1-started; then
@@ -755,7 +764,13 @@ phase_macos() {
   log "startosinstall is running; the VM reboots a few times. $(vnc_hint)"
   # Done = Setup Assistant's colourful screen (the installer screens are black).
   # Setup Assistant animates (so no stillness check) and blanks itself when idle (so --wake).
-  if ! boxctl wait-screen "$QMP_TOOL" --min 70 --max 255 --min-sat 30 --stable 20 --changing --wake 60 --timeout $((INSTALL_TIMEOUT_MIN * 60)); then
+  local screen_rc=0
+  boxctl wait-screen "$QMP_TOOL" --min 70 --max 255 --min-sat 30 --stable 20 --changing --wake 60 --timeout $((INSTALL_TIMEOUT_MIN * 60)) \
+    --events "$EVENTS" --from-line "$from" --fail-event stage1-error || screen_rc=$?
+  if (( screen_rc == 2 )); then
+    die "macOS install failed; see $EVENTS. $(vnc_hint)"
+  fi
+  if (( screen_rc != 0 )); then
     shot install-timeout
     die "macOS install did not finish in $INSTALL_TIMEOUT_MIN min. Screenshot: $SHOTS/install-timeout.png; guest log: $EVENTS. Re-run ./install.sh to keep waiting. $(vnc_hint)"
   fi
@@ -955,6 +970,19 @@ phase_service() {
   fi
 }
 
+sync_guest_private_api() {
+  [[ -n "$PAPI_FLAG" ]] || return 0
+  local st=""
+  st="$("$BOX_DIR/vm.sh" private-api status 2>/dev/null || true)"
+  if [[ "$PAPI_FLAG" == 1 ]]; then
+    [[ "$st" == *"on (helper connected)"* ]] && return 0
+    "$BOX_DIR/vm.sh" private-api on
+  else
+    [[ "$st" == "Private API: off"* ]] && return 0
+    "$BOX_DIR/vm.sh" private-api off
+  fi
+}
+
 smoke_test() {
   step "Smoke test: boot macOS Recovery and run stage1 in dry-run mode"
   smoke_guard
@@ -991,8 +1019,22 @@ fi
 preflight
 [[ "$MODE" == check ]] && exit 0
 [[ "$DISK_GB" =~ ^[1-9][0-9]*$ ]] && DISK_BYTES=$((DISK_GB * GB))
-[[ "$DRY_RUN" == 1 ]] || save_conf_updates
+if (( ! BIND_DEFERRED )); then
+  [[ "$DRY_RUN" == 1 ]] || save_conf_updates
+fi
 deps
+if (( BIND_DEFERRED )); then
+  BIND_ADDR="$(resolve_bind_addr "$BIND_SPEC")"
+  CONF_UPDATES+=("BIND_ADDR=$BIND_ADDR")
+  if [[ "$BIND_SPEC" == lan ]]; then
+    warn "BIND_ADDR=$BIND_ADDR (LAN): keep port $BB_PORT firewalled from the public internet"
+  fi
+  if have ip && ! bind_addr_assigned "$BIND_ADDR"; then
+    die "BIND_ADDR $BIND_ADDR is not on any local interface (check 'ip -br addr' or update BIND_ADDR in box.conf)"
+  fi
+  validate_unit_config || die "invalid configuration after resolving --bind $BIND_SPEC"
+  save_conf_updates
+fi
 kvm_tuning
 downloads
 secrets_gen
@@ -1010,6 +1052,7 @@ if [[ "$SNAPSHOT" == 1 ]] || ! bb_api ping 2>/dev/null | grep -q pong; then
   for _ in $(seq 1 90); do bb_api ping 2>/dev/null | grep -q pong && break; sleep 2; done
 fi
 sync_guest_server_address 60 || die "could not update BlueBubbles server_address in guest (check guest SSH and re-run ./vm.sh apply-config)"
+sync_guest_private_api
 "$BOX_DIR/status.sh" || true
 cat <<EOF
 

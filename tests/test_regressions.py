@@ -653,6 +653,7 @@ if port_free 192.0.2.42 1234 100.64.0.1; then exit 1; fi
             write_exe("sudo", 'exec "$@"\n')
             write_exe(
                 "systemctl",
+                'if [[ "$1" == "--no-ask-password" ]]; then shift; fi\n'
                 'if [[ "$1" == "is-enabled" ]]; then exit 0; fi\n'
                 'if [[ "$1" == "restart" ]]; then\n'
                 '  if [[ "${MOCK_RUN_START:-1}" == 1 ]]; then "$MOCK_VM_SH" start >/dev/null 2>>"$MOCK_JOURNAL"; fi\n'
@@ -1033,6 +1034,132 @@ if port_free 192.0.2.42 1234 100.64.0.1; then exit 1; fi
                 dummy_vm.wait(timeout=3)
                 srv.shutdown()
                 srv.server_close()
+
+    def test_vm_lifecycle_restart_reset_and_apply_config(self):
+        """restart, reset and apply-config respect systemd ownership, polkit and stopped/manual VMs."""
+        with tempfile.TemporaryDirectory() as d:
+            state_dir = os.path.join(d, "state")
+            vmd = os.path.join(state_dir, "vm")
+            mock_bin = os.path.join(d, "bin")
+            nosys_bin = os.path.join(d, "nosys-bin")
+            log_file = os.path.join(d, "actions.log")
+            box_conf = os.path.join(d, "box.conf")
+            os.makedirs(vmd)
+            os.makedirs(mock_bin)
+            os.makedirs(nosys_bin)
+
+            vm_name = f"imbox-lifecycle-{os.getpid()}"
+            with open(box_conf, "w", encoding="utf-8") as f:
+                f.write(f'VM_NAME="{vm_name}"\nSTATE_DIR="{state_dir}"\nRAM_MB=3072\n')
+            with open(os.path.join(vmd, "base.qcow2"), "w", encoding="utf-8") as f:
+                f.write("base")
+            with open(os.path.join(vmd, "OVMF_VARS.base.fd"), "w", encoding="utf-8") as f:
+                f.write("base-nvram")
+
+            def write_exe(directory, name, content):
+                path = os.path.join(directory, name)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("#!/usr/bin/env bash\n" + content)
+                os.chmod(path, 0o755)
+
+            write_exe(
+                mock_bin,
+                "systemctl",
+                f'case "$*" in\n'
+                f'  is-active\\ *) [[ "${{MOCK_ACTIVE:-0}}" == 1 ]] && exit 0 || exit 3 ;;\n'
+                f'  is-enabled\\ *) [[ "${{MOCK_ENABLED:-0}}" == 1 ]] && exit 0 || exit 1 ;;\n'
+                f'  --no-ask-password\\ restart\\ *)\n'
+                f'    echo "sc:$*" >> "{log_file}"\n'
+                f'    case "${{MOCK_POLKIT:-deny}}" in\n'
+                f'      allow) exit 0 ;;\n'
+                f'      deny) echo "Failed to restart {vm_name}.service: Interactive authentication required." >&2; exit 1 ;;\n'
+                f'      jobfail) echo "Job for {vm_name}.service failed." >&2; exit 1 ;;\n'
+                f'    esac\n'
+                f'    ;;\n'
+                f'  *) echo "sc:$*" >> "{log_file}"; exit 0 ;;\n'
+                f'esac\n',
+            )
+            write_exe(mock_bin, "sudo", f'echo "sudo:$*" >> "{log_file}"\nexit 0\n')
+            write_exe(mock_bin, "qemu-system-x86_64", f'echo "qemu:$*" >> "{log_file}"\nexit 0\n')
+            write_exe(
+                mock_bin,
+                "qemu-img",
+                'out="${@: -1}"\necho "reset-disk" > "$out"\nexit 0\n',
+            )
+
+            write_exe(nosys_bin, "sudo", f'echo "sudo:$*" >> "{log_file}"\nexit 0\n')
+            for sys_dir in ("/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"):
+                if not os.path.isdir(sys_dir):
+                    continue
+                for entry in os.scandir(sys_dir):
+                    if entry.name == "systemctl":
+                        continue
+                    dst = os.path.join(nosys_bin, entry.name)
+                    if not os.path.lexists(dst):
+                        os.symlink(entry.path, dst)
+
+            vm_sh = os.path.join(REPO, "vm.sh")
+            base_env = {
+                **os.environ,
+                "PATH": f"{mock_bin}:{os.environ['PATH']}",
+                "BOX_CONF": box_conf,
+                "STATE_DIR": state_dir,
+            }
+
+            def run_vm(args, **extra):
+                if os.path.exists(log_file):
+                    os.remove(log_file)
+                env = {**base_env, **extra}
+                res = subprocess.run([vm_sh, *args], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+                acts = open(log_file, encoding="utf-8").read().splitlines() if os.path.exists(log_file) else []
+                return res, acts
+
+            # 1. restart routes active-but-disabled units through systemd and honors polkit before sudo.
+            if os.geteuid() != 0:
+                res, acts = run_vm(["restart"], MOCK_ACTIVE="1", MOCK_ENABLED="0", MOCK_POLKIT="allow")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(acts, [f"sc:--no-ask-password restart {vm_name}.service"])
+
+                res, acts = run_vm(["restart"], MOCK_ACTIVE="1", MOCK_ENABLED="0", MOCK_POLKIT="deny")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(
+                    acts,
+                    [f"sc:--no-ask-password restart {vm_name}.service", f"sudo:systemctl restart {vm_name}.service"],
+                )
+
+                res, acts = run_vm(["restart"], MOCK_ACTIVE="1", MOCK_ENABLED="0", MOCK_POLKIT="jobfail")
+                self.assertNotEqual(res.returncode, 0)
+                self.assertEqual(acts, [f"sc:--no-ask-password restart {vm_name}.service"])
+
+            # 2. reset keeps stopped manual and stopped systemd VMs stopped, and restarts active systemd VMs.
+            for active, enabled, expected_acts in (
+                ("0", "0", []),
+                ("0", "1", []),
+                (
+                    "1",
+                    "1",
+                    [f"sudo:systemctl stop {vm_name}.service", f"sudo:systemctl start {vm_name}.service"]
+                    if os.geteuid() != 0
+                    else [f"sc:stop {vm_name}.service", f"sc:start {vm_name}.service"],
+                ),
+            ):
+                with open(os.path.join(vmd, "OVMF_VARS.fd"), "w", encoding="utf-8") as f:
+                    f.write("dirty")
+                res, acts = run_vm(["reset"], MOCK_ACTIVE=active, MOCK_ENABLED=enabled)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                with open(os.path.join(vmd, "OVMF_VARS.fd"), encoding="utf-8") as f:
+                    self.assertEqual(f.read(), "base-nvram")
+                self.assertEqual(acts, expected_acts)
+
+            # 3. apply-config succeeds without sudo on --no-service and non-systemd hosts.
+            apply_extra = {"ALLOW_ROOT": "1"} if os.geteuid() == 0 else {}
+            res, acts = run_vm(["apply-config"], MOCK_ACTIVE="0", MOCK_ENABLED="0", **apply_extra)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(acts, [])
+
+            res, acts = run_vm(["apply-config"], PATH=nosys_bin, **apply_extra)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(acts, [])
 
 
 if __name__ == "__main__":

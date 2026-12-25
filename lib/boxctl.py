@@ -164,15 +164,22 @@ def screen_stats(q):
     return tot / (3 * n), sat / n, hashlib.sha1(coarse).hexdigest()[:10]
 
 
-def wait_screen(sock, lo, hi, stable, timeout, min_sat=None, max_sat=None, still=True, wake=0):
+def wait_screen(sock, lo, hi, stable, timeout, min_sat=None, max_sat=None, still=True, wake=0,
+                events=None, from_line=0, fail_event=None):
     """Wait until mean brightness is within [lo, hi] for `stable` s. With still=True the screen
     must also be unchanged (Recovery is static; Setup Assistant animates, so it uses still=False).
     wake=N taps Shift every N s while the screen is darker than `lo` after the wanted screen was
     seen once: macOS blanks an idle Setup Assistant after a few minutes. (Never before that, so a
-    key press cannot stop OpenCore's auto-boot countdown.)"""
+    key press cannot stop OpenCore's auto-boot countdown.) With fail_event, return 2 as soon as
+    that event appears in `events` after `from_line`."""
     t0 = time.time()
     since, last, lastprint, lastwake, seen = None, None, 0, 0, False
     while time.time() - t0 < timeout:
+        if fail_event and events:
+            failed = event_after(events, fail_event, from_line)
+            if failed:
+                print("guest reported: " + failed, flush=True)
+                return 2
         q = None
         try:
             q = QMP(sock, timeout=20)
@@ -202,6 +209,18 @@ def wait_screen(sock, lo, hi, stable, timeout, min_sat=None, max_sat=None, still
             lastprint = time.time()
         time.sleep(5)
     return 1
+
+
+def event_after(path, event, skip):
+    """Return the first line after line `skip` whose second field is `event`, or None."""
+    try:
+        with open(path, errors="replace") as f:
+            for n, line in enumerate(f, 1):
+                if n > skip and line.split()[1:2] == [event]:
+                    return line.strip()
+    except OSError:
+        pass
+    return None
 
 
 # ---------------------------------------------------------------- input
@@ -486,9 +505,13 @@ def main(argv):
         p.add_argument("--timeout", type=float, default=600)
         p.add_argument("--changing", action="store_true", help="screen may animate (no stillness check)")
         p.add_argument("--wake", type=float, default=0, help="tap Shift every N s while the screen is dark")
+        p.add_argument("--events", help="guest events log to check for --fail-event")
+        p.add_argument("--from-line", type=int, default=0, help="check events after this line")
+        p.add_argument("--fail-event", help="stop with exit 2 when this guest event appears")
         o = p.parse_args(argv[2:])
         return wait_screen(o.sock, o.min, o.max, o.stable, o.timeout, o.min_sat, o.max_sat,
-                           still=not o.changing, wake=o.wake)
+                           still=not o.changing, wake=o.wake, events=o.events,
+                           from_line=o.from_line, fail_event=o.fail_event)
     elif a == "key":
         with QMP(argv[2]) as q:
             for combo in argv[3:]:

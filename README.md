@@ -216,8 +216,9 @@ port from your computer with `ssh -N -L 8768:127.0.0.1:8768 user@box`, then open
 printed link on that computer. Treat the link like a password. Stop the console with Ctrl+C.
 
 Saving configuration changes `box.conf`. Run `./vm.sh apply-config` on the host to apply
-systemd limits and restart the service. For a manual VM, restart it with `./vm.sh restart`.
-If the console can't request a service restart without a password, restart from the terminal.
+the updated settings (syncing the systemd unit when installed, restarting a running VM, and
+updating BlueBubbles' advertised URL). If the console can't request a service restart without
+a password, configure polkit/sudoers (`./recover.sh privilege`) or restart from the terminal.
 A restart waits for a slow guest shutdown and startup to finish, and reports the underlying
 reason if it fails (such as a port already in use or another startup or backup running).
 
@@ -293,7 +294,7 @@ for it to finish before starting maintenance.
 
 | Command | What it does |
 |---|---|
-| `./install.sh [--lean] [--bind tailscale\|lan\|IP]` | Install or resume. CLI flags persist to `box.conf`. `--check` and `--dry-run` change nothing. |
+| `./install.sh [--lean] [--bind tailscale\|lan\|IP] [--private-api\|--no-private-api]` | Install or resume. CLI flags persist to `box.conf`; Private API flags also update a running guest. `--check` and `--dry-run` change nothing. |
 | `./status.sh [--fast] [--json]` | VM, CPU, memory, disk, service, VNC and messaging health. `--fast` shows average CPU since startup instead of taking a half-second live sample. |
 | `./doctor.sh` | Diagnose install, VM, guest disk and LaunchAgents, network, sign-in and Private API issues. |
 | `./web.sh [--port PORT]` | Open a local management console. |
@@ -305,13 +306,13 @@ for it to finish before starting maintenance.
 | `./compat.sh list` | Search [compatibility reports](compatibility/). Preview your own with `./compat.sh collect --status working --preview`. Nothing is uploaded. |
 | `./signin.sh [--force]` | Sign in to iMessage over QMP (Apple ID + 6-digit phone code). Nothing stored or logged. |
 | `./vm.sh start\|stop\|restart` | Start/stop (or `sudo systemctl restart imessage-box` when the unit is installed). |
-| `./vm.sh apply-config [--dry-run]` | Validate and sync systemd unit/cgroup config from `box.conf`, restart if running (rolling back on failure), and update BlueBubbles' advertised URL in the guest. |
+| `./vm.sh apply-config [--dry-run]` | Validate `box.conf`, sync the systemd unit/cgroup config when installed, restart if running (rolling back unit changes on failure), and update BlueBubbles' advertised URL in the guest. |
 | `./vm.sh private-api [on\|off\|status]` | Toggle or check BlueBubbles Private API (`DisableLibraryValidation` + `process-dylib`). |
 | `./vm.sh vnc [on\|off\|status]` | Toggle the on-demand VNC listener (off by default in steady state). |
 | `./vm.sh ssh [cmd]` | Guest shell over loopback SSH (key auth, `127.0.0.1` only). |
 | `./vm.sh shot [name]` | Capture a `0600` screenshot to `state/shots/`. |
 | `./vm.sh compact` | Stop the VM, reclaim sparse/zeroed space in `disk.qcow2`, and restart. |
-| `./vm.sh reset` | Revert to the clean 11 GB base image in seconds (signs iMessage out; keeps SMBIOS). |
+| `./vm.sh reset` | Revert to the clean 11 GB base image in seconds (signs iMessage out; keeps SMBIOS and running/stopped state). |
 | `./db.sh sync\|stats\|chats\|messages\|thread\|search\|serve` | Sync and query the host-side SQLite database (with FTS5 search and optional read-only HTTP API). |
 | `./uninstall.sh [--yes] [--purge-cache]` | Stop and delete the VM, systemd units (VM, DB sync/HTTP, recovery timer), recovery polkit/sudoers rule if present, and `state/` (`--purge-cache` removes cached downloads too). |
 
@@ -384,7 +385,7 @@ runs, and QEMU daemonizes so the install survives SSH disconnects. Logs live in
 <summary><strong>Configuration, SIP and permissions (Private API)</strong></summary>
 
 `./install.sh` works with no config file, or saves CLI flags (`--lean`, `--bind`,
-`--no-private-api`) straight to `box.conf` (gitignored). To customize manually, copy
+`--private-api`, `--no-private-api`) straight to `box.conf` (gitignored). To customize manually, copy
 `box.conf.example` to `box.conf` and run `./vm.sh apply-config`.
 
 Key variables:
@@ -407,8 +408,9 @@ Key variables:
   - `SIP=on` keeps System Integrity Protection enabled; after install open VNC (`./vm.sh vnc on`)
     to grant Full Disk Access and Accessibility in System Settings, and click OK on the first
     Messages automation prompt. Private API stays off when `SIP=on`.
-  - Pass `--no-private-api` (or set `PRIVATE_API=0`) to keep `SIP=off` for zero-click permissions
-    without Private API injection. Toggle anytime later with `./vm.sh private-api on|off`.
+  - Pass `--private-api` or `--no-private-api` to `./install.sh` to set this (including on an
+    existing box), or use `./vm.sh private-api on|off` anytime. `--no-private-api` keeps `SIP=off`
+    for zero-click permissions without Private API injection.
 
 </details>
 

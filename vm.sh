@@ -7,7 +7,7 @@
 #   ./vm.sh shot [NAME]      screenshot to state/shots/NAME.png
 #   ./vm.sh vnc [on|off|status]        toggle or show the VNC listener (off by default in steady state)
 #   ./vm.sh private-api [on|off|status]  toggle or check BlueBubbles Private API (tapbacks, typing, edits)
-#   ./vm.sh apply-config [--dry-run]   sync systemd unit limits/config from box.conf and restart if running
+#   ./vm.sh apply-config [--dry-run]   apply box.conf (sync systemd unit if installed; restart if running)
 #   ./vm.sh compact                    stop the VM, reclaim sparse/zeroed space in disk.qcow2, and restart
 #   ./vm.sh reset                      go back to the clean post-install image (signs out of iMessage)
 # BOOT_MODE=install|recovery|run (default: state/vm/boot-mode, else run) selects the OpenCore image.
@@ -229,6 +229,13 @@ cmd_stop() {
   sleep 3
   if kill -0 "$pid" 2>/dev/null; then
     kill -9 "$pid" 2>/dev/null || true
+    for ((i = 0; i < 25; i++)); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.2
+    done
+  fi
+  if kill -0 "$pid" 2>/dev/null; then
+    die "$VM_NAME (pid $pid) is still running after SIGKILL; refusing to remove $PIDFILE"
   fi
   rm -f "$PIDFILE"
   return 0
@@ -244,25 +251,49 @@ _report_restart_error() {
   fi
   have journalctl || return 0
   out="$(journalctl -q --since "$since" -n 30 --no-pager -o cat -u "$VM_NAME.service" 2>/dev/null || true)"
-  if [[ -z "$out" && $EUID -ne 0 ]]; then
-    out="$(sudo -n journalctl -q --since "$since" -n 30 --no-pager -o cat -u "$VM_NAME.service" 2>/dev/null || true)"
-  fi
   if [[ -n "$out" ]]; then
     printf '%s\n' "$out" >&2 || true
   fi
   return 0
 }
 
+_restart_systemd_unit() {
+  local err_file err="" rc=0
+  if [[ $EUID -eq 0 ]]; then
+    systemctl restart "$VM_NAME.service" 9>&-
+    return
+  fi
+  err_file="$(mktemp)" || return 1
+  LC_ALL=C systemctl --no-ask-password restart "$VM_NAME.service" >/dev/null 2>"$err_file" 9>&- || rc=$?
+  err="$(cat "$err_file" 2>/dev/null || true)"
+  rm -f "$err_file"
+  if (( rc == 0 )); then
+    return 0
+  fi
+  if grep -qiE 'access denied|interactive authentication|authentication|authorization|not permitted|permission denied|polkit' <<<"$err" && have sudo; then
+    sudo systemctl restart "$VM_NAME.service" 9>&-
+    return
+  fi
+  if [[ -n "$err" ]]; then
+    printf '%s\n' "$err" >&2
+  fi
+  return "$rc"
+}
+
 cmd_restart() {
   require_no_args restart "$@"
   lock_operation
-  if systemctl is-enabled --quiet "$VM_NAME.service" 2>/dev/null; then
-    local since
+  if have systemctl && {
+    systemctl is-active --quiet "$VM_NAME.service" 2>/dev/null \
+      || systemctl is-enabled --quiet "$VM_NAME.service" 2>/dev/null
+  }; then
+    local since rc=0
     since="$(date '+%Y-%m-%d %H:%M:%S')"
     rm -f "$VM_START_ERR" 2>/dev/null || true
-    if ! sudo systemctl restart "$VM_NAME.service"; then
+    _restart_systemd_unit || rc=$?
+    if (( rc != 0 )); then
       _report_restart_error "$since"
-      return 1
+      return "$rc"
     fi
   else
     cmd_stop
@@ -411,8 +442,13 @@ cmd_reset() {
   [[ -f "$VMD/base.qcow2" ]] || die "no clean base image (SNAPSHOT=0 or install not finished)"
   lock_maintenance
   [[ -s "$VMD/OVMF_VARS.base.fd" ]] || die "missing base NVRAM; refusing to replace the disk"
-  local svc=0
-  if systemctl is-active --quiet "$VM_NAME.service" 2>/dev/null; then svc=1; sudo systemctl stop "$VM_NAME.service"; fi
+  local svc=0 was_running=0
+  if have systemctl && systemctl is-active --quiet "$VM_NAME.service" 2>/dev/null; then
+    svc=1; was_running=1
+    _as_root systemctl stop "$VM_NAME.service" 9>&-
+  elif vm_running; then
+    was_running=1
+  fi
   cmd_stop
   (
     trap 'rm -f "$VMD/disk.qcow2.new"' EXIT
@@ -423,11 +459,15 @@ cmd_reset() {
   cp "$VMD/OVMF_VARS.base.fd" "$VMD/OVMF_VARS.fd"
   exec 8>&-
   ok "disk reset to the clean post-install image"
-  if (( svc )); then sudo systemctl start "$VM_NAME.service"; else cmd_start; fi
+  if (( svc )); then
+    _as_root systemctl start "$VM_NAME.service" 9>&-
+  elif (( was_running )); then
+    cmd_start
+  fi
 }
 
 cmd_apply_config() {
-  local dry=0 unit="/etc/systemd/system/$VM_NAME.service" body
+  local dry=0 unit="/etc/systemd/system/$VM_NAME.service" body has_systemd=0 svc_active=0
   case "${1:-}" in
     "")
       (( $# == 0 )) || die_usage "unexpected argument for apply-config: $1 (usage: ./vm.sh apply-config [--dry-run])"
@@ -447,12 +487,14 @@ cmd_apply_config() {
   esac
   refuse_root "./vm.sh apply-config"
   validate_unit_config || die "invalid systemd unit/cgroup configuration in $BOX_CONF"
-  body="$(render_systemd_unit)"
   if (( dry )); then
+    body="$(render_systemd_unit)"
     printf '[dry-run] would write %s:\n%s\n' "$unit" "$body"
     return 0
   fi
-  have systemctl && [[ -d /run/systemd/system ]] || die "systemd is not running on this host"
+  if have systemctl && [[ -d /run/systemd/system ]]; then
+    has_systemd=1
+  fi
   lock_operation
   if vm_running; then
     if have ip && ! bind_addr_assigned "$BIND_ADDR"; then
@@ -473,10 +515,21 @@ cmd_apply_config() {
       fi
     fi
   fi
-  apply_systemd_unit apply
-  if vm_running && ! systemctl is-active --quiet "$VM_NAME.service" 2>/dev/null; then
+  if (( has_systemd )) && [[ -e "$unit" ]]; then
+    apply_systemd_unit apply
+  elif [[ -e "$unit" ]]; then
+    warn "systemd is not running; skipping $unit update"
+  fi
+  if (( has_systemd )) && systemctl is-active --quiet "$VM_NAME.service" 2>/dev/null; then
+    svc_active=1
+  fi
+  if vm_running && (( ! svc_active )); then
     if ! vm_runtime_matches; then
-      log "restarting $VM_NAME (running outside systemd) to apply updated configuration"
+      if (( has_systemd )) && [[ -e "$unit" ]]; then
+        log "restarting $VM_NAME (running outside systemd) to apply updated configuration"
+      else
+        log "restarting $VM_NAME to apply updated configuration"
+      fi
       cmd_stop
       cmd_start
     fi
@@ -486,6 +539,8 @@ cmd_apply_config() {
       die "running $VM_NAME does not match $BOX_CONF; refusing to update BlueBubbles server_address in guest"
     fi
     sync_guest_server_address || die "updated host config, but failed to sync BlueBubbles server_address in guest"
+  elif (( ! has_systemd )) || [[ ! -e "$unit" ]]; then
+    ok "validated $BOX_CONF; changes will take effect on next ./vm.sh start"
   fi
 }
 
