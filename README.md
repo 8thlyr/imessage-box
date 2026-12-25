@@ -259,7 +259,8 @@ is shell code and subsequent commands will load it.
 sudo systemctl enable --now imessage-box.service
 ```
 
-Restore requires an empty or missing state directory. Pass `--skip-config` to keep an
+Restore requires an empty or missing state directory (an interrupted restore can be
+retried; stale staging files are cleaned automatically). Pass `--skip-config` to keep an
 existing destination config. A `STATE_DIR` set in `box.conf` takes precedence over a
 value exported in the shell. To restore elsewhere, point `BOX_CONF` at a fresh config path
 and set `STATE_DIR` explicitly. For a manual VM, use `./vm.sh start` instead of the last

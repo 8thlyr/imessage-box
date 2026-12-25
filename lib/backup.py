@@ -28,6 +28,7 @@ MAX_TRAILING_BYTES = 1024 * 1024
 
 SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 ALLOWED_TOP_DIRS = frozenset(("vm", "secrets", "progress", "config"))
+RESTORE_STAGE_PREFIX = ".imessage-box-restore."
 
 VM_REQUIRED_FILES = (
     "vm/disk.qcow2",
@@ -64,6 +65,16 @@ ALLOWED_BACKING_FORMATS = frozenset(("qcow2", "raw"))
 
 class BackupError(Exception):
     pass
+
+
+class _RestoreFsError(BackupError):
+    """Filesystem I/O error on the restore target (distinct from archive corruption)."""
+
+
+def _fs_error(action, path, exc, cls=BackupError):
+    if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+        return cls("not enough free space while %s (%s): %s" % (action, path, exc.strerror or exc))
+    return cls("filesystem error while %s (%s): %s" % (action, path, exc))
 
 
 class _Interrupted(BaseException):
@@ -175,7 +186,14 @@ def _atomic_place_no_overwrite(src, dst):
         if os.path.lexists(dst):
             raise BackupError("refusing to overwrite existing file: %s" % dst)
         if exc.errno == errno.EXDEV:
-            shutil.copy2(src, dst)
+            try:
+                shutil.copy2(src, dst)
+            except BaseException:
+                try:
+                    os.unlink(dst)
+                except OSError:
+                    pass
+                raise
         else:
             os.rename(src, dst)
             return
@@ -303,13 +321,26 @@ class StateLock:
             self.created_state_dir = False
 
     def __enter__(self):
-        self._enter_maintenance()
+        stale_stages = self._enter_maintenance()
         try:
-            self.disk_fd = os.open(self.state_dir, os.O_DIRECTORY | os.O_RDONLY)
+            try:
+                self.disk_fd = os.open(self.state_dir, os.O_DIRECTORY | os.O_RDONLY)
+            except OSError as exc:
+                raise _fs_error("opening state directory", self.state_dir, exc)
             try:
                 fcntl.flock(self.disk_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise BackupError("VM startup or disk maintenance in progress")
+            except OSError as exc:
+                raise _fs_error("locking state directory", self.state_dir, exc)
+            if self.mode == "restore":
+                # Holding both install.lock and state_dir flocks on a target confirmed to
+                # contain no real state: claim stale lock cleanup and purge crashed staging dirs.
+                self.created_lock = True
+                for stale in stale_stages:
+                    _rmtree_force(stale)
+                    if os.path.lexists(stale):
+                        raise BackupError("cannot remove stale staging directory: %s" % stale)
             return self
         except BaseException:
             self.__exit__(*sys.exc_info())
@@ -320,7 +351,7 @@ class StateLock:
             if not os.path.isdir(self.state_dir) or os.path.islink(self.state_dir):
                 raise BackupError("state directory does not exist: %s" % self.state_dir)
             self._acquire_fd(create=True)
-            return self
+            return []
 
         # restore mode: create target dir or validate existing dir, then atomically claim install.lock
         try:
@@ -334,18 +365,33 @@ class StateLock:
                 parent = os.path.dirname(self.state_dir)
                 raise BackupError("parent directory for STATE_DIR does not exist: %s" % parent)
             except OSError as exc:
-                raise BackupError("cannot create restore target %s: %s" % (self.state_dir, exc))
+                raise _fs_error("creating restore target", self.state_dir, exc)
 
             if not self._create_locked_restore_lock():
-                # install.lock already exists: probe whether another operation holds it.
+                # install.lock already exists: acquire non-blocking to reject an active
+                # operation while allowing recovery after a SIGKILL/OOM crash.
                 self._acquire_fd(create=False)
-                raise BackupError("restore target is not empty: %s" % self.state_dir)
 
             # Re-check after acquiring lock so pre-existing non-empty dirs are rejected.
-            others = [n for n in os.listdir(self.state_dir) if n != "install.lock"]
+            # Stale restore staging dirs are allowed only when no other state exists.
+            try:
+                entries = os.listdir(self.state_dir)
+            except OSError as exc:
+                raise _fs_error("inspecting restore target", self.state_dir, exc)
+
+            stale_stages = []
+            others = []
+            for name in entries:
+                if name == "install.lock":
+                    continue
+                full = os.path.join(self.state_dir, name)
+                if name.startswith(RESTORE_STAGE_PREFIX) and os.path.isdir(full) and not os.path.islink(full):
+                    stale_stages.append(full)
+                else:
+                    others.append(name)
             if others:
                 raise BackupError("restore target is not empty: %s" % self.state_dir)
-            return self
+            return stale_stages
         except BaseException:
             self._cleanup_uncommitted()
             raise
@@ -572,15 +618,20 @@ def _collect_create_sources(state_dir, box_conf):
                 _check_regular_file(src, "progress/%s" % name)
                 sources["progress/%s" % name] = os.path.abspath(src)
 
-    # Config: archive $BOX_CONF if it exists as a regular file (ignore /dev/null etc.)
+    # Config: archive $BOX_CONF if it exists as a regular file or symlink to one (ignore /dev/null etc.)
     archived_box_conf = None
     if box_conf and os.path.lexists(box_conf):
-        st = os.lstat(box_conf)
+        try:
+            st = os.stat(box_conf)
+        except FileNotFoundError:
+            raise BackupError("BOX_CONF is a broken symlink: %s" % box_conf)
+        except OSError as exc:
+            raise BackupError("cannot stat BOX_CONF (%s): %s" % (box_conf, exc))
         if stat.S_ISREG(st.st_mode):
             if st.st_mode & 0o7000:
                 raise BackupError("BOX_CONF has special permission bits set: %s" % box_conf)
             dirs["config"] = 0o700
-            sources["config/box.conf"] = os.path.abspath(box_conf)
+            sources["config/box.conf"] = os.path.realpath(box_conf)
             archived_box_conf = os.path.abspath(box_conf)
 
     return dirs, sources, backing_chain, archived_box_conf
@@ -817,7 +868,11 @@ def _write_sparse_member(src_stream, dst_path, expected_size, mode, mtime):
     h = hashlib.sha256()
     total = 0
     trailing_zero = False
-    fd = os.open(dst_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        fd = os.open(dst_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        raise _fs_error("creating extracted file", dst_path, exc, cls=_RestoreFsError)
+    closed = False
     try:
         while True:
             _check_interrupted()
@@ -828,22 +883,37 @@ def _write_sparse_member(src_stream, dst_path, expected_size, mode, mtime):
             n = len(chunk)
             total += n
             is_zero = (chunk == ZERO_CHUNK) if n == CHUNK_SIZE else (chunk == b"\x00" * n)
-            if is_zero:
-                os.lseek(fd, n, os.SEEK_CUR)
-                trailing_zero = True
-            else:
-                view = memoryview(chunk)
-                written = 0
-                while written < n:
-                    written += os.write(fd, view[written:])
-                trailing_zero = False
+            try:
+                if is_zero:
+                    os.lseek(fd, n, os.SEEK_CUR)
+                    trailing_zero = True
+                else:
+                    view = memoryview(chunk)
+                    written = 0
+                    while written < n:
+                        written += os.write(fd, view[written:])
+                    trailing_zero = False
+            except OSError as exc:
+                raise _fs_error("writing extracted file", dst_path, exc, cls=_RestoreFsError)
         if trailing_zero or total == 0:
-            os.ftruncate(fd, total)
+            try:
+                os.ftruncate(fd, total)
+            except OSError as exc:
+                raise _fs_error("sizing extracted file", dst_path, exc, cls=_RestoreFsError)
         if total != expected_size:
             raise BackupError("truncated entry %s (got %d, expected %d)" % (dst_path, total, expected_size))
-        os.fchmod(fd, mode)
+        try:
+            os.fchmod(fd, mode)
+            os.close(fd)
+            closed = True
+        except OSError as exc:
+            raise _fs_error("finalizing extracted file", dst_path, exc, cls=_RestoreFsError)
     finally:
-        os.close(fd)
+        if not closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     try:
         os.utime(dst_path, (mtime, mtime))
     except OSError:
@@ -1006,7 +1076,6 @@ def restore_backup(state_dir, box_conf, in_file, identities, skip_config, vm_nam
     age_cmd.append(in_abs)
 
     state_abs = os.path.abspath(state_dir)
-    state_parent = os.path.dirname(state_abs) or "."
 
     with StateLock(state_abs, mode="restore") as lock:
         _check_vm_not_running(state_abs, vm_name)
@@ -1019,11 +1088,14 @@ def restore_backup(state_dir, box_conf, in_file, identities, skip_config, vm_nam
         try:
             with _acquiring():
                 try:
-                    stage = tempfile.mkdtemp(prefix=".imessage-box-restore.", dir=state_parent)
+                    stage = tempfile.mkdtemp(prefix=RESTORE_STAGE_PREFIX, dir=state_abs)
                 except OSError as exc:
-                    raise BackupError("cannot create staging directory in %s: %s" % (state_parent, exc))
+                    raise _fs_error("creating staging directory", state_abs, exc)
             # Prepare top-level stage dirs before extracting so btrfs nodatacow applies to vm/
-            os.mkdir(os.path.join(stage, "vm"), 0o700)
+            try:
+                os.mkdir(os.path.join(stage, "vm"), 0o700)
+            except OSError as exc:
+                raise _fs_error("preparing staging directory", os.path.join(stage, "vm"), exc)
             _maybe_btrfs_nodatacow(os.path.join(stage, "vm"))
 
             with _acquiring():
@@ -1060,7 +1132,10 @@ def restore_backup(state_dir, box_conf, in_file, identities, skip_config, vm_nam
                             dir_modes[clean] = mode
                             dp = os.path.join(stage, clean)
                             if not os.path.isdir(dp):
-                                os.mkdir(dp, 0o700)
+                                try:
+                                    os.mkdir(dp, 0o700)
+                                except OSError as exc:
+                                    raise _fs_error("creating directory " + clean, dp, exc, cls=_RestoreFsError)
                             continue
                         stream = tf.extractfile(member)
                         if stream is None:
@@ -1075,7 +1150,10 @@ def restore_backup(state_dir, box_conf, in_file, identities, skip_config, vm_nam
                                 top = clean.split("/", 1)[0]
                                 top_dir = os.path.join(stage, top)
                                 if not os.path.isdir(top_dir):
-                                    os.mkdir(top_dir, 0o700)
+                                    try:
+                                        os.mkdir(top_dir, 0o700)
+                                    except OSError as exc:
+                                        raise _fs_error("creating directory " + top, top_dir, exc, cls=_RestoreFsError)
                                 dst_path = os.path.join(stage, clean)
                                 size, digest = _write_sparse_member(stream, dst_path, member.size, mode, member.mtime)
                                 extracted_files[clean] = {"size": size, "mode": mode, "sha256": digest}
@@ -1109,6 +1187,8 @@ def restore_backup(state_dir, box_conf, in_file, identities, skip_config, vm_nam
                 if isinstance(exc, _Interrupted):
                     raise
                 _check_interrupted()
+                if isinstance(exc, _RestoreFsError):
+                    raise
                 age_err = b"".join(age_err_chunks).decode("utf-8", errors="replace").strip()
                 if age_proc.returncode not in (0, -15) and age_err:
                     raise BackupError("age decryption failed: %s" % age_err)
@@ -1166,7 +1246,8 @@ def restore_backup(state_dir, box_conf, in_file, identities, skip_config, vm_nam
 
             _validate_and_rebase_disks(stage, manifest, extracted_files)
 
-            restore_conf = ("config/box.conf" in extracted_files) and (not skip_config)
+            has_conf = "config/box.conf" in extracted_files
+            restore_conf = has_conf and (not skip_config)
             box_conf_abs = os.path.abspath(box_conf) if box_conf else None
             if restore_conf:
                 if not box_conf_abs:
@@ -1181,16 +1262,19 @@ def restore_backup(state_dir, box_conf, in_file, identities, skip_config, vm_nam
                     raise BackupError("parent directory for BOX_CONF does not exist: %s" % conf_parent)
 
             # Prepare empty runtime directories in staging before commit
-            for d in ("progress", "logs", "shots", "serve"):
-                dp = os.path.join(stage, d)
-                if not os.path.isdir(dp):
-                    os.mkdir(dp, 0o700)
+            try:
+                for d in ("progress", "logs", "shots", "serve"):
+                    dp = os.path.join(stage, d)
+                    if not os.path.isdir(dp):
+                        os.mkdir(dp, 0o700)
 
-            # Set directory permissions (keep secrets/serve private 0700)
-            os.chmod(os.path.join(stage, "vm"), dir_modes.get("vm", 0o700) | 0o700)
-            os.chmod(os.path.join(stage, "secrets"), 0o700)
-            os.chmod(os.path.join(stage, "serve"), 0o700)
-            os.chmod(os.path.join(stage, "progress"), dir_modes.get("progress", 0o700) | 0o700)
+                # Set directory permissions (keep secrets/serve private 0700)
+                os.chmod(os.path.join(stage, "vm"), dir_modes.get("vm", 0o700) | 0o700)
+                os.chmod(os.path.join(stage, "secrets"), 0o700)
+                os.chmod(os.path.join(stage, "serve"), 0o700)
+                os.chmod(os.path.join(stage, "progress"), dir_modes.get("progress", 0o700) | 0o700)
+            except OSError as exc:
+                raise _fs_error("preparing staged directories", stage, exc)
 
             # Transactional commit: stage box.conf in target parent, place without overwrite, rename state subdirs
             _check_interrupted()
@@ -1201,22 +1285,29 @@ def restore_backup(state_dir, box_conf, in_file, identities, skip_config, vm_nam
                 try:
                     with _acquiring():
                         fd, tmp_conf = tempfile.mkstemp(prefix=".box.conf.", suffix=".tmp", dir=conf_parent)
+                    with os.fdopen(fd, "wb") as df, open(staged_conf, "rb") as sf:
+                        shutil.copyfileobj(sf, df)
+                    os.chmod(tmp_conf, conf_mode)
+                    with _acquiring():
+                        _atomic_place_no_overwrite(tmp_conf, box_conf_abs)
+                        tmp_conf = None
+                        committed_conf = True
                 except OSError as exc:
-                    raise BackupError("cannot write config in %s: %s" % (conf_parent, exc))
-                with os.fdopen(fd, "wb") as df, open(staged_conf, "rb") as sf:
-                    shutil.copyfileobj(sf, df)
-                os.chmod(tmp_conf, conf_mode)
-                with _acquiring():
-                    _atomic_place_no_overwrite(tmp_conf, box_conf_abs)
-                    tmp_conf = None
-                    committed_conf = True
+                    raise _fs_error("writing config", box_conf_abs, exc)
 
             for sub in ("vm", "secrets", "progress", "logs", "shots", "serve"):
-                with _acquiring():
-                    os.rename(os.path.join(stage, sub), os.path.join(state_abs, sub))
-                    committed_dirs.append(sub)
+                dst_sub = os.path.join(state_abs, sub)
+                try:
+                    with _acquiring():
+                        os.rename(os.path.join(stage, sub), dst_sub)
+                        committed_dirs.append(sub)
+                except OSError as exc:
+                    raise _fs_error("committing %s" % sub, dst_sub, exc)
 
-            os.chmod(state_abs, 0o700)
+            try:
+                os.chmod(state_abs, 0o700)
+            except OSError as exc:
+                raise _fs_error("setting permissions on state directory", state_abs, exc)
             lock.mark_committed()
         except BaseException:
             # Roll back any partial commit
@@ -1256,6 +1347,12 @@ def restore_backup(state_dir, box_conf, in_file, identities, skip_config, vm_nam
         _check_restored_box_conf_hints(box_conf_abs, state_abs)
         _print_stdout("restored state to %s and config to %s (%d files)" % (state_abs, box_conf_abs, len(extracted_files)))
     else:
+        if not has_conf and not skip_config:
+            print(
+                "WARN: archive does not contain box.conf; %s was not written"
+                % (box_conf_abs or "box.conf"),
+                file=sys.stderr,
+            )
         _print_stdout("restored state to %s (%d files)" % (state_abs, len(extracted_files)))
 
 
@@ -1316,6 +1413,12 @@ def main(argv):
             print("ERROR: interrupted (signal %d)" % _interrupted_sig, file=sys.stderr)
             return 128 + _interrupted_sig
         print("ERROR: %s" % exc, file=sys.stderr)
+        return 1
+    except OSError as exc:
+        if _interrupted_sig is not None:
+            print("ERROR: interrupted (signal %d)" % _interrupted_sig, file=sys.stderr)
+            return 128 + _interrupted_sig
+        print("ERROR: %s" % _fs_error("running backup operation", exc.filename or "filesystem", exc), file=sys.stderr)
         return 1
     except _Interrupted as exc:
         print("ERROR: interrupted (signal %d)" % exc.signum, file=sys.stderr)
