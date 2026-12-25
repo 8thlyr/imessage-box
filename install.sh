@@ -741,8 +741,8 @@ phase_macos() {
   write_serve 0
   start_server
   local from; from="$(cat "$PROGRESS/stage1-from" 2>/dev/null || echo 0)"
-  if is_done stage1-started && ! vm_running && ! wait_event installing 0 "$from"; then
-    warn "the last install stopped before startosinstall ran; starting over"
+  if is_done stage1-started && ! wait_event prepared 0 "$from"; then
+    warn "the last install stopped before staging finished; starting over"
     unmark stage1-started
   fi
   if ! is_done stage1-started; then
@@ -764,7 +764,13 @@ phase_macos() {
   log "startosinstall is running; the VM reboots a few times. $(vnc_hint)"
   # Done = Setup Assistant's colourful screen (the installer screens are black).
   # Setup Assistant animates (so no stillness check) and blanks itself when idle (so --wake).
-  if ! boxctl wait-screen "$QMP_TOOL" --min 70 --max 255 --min-sat 30 --stable 20 --changing --wake 60 --timeout $((INSTALL_TIMEOUT_MIN * 60)); then
+  local screen_rc=0
+  boxctl wait-screen "$QMP_TOOL" --min 70 --max 255 --min-sat 30 --stable 20 --changing --wake 60 --timeout $((INSTALL_TIMEOUT_MIN * 60)) \
+    --events "$EVENTS" --from-line "$from" --fail-event stage1-error || screen_rc=$?
+  if (( screen_rc == 2 )); then
+    die "macOS install failed; see $EVENTS. $(vnc_hint)"
+  fi
+  if (( screen_rc != 0 )); then
     shot install-timeout
     die "macOS install did not finish in $INSTALL_TIMEOUT_MIN min. Screenshot: $SHOTS/install-timeout.png; guest log: $EVENTS. Re-run ./install.sh to keep waiting. $(vnc_hint)"
   fi
