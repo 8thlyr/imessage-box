@@ -292,7 +292,7 @@ for it to finish before starting maintenance.
 
 | Command | What it does |
 |---|---|
-| `./install.sh [--lean] [--bind tailscale\|lan\|IP]` | Install or resume. CLI flags persist to `box.conf`. `--check` and `--dry-run` change nothing. |
+| `./install.sh [--lean] [--bind tailscale\|lan\|IP] [--private-api\|--no-private-api]` | Install or resume. CLI flags persist to `box.conf`; Private API flags also update a running guest. `--check` and `--dry-run` change nothing. |
 | `./status.sh [--fast] [--json]` | VM, CPU, memory, disk, service, VNC and messaging health. `--fast` shows average CPU since startup instead of taking a half-second live sample. |
 | `./doctor.sh` | Diagnose install, VM, guest disk and LaunchAgents, network, sign-in and Private API issues. |
 | `./web.sh [--port PORT]` | Open a local management console. |
@@ -383,7 +383,7 @@ runs, and QEMU daemonizes so the install survives SSH disconnects. Logs live in
 <summary><strong>Configuration, SIP and permissions (Private API)</strong></summary>
 
 `./install.sh` works with no config file, or saves CLI flags (`--lean`, `--bind`,
-`--no-private-api`) straight to `box.conf` (gitignored). To customize manually, copy
+`--private-api`, `--no-private-api`) straight to `box.conf` (gitignored). To customize manually, copy
 `box.conf.example` to `box.conf` and run `./vm.sh apply-config`.
 
 Key variables:
@@ -406,8 +406,9 @@ Key variables:
   - `SIP=on` keeps System Integrity Protection enabled; after install open VNC (`./vm.sh vnc on`)
     to grant Full Disk Access and Accessibility in System Settings, and click OK on the first
     Messages automation prompt. Private API stays off when `SIP=on`.
-  - Pass `--no-private-api` (or set `PRIVATE_API=0`) to keep `SIP=off` for zero-click permissions
-    without Private API injection. Toggle anytime later with `./vm.sh private-api on|off`.
+  - Pass `--private-api` or `--no-private-api` to `./install.sh` to set this (including on an
+    existing box), or use `./vm.sh private-api on|off` anytime. `--no-private-api` keeps `SIP=off`
+    for zero-click permissions without Private API injection.
 
 </details>
 
