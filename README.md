@@ -274,7 +274,9 @@ two commands. Check `./status.sh` and verify sign-in before retiring the origina
 Back up first. With a running VM and a clean `master` checkout, run `./update.sh --check`
 to fetch the upstream revision and compare versions. `./update.sh` fast-forwards the host
 scripts and installs the pinned, checksum-verified BlueBubbles release if needed. It checks
-the server API and attempts rollback on failure. `./update.sh --rollback` undoes the last
+the server API (and Private API helper when it was connected), refreshes macOS privacy
+permissions automatically on code-signature changes when `SIP=off`, and rolls back on
+failure. `./update.sh --rollback` undoes the last
 recorded update, including BlueBubbles configuration if the app changed. It does not upgrade
 macOS. Restart a running web console to load new code. Stopping the console during a VM
 restart doesn't cancel the restart. Wait for it to finish before starting maintenance.
