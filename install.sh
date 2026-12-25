@@ -8,8 +8,9 @@
 #   ./install.sh --no-private-api   leave BlueBubbles Private API off (default: on when SIP=off)
 #   ./install.sh --check            host checks only, changes nothing
 #   ./install.sh --dry-run          print what would run, change nothing
-#   ./install.sh --smoke-test       build everything, boot macOS Recovery and prove the automation
-#                                   reaches its Terminal; erases and installs nothing (a few minutes)
+#   ./install.sh --smoke-test       install host packages, tune KVM, download macOS Recovery/OpenCore
+#                                   and generate secrets, then boot Recovery on a temporary disk to
+#                                   prove the Terminal automation; refuses to erase existing VM disks
 #   ./install.sh --no-service       do not install the systemd unit; start the VM directly
 #
 # Optional settings: copy box.conf.example to box.conf. Log: state/logs/install-*.log
@@ -32,13 +33,26 @@ while (( $# )); do
       [[ -n "$BIND_SPEC" ]] || die "--bind requires a value (tailscale, lan, loopback, or an IP)" ;;
     --private-api) PAPI_FLAG=1 ;;
     --no-private-api) PAPI_FLAG=0 ;;
-    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,${/^#/!q;p;}' "$0"; exit 0 ;;
     *) die "unknown option: $1 (see --help)" ;;
   esac
   shift
 done
 
 refuse_root "./install.sh"
+
+smoke_guard() {
+  if [[ -e "$VMD/disk.qcow2" || -L "$VMD/disk.qcow2" || -e "$VMD/base.qcow2" || -L "$VMD/base.qcow2" ]]; then
+    die "--smoke-test refuses to erase an existing VM disk in $VMD (disk.qcow2 or base.qcow2); move it aside first"
+  fi
+  if is_done macos-installed; then
+    die "macOS is already installed here; the smoke test would wipe it"
+  fi
+}
+
+if [[ "$MODE" == smoke ]]; then
+  smoke_guard
+fi
 
 CONF_UPDATES=()
 if [[ "$LEAN_FLAG" == 1 ]]; then
@@ -132,7 +146,7 @@ preflight() {
   local fail=0 virt virt_container="" virt_hint="" cpu flags avail_mb free_gb pm check_dir
   local sysroot=""
   if [[ "$MODE" == check ]]; then sysroot="${IMESSAGE_BOX_SYSROOT:-}"; fi
-  local missing=() pkgs=() c p devs need_sudo=0
+  local missing=() pkgs=() c p devs need_sudo=0 kvm_missing=0 kvm_no_rw=0 kvm_mod=kvm_intel
   [[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]] || die "needs Linux on x86_64 (found $(uname -s) $(uname -m))"
   if [[ -f "$BOX_CONF" ]]; then
     log "config: $BOX_CONF (BIND_ADDR=$BIND_ADDR, RAM_MB=$RAM_MB, CPUS=$CPUS, VNC_MODE=$VNC_MODE, PRIVATE_API=$PRIVATE_API)"
@@ -194,13 +208,11 @@ preflight() {
     virt_hint="host is a $virt VM, so nested virtualization may be off"
   fi
   if [[ ! -e "${sysroot}/dev/kvm" ]]; then
-    local kvm_mod=kvm_intel
     grep -qw vmx <<<"$flags" || kvm_mod=kvm_amd
     if [[ "$MODE" == check ]]; then
       warn "/dev/kvm is missing; load it with 'sudo modprobe $kvm_mod'${virt_hint:+ ($virt_hint)}"; fail=1
     else
-      run $SUDO modprobe "$kvm_mod" || true
-      [[ -e "${sysroot}/dev/kvm" || "$DRY_RUN" == 1 ]] || die "/dev/kvm is missing (kvm module not loaded${virt_hint:+; $virt_hint})"
+      kvm_missing=1; need_sudo=1
     fi
   fi
   if [[ -e "${sysroot}/dev/kvm" && ! ( -r "${sysroot}/dev/kvm" && -w "${sysroot}/dev/kvm" ) ]]; then
@@ -208,9 +220,7 @@ preflight() {
     if [[ "$MODE" == check ]]; then
       warn "no read/write access to /dev/kvm; fix with 'sudo usermod -aG kvm $(id -un)' (then re-login) or 'sudo setfacl -m u:$(id -un):rw /dev/kvm'"; fail=1
     else
-      run $SUDO usermod -aG kvm "$(id -un)"
-      if have setfacl; then run $SUDO setfacl -m "u:$(id -un):rw" /dev/kvm; fi
-      [[ -w /dev/kvm || "$DRY_RUN" == 1 ]] || die "added you to the kvm group; log out and back in, then re-run"
+      kvm_no_rw=1
     fi
   fi
   for c in qemu-system-x86_64 qemu-img mcopy python3 curl git ssh ssh-keygen ss; do
@@ -332,6 +342,16 @@ preflight() {
   if (( fail )); then
     [[ "$MODE" == check ]] && die "host checks found problems (above)"
     [[ "${FORCE:-0}" == 1 ]] || die "fix the problems above, or re-run with FORCE=1 to ignore them"
+  fi
+  if (( kvm_missing )); then
+    run $SUDO modprobe "$kvm_mod" || true
+    [[ -e "${sysroot}/dev/kvm" || "$DRY_RUN" == 1 ]] || die "/dev/kvm is missing (kvm module not loaded${virt_hint:+; $virt_hint})"
+    if [[ -e "${sysroot}/dev/kvm" && ! ( -r "${sysroot}/dev/kvm" && -w "${sysroot}/dev/kvm" ) ]]; then kvm_no_rw=1; fi
+  fi
+  if (( kvm_no_rw )); then
+    run $SUDO usermod -aG kvm "$(id -un)"
+    if have setfacl; then run $SUDO setfacl -m "u:$(id -un):rw" /dev/kvm; fi
+    [[ -w /dev/kvm || "$DRY_RUN" == 1 ]] || die "added you to the kvm group; log out and back in, then re-run"
   fi
   ok "host looks fine: KVM, AVX2, ${avail_mb} MB RAM free, ${free_gb} GB disk free (peak ~${peak_gb} GB, ${final_gb} final)"
 }
@@ -486,8 +506,9 @@ convert_installer() {
     case "$(detect_pm)" in
       apt) $SUDO apt-get install -y dmg2img ;;
       dnf) $SUDO dnf install -y dmg2img ;;
-      *) # not packaged (Arch: AUR only): build it
-        if ! have gcc || ! have make; then die "need gcc and make to build dmg2img (Arch: sudo pacman -S --needed base-devel)"; fi
+      zypper) $SUDO zypper --non-interactive install dmg2img ;;
+      *) # build from source
+        if ! have gcc || ! have make; then die "dmg2img is not available; install dmg2img from your distro, or install gcc and make to build it"; fi
         rm -rf "$CACHE_DIR/dmg2img"
         git clone -q --depth 1 https://github.com/Lekensteyn/dmg2img.git "$CACHE_DIR/dmg2img"
         make -C "$CACHE_DIR/dmg2img" dmg2img >"$LOGS/dmg2img-build.log" 2>&1 || die "dmg2img build failed; see $LOGS/dmg2img-build.log" ;;
@@ -604,13 +625,21 @@ stop_server() {
     rm -f "$LOGS/provision-server.ready"
   fi
 }
+SMOKE_DISK_CREATED=0
 cleanup() {
   stop_server
+  if [[ "$SMOKE_DISK_CREATED" == 1 ]]; then
+    vm_kill 20 || true
+    rm -f "$VMD/disk.qcow2"
+    SMOKE_DISK_CREATED=0
+  fi
   if [[ "$MODE" != check && "$DRY_RUN" != 1 ]]; then
     rm -f "$VMD"/oc.*.raw "$VMD/base.qcow2.tmp" "$VMD/disk.qcow2.new" 2>/dev/null || true
   fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 vm_start() { echo "$1" > "$VMD/boot-mode"; INSTALLING="${2:-1}" BOOT_MODE="$1" "$BOX_DIR/vm.sh" start; }
 vm_kill() { # stop without guest cooperation (installer phases have no ssh)
@@ -820,11 +849,12 @@ phase_service() {
 
 smoke_test() {
   step "Smoke test: boot macOS Recovery and run stage1 in dry-run mode"
+  smoke_guard
   [[ "$DRY_RUN" == 1 ]] && { log "[dry-run] would boot Recovery and run stage1.sh with STAGE1_DRYRUN=1"; return 0; }
-  is_done macos-installed && die "macOS is already installed here; the smoke test would wipe it"
   write_serve 1
   start_server
   vm_kill 5
+  SMOKE_DISK_CREATED=1
   new_disk
   vm_start install
   local from; from="$(event_lines)"
@@ -834,6 +864,7 @@ smoke_test() {
   shot smoke-done
   vm_kill 20
   rm -f "$VMD/disk.qcow2"
+  SMOKE_DISK_CREATED=0
   unmark stage1-started
   ok "smoke test passed: KVM boots macOS Recovery, the Terminal automation works, the VM disk and installer are visible"
 }

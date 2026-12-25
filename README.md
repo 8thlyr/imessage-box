@@ -57,7 +57,10 @@ git clone https://github.com/8thlyr/imessage-box.git && cd imessage-box
 - Not on Tailscale? Pass `--bind lan` (auto-detects your LAN IPv4), `--bind loopback`, or
   `--bind <ip>`.
 - Want to verify your host boots macOS Recovery before committing 40 minutes? Run
-  `./install.sh --smoke-test` (~2 minutes; erases and installs nothing).
+  `./install.sh --smoke-test` (~2 minutes after downloads; installs host packages, tunes KVM,
+  downloads the macOS Recovery image and builds VM images and secrets, then boots Recovery on a
+  temporary disk). It refuses to run if `state/vm/disk.qcow2` or `state/vm/base.qcow2` already
+  exists.
 
 `install.sh` downloads macOS straight from Apple, installs it unattended, skips Setup Assistant,
 strips out non-iMessage macOS bloat, installs and configures BlueBubbles with Private API active,
