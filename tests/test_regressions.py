@@ -80,6 +80,8 @@ ss() {
 }
 if port_free 100.64.0.1 1234 || port_free 0.0.0.0 1234; then exit 1; fi
 port_free 100.64.0.2 1234
+port_free 100.64.0.1 1234 100.64.0.1
+if port_free 192.0.2.42 1234 100.64.0.1; then exit 1; fi
 """
         subprocess.run(["bash", "-c", script], cwd=REPO, check=True,
                        env={**os.environ, "BOX_CONF": os.devnull})
@@ -88,7 +90,11 @@ port_free 100.64.0.2 1234
         with tempfile.TemporaryDirectory() as d:
             conf = os.path.join(d, "box 100%.conf")
             with open(conf, "w") as f:
-                f.write("RAM_MB=3072\nMEM_HIGH_MB=3584\nMEM_MAX_MB=4096\nCPU_QUOTA=150%\n")
+                f.write(
+                    "BIND_ADDR=100.64.0.10\n"
+                    "RAM_MB=3072\nMEM_HIGH_MB=3584\nMEM_MAX_MB=4096\n"
+                    "MEM_SWAP_MAX_MB=0\nCPU_QUOTA=150%\nIO_WEIGHT=50\n"
+                )
             res = subprocess.run(
                 [os.path.join(REPO, "vm.sh"), "apply-config", "--dry-run"],
                 env={**os.environ, "BOX_CONF": conf},
@@ -96,10 +102,55 @@ port_free 100.64.0.2 1234
                 text=True,
             )
             self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("BIND_ADDR=100.64.0.10", res.stdout)
+            self.assertIn("RAM_MB=3072", res.stdout)
             self.assertIn("MemoryHigh=3584M", res.stdout)
             self.assertIn("MemoryMax=4096M", res.stdout)
+            self.assertIn("MemorySwapMax=0M", res.stdout)
             self.assertIn("CPUQuota=150%", res.stdout)
             self.assertIn(f'Environment="BOX_CONF={conf.replace("%", "%%")}"', res.stdout)
+
+            # Empty optional cgroup caps omit those directives.
+            empty_conf = os.path.join(d, "empty-limits.conf")
+            with open(empty_conf, "w") as f:
+                f.write(
+                    "MEM_HIGH_MB=\nMEM_MAX_MB=\nMEM_SWAP_MAX_MB=\n"
+                    "CPU_QUOTA=\nIO_WEIGHT=\nOOM_SCORE_ADJUST=\n"
+                )
+            res_empty = subprocess.run(
+                [os.path.join(REPO, "vm.sh"), "apply-config", "--dry-run"],
+                env={**os.environ, "BOX_CONF": empty_conf},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_empty.returncode, 0, res_empty.stderr)
+            for omitted in ("MemoryHigh=", "MemoryMax=", "MemorySwapMax=", "CPUQuota=", "IOWeight=", "OOMScoreAdjust="):
+                self.assertNotIn(omitted, res_empty.stdout)
+
+            # Invalid unit/cgroup limits and unit names must be rejected before rendering or installing.
+            for bad_kv in (
+                "VM_NAME='bad name'",
+                "VM_NAME='bad@name'",
+                "VM_NAME='-bad'",
+                "NICE=999",
+                "OOM_SCORE_ADJUST=9999",
+                "MEM_HIGH_MB=notanumber",
+                "MEM_MAX_MB=notanumber",
+                "MEM_SWAP_MAX_MB=notanumber",
+                "CPU_QUOTA=notaquota",
+                "IO_WEIGHT=99999",
+            ):
+                bad_conf = os.path.join(d, "bad.conf")
+                with open(bad_conf, "w") as f:
+                    f.write(bad_kv + "\n")
+                res_bad = subprocess.run(
+                    [os.path.join(REPO, "vm.sh"), "apply-config", "--dry-run"],
+                    env={**os.environ, "BOX_CONF": bad_conf},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(res_bad.returncode, 0, f"{bad_kv} unexpectedly passed")
+                self.assertIn(bad_kv.split("=", 1)[0], res_bad.stderr)
 
     def test_firstboot_done_reports_signal_and_bb_down_does_not_touch_done(self):
         """firstboot.sh must report firstboot-done if .done exists, and never touch .done when bb=down."""
