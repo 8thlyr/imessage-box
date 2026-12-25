@@ -194,8 +194,8 @@ Full test logs and run-by-run timings live in [REPORT.md](REPORT.md).
 | **KVM** | `/dev/kvm`. Cloud VMs need nested virtualization (GCP `--enable-nested-virtualization`, Azure Dv3/Ev3+, Proxmox `cpu: host`, or bare metal). |
 | **RAM** | **3.5 GB free** for `--lean` (fits comfortably on a 6-8 GB box) or **4.5 GB free** for the 4 GB default. |
 | **Disk** | **~32 GB free** during install (plus ~2 GB download cache); settles to **~11 GB** base + thin overlay (`DISK_BUS=sata` legacy fallback uses ~45 GB peak / ~21 GB final). |
-| **Distro** | Arch and Debian/Ubuntu (both tested end to end), Fedora (openSUSE best effort). RHEL/CentOS `qemu-kvm` strips `isa-applesmc` and will not work. |
-| **Network** | Outbound HTTPS to Apple (macOS download, iMessage) and GitHub (OSX-KVM, OpenCore, BlueBubbles). |
+| **Distro** | Arch and Ubuntu (both tested end to end), Debian and Fedora (openSUSE best effort). RHEL/CentOS `qemu-kvm` strips `isa-applesmc` and will not work. |
+| **Network** | Outbound HTTPS to Apple (macOS install, iMessage) and GitHub (OSX-KVM, OpenCore, BlueBubbles), plus plain HTTP on port 80 to `osrecovery.apple.com` (macOS recovery download via OSX-KVM's `fetch-macOS-v2.py`). |
 
 ## Manage your box
 
@@ -340,10 +340,11 @@ runs, and QEMU daemonizes so the install survives SSH disconnects. Logs live in
 2. **Packages:** installs missing `qemu`, `mtools`, `python3`, `curl`, `git`, `openssh`,
    `iproute2`; sets `kvm ignore_msrs=1 report_ignored_msrs=0` in
    `/etc/modprobe.d/imessage-box-kvm.conf`.
-3. **Parallel downloads** (cached in `~/.cache/imessage-box`, SHA-256 verified): pinned OSX-KVM,
-   OpenCore 1.0.8 (`macserial`), BlueBubbles 1.9.12, and macOS Ventura recovery from Apple
-   (chunklist-verified). Recovery starts downloading as soon as OSX-KVM is ready. If a mirror
-   rejects a partial OpenCore or BlueBubbles download, the installer retries the full archive.
+3. **Parallel downloads** (cached in `~/.cache/imessage-box`): pinned OSX-KVM (fixed git commit),
+   OpenCore 1.0.8 (`macserial`, SHA-256 verified), BlueBubbles 1.9.12 (SHA-256 verified), and
+   macOS Ventura recovery from Apple (chunklist-verified). Recovery starts downloading as soon as
+   OSX-KVM is ready. If a mirror rejects a partial OpenCore or BlueBubbles download, the installer
+   retries the full archive.
 4. **Identity & secrets:** generates a unique `iMacPro1,1` serial, MLB, UUID and NIC MAC via
    `macserial`, plus random passwords and an ed25519 SSH key in `state/secrets/` (mode `0600`).
 5. **OpenCore:** builds three boot images differing only in `ScanPolicy` (`install`, `recovery`,
@@ -449,7 +450,8 @@ installation or an Apple account. Tests that require unavailable host tools repo
   it in a VM on other hardware breaks those terms; you are responsible for whether you do. This
   repository contains no Apple software: recovery and macOS download from Apple at install time,
   and the Apple SMC key QEMU needs is read from the OSX-KVM checkout, not shipped here.
-- **OSX-KVM** (<https://github.com/kholia/OSX-KVM>) is downloaded at install time, not vendored.
+- **OSX-KVM** (<https://github.com/kholia/OSX-KVM>) is downloaded at install time, not vendored,
+  and is pinned by git commit rather than SHA-256 verified.
 - **OpenCore** (BSD-3-Clause) and **BlueBubbles** (Apache-2.0) are downloaded from their GitHub
   releases with SHA-256 verification.
 - iMessage is Apple's service; using an unofficial client can get an Apple ID restricted.
