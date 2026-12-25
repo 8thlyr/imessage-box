@@ -35,7 +35,8 @@ MAX_PNG_BYTES = 20 * 1024 * 1024
 CONFIG_READ_TIMEOUT_S = 5
 STATUS_TIMEOUT_S = 15
 SHOT_TIMEOUT_S = 15
-RESTART_TIMEOUT_S = 180
+# Exceeds systemd TimeoutStopSec (200) + TimeoutStartSec (300) and manual stop+start.
+RESTART_TIMEOUT_S = 540
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
@@ -87,6 +88,10 @@ QUERY_SECRET_RE = re.compile(r"(?i)([?&](?:password|passwd|token|secret|key|auth
 URL_CRED_RE = re.compile(r"(?i)(https?://)[^/@\s]+@")
 PRIVKEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*")
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+RESTART_ERROR_RE = re.compile(r"^(?:\d{2}:\d{2}:\d{2}\s+)?ERROR:\s*(.+)$")
+SUDO_AUTH_RE = re.compile(
+    r"(?i)(?:\[sudo\]|\bsudoers\b|terminal is required|password is required|no tty present|not allowed to execute|sudo:[^\n]*(?:password|terminal|tty|askpass|auth))"
+)
 
 
 class LockBusyError(Exception):
@@ -343,6 +348,28 @@ def read_sanitized_logs(events_path, secrets_dir, auth_token):
     lines = lines[-MAX_LOG_LINES:]
     secret_values = load_known_secrets(secrets_dir, auth_token)
     return [sanitize_log_line(ln, secret_values) for ln in lines]
+
+
+def format_restart_error(stderr, secrets_dir, auth_token):
+    if not stderr:
+        return "VM restart failed"
+    secret_values = load_known_secrets(secrets_dir, auth_token)
+    lines = []
+    for raw in stderr.splitlines():
+        clean = sanitize_log_line(raw, secret_values).strip()
+        if clean:
+            lines.append(clean)
+    if not lines:
+        return "VM restart failed"
+    for line in reversed(lines):
+        m = RESTART_ERROR_RE.match(line)
+        if m:
+            detail = m.group(1).strip()
+            if detail:
+                return detail
+    if len(lines) >= 2 and lines[-1].startswith('See "'):
+        return ("%s %s" % (lines[-2], lines[-1]))[:MAX_LOG_LINE_LEN]
+    return lines[-1]
 
 
 def _run_process_group(cmd, env, timeout, text=True, pass_fds=()):
@@ -785,13 +812,15 @@ class WebHandler(http.server.BaseHTTPRequestHandler):
             return self._send_json_error(500, "failed to invoke VM restart")
 
         if rc != 0:
-            err_l = (stderr or "").lower()
-            if "sudo" in err_l or "terminal" in err_l or "password" in err_l:
+            if SUDO_AUTH_RE.search(ANSI_RE.sub("", stderr or "")):
                 return self._send_json_error(
                     503,
                     "non-interactive restart needs passwordless sudo; run ./vm.sh restart in a terminal",
                 )
-            return self._send_json_error(500, "VM restart failed")
+            return self._send_json_error(
+                500,
+                format_restart_error(stderr, self.server.secrets_dir, self.server.auth_token),
+            )
 
         self._send_json(200, {"message": "VM restarted."})
 

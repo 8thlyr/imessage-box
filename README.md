@@ -219,6 +219,8 @@ Saving configuration changes `box.conf`. Run `./vm.sh apply-config` on the host 
 the updated settings (syncing the systemd unit when installed, restarting a running VM, and
 updating BlueBubbles' advertised URL). If the console can't request a service restart without
 a password, configure polkit/sudoers (`./recover.sh privilege`) or restart from the terminal.
+A restart waits for a slow guest shutdown and startup to finish, and reports the underlying
+reason if it fails (such as a port already in use or another startup or backup running).
 
 ### Automatic recovery
 

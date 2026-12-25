@@ -127,7 +127,7 @@ lock_maintenance() {
   lock_disks
 }
 
-cmd_start() {
+_cmd_start() {
   require_no_args start "$@"
   local mode="${BOOT_MODE:-}" pid
   [[ -n "$mode" ]] || mode="$(cat "$VMD/boot-mode" 2>/dev/null || echo run)"
@@ -162,7 +162,7 @@ cmd_start() {
   fi
   local run_nice="$NICE"
   if [[ "$mode" != run || "${INSTALLING:-0}" == 1 ]]; then run_nice=0; fi
-  nice -n "$run_nice" qemu-system-x86_64 "${ARGS[@]}" 8>&- 9>&-
+  nice -n "$run_nice" qemu-system-x86_64 "${ARGS[@]}" 8>&- 9>&- || return
   if [[ "$mode" == run ]]; then
     rm -f "$VMD/manual-stopped"
     date -Is > "$VMD/manual-running" 2>/dev/null || true
@@ -170,8 +170,30 @@ cmd_start() {
   for _ in $(seq 1 50); do [[ -S "$QMP_SOCK" ]] && break; sleep 0.2; done
   # VNC refuses every client until a password is set.
   if vnc_at_start "$mode"; then
-    boxctl vnc-password "$QMP_SOCK" "$SECRETS/vnc-password"
+    boxctl vnc-password "$QMP_SOCK" "$SECRETS/vnc-password" || return
   fi
+}
+
+# Keep the failed start output in a known file and on stderr so callers can
+# surface it even when systemd swallowed it into the unit journal.
+cmd_start() {
+  local errfile rc=0 had_e=0
+  errfile="$(mktemp "${TMPDIR:-/tmp}/imbox-start.XXXXXX")" || die "could not create temporary file"
+  if [[ $- == *e* ]]; then had_e=1; fi
+  set +e
+  ( set -e; _cmd_start "$@" ) 2>"$errfile"
+  rc=$?
+  if (( had_e )); then set -e; fi
+  cat "$errfile" >&2 || true
+  if (( rc == 0 )); then
+    rm -f "$VM_START_ERR" 2>/dev/null || true
+  elif [[ -s "$errfile" ]]; then
+    (umask 077; tail -n 100 "$errfile" > "$VM_START_ERR") 2>/dev/null || true
+  else
+    rm -f "$VM_START_ERR" 2>/dev/null || true
+  fi
+  rm -f "$errfile" 2>/dev/null || true
+  return "$rc"
 }
 
 cmd_stop() {
@@ -219,13 +241,29 @@ cmd_stop() {
   return 0
 }
 
+# systemctl only reports a generic unit failure; recover the actual start error
+# from the file vm.sh start writes (or the unit journal when start never ran).
+_report_restart_error() {
+  local since="$1" out=""
+  if [[ -s "$VM_START_ERR" ]]; then
+    cat "$VM_START_ERR" >&2 || true
+    return 0
+  fi
+  have journalctl || return 0
+  out="$(journalctl -q --since "$since" -n 30 --no-pager -o cat -u "$VM_NAME.service" 2>/dev/null || true)"
+  if [[ -n "$out" ]]; then
+    printf '%s\n' "$out" >&2 || true
+  fi
+  return 0
+}
+
 _restart_systemd_unit() {
   local err_file err="" rc=0
   if [[ $EUID -eq 0 ]]; then
     systemctl restart "$VM_NAME.service" 9>&-
     return
   fi
-  err_file="$(mktemp)"
+  err_file="$(mktemp)" || return 1
   LC_ALL=C systemctl --no-ask-password restart "$VM_NAME.service" >/dev/null 2>"$err_file" 9>&- || rc=$?
   err="$(cat "$err_file" 2>/dev/null || true)"
   rm -f "$err_file"
@@ -249,7 +287,14 @@ cmd_restart() {
     systemctl is-active --quiet "$VM_NAME.service" 2>/dev/null \
       || systemctl is-enabled --quiet "$VM_NAME.service" 2>/dev/null
   }; then
-    _restart_systemd_unit
+    local since rc=0
+    since="$(date '+%Y-%m-%d %H:%M:%S')"
+    rm -f "$VM_START_ERR" 2>/dev/null || true
+    _restart_systemd_unit || rc=$?
+    if (( rc != 0 )); then
+      _report_restart_error "$since"
+      return "$rc"
+    fi
   else
     cmd_stop
     cmd_start

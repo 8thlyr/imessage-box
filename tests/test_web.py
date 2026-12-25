@@ -14,6 +14,7 @@ FIX_STATUS = (
 FIX_VM = (
     '#!/usr/bin/env bash\n[ "$1" = "restart" ] || exit 2\n'
     '[ "${VM_FAIL_SUDO:-0}" = "1" ] && { echo "sudo: a terminal is required" >&2; exit 1; }\n'
+    '[ -f "$STATE_DIR/vm_fail_stderr" ] && { cat "$STATE_DIR/vm_fail_stderr" >&2; exit 1; }\n'
     '[ -z "${SUDO_ASKPASS:-}" ] && [ -z "${DISPLAY:-}" ] || exit 3\n'
     'printf "restarted %s\\n" "$VM_NAME" > "$STATE_DIR/restart.marker"\n'
 )
@@ -125,11 +126,37 @@ class TestWebServer(unittest.TestCase):
         st, _, body = self._req("POST", "/api/restart", body="{}")
         self.assertEqual((st, "./vm.sh restart" in json.loads(body)["error"]), (503, True))
 
+    def test_restart_non_sudo_failure_diagnostics(self):
+        pathlib.Path(self.state, "secrets/bluebubbles-password").write_text("SuperSecretBB99!\n")
+        self._start()
+        fail_file = pathlib.Path(self.state, "vm_fail_stderr")
+
+        fail_file.write_text("11:43:38 test-imbox is not running\n11:43:38 ERROR: port 127.0.0.2:1234 is in use (set BB_PORT in box.conf)\n")
+        st, _, body = self._req("POST", "/api/restart", body="{}")
+        self.assertEqual((st, json.loads(body)["error"]), (500, "port 127.0.0.2:1234 is in use (set BB_PORT in box.conf)"))
+
+        fail_file.write_text("11:43:38 test-imbox is not running\n11:43:38 ERROR: another VM startup, backup or disk operation is in progress\n")
+        st, _, body = self._req("POST", "/api/restart", body="{}")
+        self.assertEqual((st, json.loads(body)["error"]), (500, "another VM startup, backup or disk operation is in progress"))
+
+        fail_file.write_text("\x1b[31mqemu start error: password=SuperSecretBB99! token=tok123 failed\x1b[0m\n")
+        st, _, body = self._req("POST", "/api/restart", body="{}")
+        err = json.loads(body)["error"]
+        self.assertEqual(st, 500)
+        self.assertIn("qemu start error", err)
+        for bad in ("SuperSecretBB99!", "tok123", "\x1b"):
+            self.assertNotIn(bad, err)
+
+        fail_file.write_text("")
+        st, _, body = self._req("POST", "/api/restart", body="{}")
+        self.assertEqual((st, json.loads(body)["error"]), (500, "VM restart failed"))
+
     def test_timeout_kills_grandchild_process_group(self):
         import importlib.util, signal, time
         spec = importlib.util.spec_from_file_location("imbox_web_mod", os.path.join(REPO, "lib", "web.py"))
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
+        self.assertGreaterEqual(mod.RESTART_TIMEOUT_S, 500)
         gpid_file = os.path.join(self.tmp.name, "grandchild.pid")
         script = os.path.join(self.tmp.name, "hang.sh")
         pathlib.Path(script).write_text(f"#!/usr/bin/env bash\nsleep 30 &\necho $! > {gpid_file}\nwait\n")
