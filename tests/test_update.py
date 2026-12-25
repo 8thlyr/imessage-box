@@ -144,8 +144,13 @@ class TestUpdate(unittest.TestCase):
         f = Fix(self)
         self.assertNotEqual(f.run("--check", "--rollback").returncode, 0)
         self.assertNotEqual(f.run("--check", env={"UPDATE_REPO_URL": ""}).returncode, 0)
+        self.assertNotEqual(f.run(env={"UPDATE_REPO_URL": ""}).returncode, 0)
         (f.work / "dirty").write_text("x", encoding="utf-8"); self.assertNotEqual(f.run("--check").returncode, 0); (f.work / "dirty").unlink()
-        git(f.work, "checkout", "-q", "-b", "other"); self.assertNotEqual(f.run("--check").returncode, 0); git(f.work, "checkout", "-q", "master")
+        git(f.work, "checkout", "-q", "-b", "other")
+        other_chk = f.run("--check")
+        self.assertEqual(other_chk.returncode, 0, other_chk.stdout + other_chk.stderr)
+        self.assertIn("other", other_chk.stdout + other_chk.stderr)
+        git(f.work, "checkout", "-q", "master")
         bad = f.tmp / "bad.conf"; bad.write_text("BB_VERSION=1.9.99\n", encoding="utf-8")
         self.assertNotEqual(f.run("--check", conf=bad).returncode, 0)
         with open(f.state / "install.lock", "w", encoding="utf-8") as lk:
@@ -588,6 +593,62 @@ open(out_path, "wb").write(req.encode("utf-8"))
                     (svc, bid, iid),
                 ).fetchone()
             self.assertEqual(row, (2, old_req.encode()), f"rollback {svc}/{iid}")
+
+    def test_stopped_vm_and_guest_only_modes(self):
+        f = Fix(self)
+        sha13 = bb_zip(f.cache / "BlueBubbles-1.9.13-mac.zip", "1.9.13")
+        c2 = f.push_pin("1.9.13", sha13)
+
+        # Stopped VM: --check reports host update and skips guest checks; apply still requires a running VM.
+        pidfile = f.state / "vm/qemu.pid"
+        pid_text = pidfile.read_text(encoding="utf-8")
+        pidfile.unlink()
+        chk = f.run("--check")
+        self.assertEqual((chk.returncode, f.head()), (0, f.c1), chk.stdout + chk.stderr)
+        self.assertIn(c2[:7], chk.stdout + chk.stderr)
+        self.assertIn("skipped", (chk.stdout + chk.stderr).lower())
+        self.assertNotEqual(f.run().returncode, 0)
+        pidfile.write_text(pid_text, encoding="utf-8")
+
+        # Detached release tag: check, guest-only update using local pin (1.9.13 vs upstream 1.9.14), and rollback.
+        set_pin(f.work / "lib/common.sh", "1.9.13", sha13)
+        git(f.work, "commit", "-qam", "release v1.0.0")
+        git(f.work, "tag", "v1.0.0")
+        tag_sha = f.head()
+        f.push_pin("1.9.14", bb_zip(f.cache / "BlueBubbles-1.9.14-mac.zip", "1.9.14"))
+        git(f.work, "checkout", "-q", "v1.0.0")
+        chk = f.run("--check")
+        self.assertEqual((chk.returncode, f.gver()), (0, "1.9.12"), chk.stdout + chk.stderr)
+        self.assertIn("1.9.13", chk.stdout + chk.stderr)
+        self.assertIn("v1.0.0", chk.stdout + chk.stderr)
+        upd = f.run()
+        self.assertEqual((upd.returncode, f.head(), f.gver()), (0, tag_sha, "1.9.13"), upd.stdout + upd.stderr)
+        self.assertEqual((f.run("--rollback").returncode, f.head(), f.gver()), (0, tag_sha, "1.9.12"))
+
+        # Checkout without origin remote: check, guest-only update, and rollback work with local pins.
+        git(f.work, "checkout", "-q", "master")
+        git(f.work, "remote", "remove", "origin")
+        chk = f.run("--check", env={"UPDATE_REPO_URL": ""})
+        self.assertEqual((chk.returncode, f.gver()), (0, "1.9.12"), chk.stdout + chk.stderr)
+        self.assertIn("origin", chk.stdout + chk.stderr)
+        upd = f.run(env={"UPDATE_REPO_URL": ""})
+        self.assertEqual((upd.returncode, f.head(), f.gver()), (0, tag_sha, "1.9.13"), upd.stdout + upd.stderr)
+        self.assertEqual((f.run("--rollback").returncode, f.gver()), (0, "1.9.12"))
+
+        # Tarball / non-git directory: check, guest-only update, and rollback work with local pins.
+        tar_dir = f.tmp / "tarball"
+        shutil.copytree(f.work, tar_dir, ignore=shutil.ignore_patterns(".git"))
+        tar_env = {**os.environ, "PATH": f"{f.hbin}:{os.environ['PATH']}", "STATE_DIR": str(f.state),
+                   "CACHE_DIR": str(f.cache), "BOX_CONF": os.devnull,
+                   "UPDATE_API_TIMEOUT_S": "0", "UPDATE_API_POLL_S": "0"}
+        tar_env.pop("UPDATE_REPO_URL", None)
+        chk = subprocess.run([str(tar_dir / "update.sh"), "--check"], cwd=tar_dir, env=tar_env, capture_output=True, text=True)
+        self.assertEqual((chk.returncode, f.gver()), (0, "1.9.12"), chk.stdout + chk.stderr)
+        self.assertIn("1.9.13", chk.stdout + chk.stderr)
+        upd = subprocess.run([str(tar_dir / "update.sh")], cwd=tar_dir, env=tar_env, capture_output=True, text=True)
+        self.assertEqual((upd.returncode, f.gver()), (0, "1.9.13"), upd.stdout + upd.stderr)
+        rb = subprocess.run([str(tar_dir / "update.sh"), "--rollback"], cwd=tar_dir, env=tar_env, capture_output=True, text=True)
+        self.assertEqual((rb.returncode, f.gver()), (0, "1.9.12"), rb.stdout + rb.stderr)
 
 if __name__ == "__main__":
     unittest.main()

@@ -48,6 +48,8 @@ GUEST_TUNNEL_RUNNING=0
 LOCAL_SHA=""
 REMOTE_SHA=""
 HOST_STATUS=""
+HOST_SKIP_REASON=""
+HOST_SKIP_HINT=""
 HOST_BEHIND=0
 API_VERSION=""
 API_PRIVATE_API=0
@@ -188,6 +190,59 @@ check_git_clean_and_branch() {
 }
 
 fetch_and_check_host() {
+  HOST_STATUS=""
+  HOST_SKIP_REASON=""
+  HOST_SKIP_HINT=""
+  LOCAL_SHA=""
+  REMOTE_SHA=""
+  HOST_BEHIND=0
+
+  if ! have git; then
+    HOST_STATUS="skipped"
+    HOST_SKIP_REASON="git is not installed"
+    HOST_SKIP_HINT="install git and clone https://github.com/8thlyr/imessage-box, or download a new release archive to upgrade host scripts"
+    return 0
+  fi
+  local git_top box_phys
+  git_top="$(git -C "$BOX_DIR" rev-parse --show-toplevel 2>/dev/null || true)"
+  if [[ -n "$git_top" ]]; then
+    git_top="$(cd "$git_top" && pwd -P)"
+  fi
+  box_phys="$(cd "$BOX_DIR" && pwd -P)"
+  if [[ -z "$git_top" || "$git_top" != "$box_phys" ]]; then
+    HOST_STATUS="skipped"
+    HOST_SKIP_REASON="not a git checkout"
+    HOST_SKIP_HINT="download a new release tarball or git clone https://github.com/8thlyr/imessage-box to upgrade host scripts"
+    return 0
+  fi
+
+  LOCAL_SHA="$(git -C "$BOX_DIR" rev-parse HEAD 2>/dev/null || true)"
+  local cur_branch tag
+  cur_branch="$(git -C "$BOX_DIR" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+  if [[ -z "$cur_branch" ]]; then
+    tag="$(git -C "$BOX_DIR" describe --tags --exact-match HEAD 2>/dev/null || true)"
+    HOST_STATUS="skipped"
+    if [[ -n "$tag" ]]; then
+      HOST_SKIP_REASON="detached HEAD at tag $tag (${LOCAL_SHA:0:7})"
+    else
+      HOST_SKIP_REASON="detached HEAD (${LOCAL_SHA:0:7})"
+    fi
+    HOST_SKIP_HINT="check out a newer release tag or run 'git checkout $UPDATE_BRANCH' to upgrade host scripts"
+    return 0
+  fi
+  if [[ "$cur_branch" != "$UPDATE_BRANCH" ]]; then
+    HOST_STATUS="skipped"
+    HOST_SKIP_REASON="on branch '$cur_branch', expected '$UPDATE_BRANCH'"
+    HOST_SKIP_HINT="run 'git checkout $UPDATE_BRANCH' or set UPDATE_BRANCH in $BOX_CONF to upgrade host scripts"
+    return 0
+  fi
+  if ! git -C "$BOX_DIR" remote get-url "$UPDATE_REMOTE" >/dev/null 2>&1; then
+    HOST_STATUS="skipped"
+    HOST_SKIP_REASON="git remote '$UPDATE_REMOTE' is not configured"
+    HOST_SKIP_HINT="run 'git remote add $UPDATE_REMOTE https://github.com/8thlyr/imessage-box.git' (or set UPDATE_REMOTE in $BOX_CONF) to upgrade host scripts"
+    return 0
+  fi
+
   check_git_clean_and_branch "$UPDATE_BRANCH"
   check_origin_url
   local git_dir
@@ -593,9 +648,28 @@ cmd_check() {
     printf 'host         update available (%s: %s -> %s, %s commit(s))\n' \
       "$UPDATE_BRANCH" "${LOCAL_SHA:0:7}" "${REMOTE_SHA:0:7}" "$HOST_BEHIND"
     resolve_pins "$REMOTE_SHA"
+  elif [[ "$HOST_STATUS" == "skipped" ]]; then
+    printf 'host         skipped (%s)\n' "$HOST_SKIP_REASON"
+    log "host upgrade: $HOST_SKIP_HINT"
+    resolve_pins ""
   else
     printf 'host         up to date (%s @ %s)\n' "$UPDATE_BRANCH" "${LOCAL_SHA:0:7}"
     resolve_pins ""
+  fi
+
+  if ! vm_running; then
+    printf 'guest        skipped (VM %s is not running; start it with ./vm.sh start to check BlueBubbles)\n' "$VM_NAME"
+    printf 'BlueBubbles  pinned %s (sha256: %s...; guest check skipped while VM is stopped)\n' \
+      "$TARGET_BB_VERSION" "${TARGET_BB_SHA256:0:12}"
+    if sha256_matches "$TARGET_BB_ZIP" "$TARGET_BB_SHA256"; then
+      inspect_bb_zip "$TARGET_BB_ZIP" "$TARGET_BB_VERSION" "" \
+        || die "cached BlueBubbles archive failed compatibility check"
+      printf 'archive      cached (%s)\n' "$TARGET_BB_ZIP"
+    else
+      printf 'archive      will download BlueBubbles-%s-mac.zip on update\n' "$TARGET_BB_VERSION"
+    fi
+    ok "dry check passed (guest checks skipped while VM is stopped); nothing was modified"
+    return 0
   fi
 
   check_guest_prereqs
@@ -654,6 +728,9 @@ cmd_update() {
 
   step "Checking host repository and guest state"
   fetch_and_check_host
+  if [[ "$HOST_STATUS" == "skipped" ]]; then
+    warn "skipping host script update ($HOST_SKIP_REASON); $HOST_SKIP_HINT"
+  fi
   check_guest_prereqs
   probe_guest
 
@@ -706,7 +783,7 @@ cmd_update() {
     UNDO_HOST_OLD_SHA="$LOCAL_SHA"
     UNDO_HOST_NEW_SHA="$REMOTE_SHA"
     ok "host scripts updated (${LOCAL_SHA:0:7} -> ${REMOTE_SHA:0:7})"
-  else
+  elif [[ "$HOST_STATUS" != "skipped" ]]; then
     log "host scripts already up to date ($UPDATE_BRANCH @ ${LOCAL_SHA:0:7})"
   fi
 
@@ -807,14 +884,29 @@ cmd_update() {
     fi
   fi
 
+  local host_summary
+  if [[ "$HOST_STATUS" == "skipped" ]]; then
+    host_summary="skipped"
+  elif (( host_did_update )); then
+    host_summary="${REMOTE_SHA:0:7}"
+  else
+    host_summary="${LOCAL_SHA:0:7}"
+  fi
+
   if (( host_did_update || guest_did_update )); then
-    save_last_update "$host_did_update" "$guest_did_update" "$UPDATE_BRANCH" \
-      "$LOCAL_SHA" "$REMOTE_SHA" "$old_bb_ver" "$TARGET_BB_VERSION"
+    local save_branch="" save_old_sha="" save_new_sha=""
+    if (( host_did_update )); then
+      save_branch="$UPDATE_BRANCH"
+      save_old_sha="$LOCAL_SHA"
+      save_new_sha="$REMOTE_SHA"
+    fi
+    save_last_update "$host_did_update" "$guest_did_update" "$save_branch" \
+      "$save_old_sha" "$save_new_sha" "$old_bb_ver" "$TARGET_BB_VERSION"
     UNDO_HOST_PENDING=0
-    ok "update complete (host=${REMOTE_SHA:0:7}, BlueBubbles=$TARGET_BB_VERSION; undo with ./update.sh --rollback)"
+    ok "update complete (host=$host_summary, BlueBubbles=$TARGET_BB_VERSION; undo with ./update.sh --rollback)"
   else
     UNDO_HOST_PENDING=0
-    ok "already up to date (host=${LOCAL_SHA:0:7}, BlueBubbles=$TARGET_BB_VERSION on macOS $GUEST_OS_VERSION)"
+    ok "already up to date (host=$host_summary, BlueBubbles=$TARGET_BB_VERSION on macOS $GUEST_OS_VERSION)"
   fi
 }
 
@@ -838,15 +930,14 @@ cmd_rollback() {
     esac
   done < "$LAST_UPDATE_FILE"
 
-  [[ "$host_updated" =~ ^[01]$ && "$guest_updated" =~ ^[01]$ &&
-     "$host_old" =~ ^[0-9a-f]{40}$ && "$host_new" =~ ^[0-9a-f]{40}$ ]] \
+  [[ "$host_updated" =~ ^[01]$ && "$guest_updated" =~ ^[01]$ ]] \
     || die "invalid update record"
   (( host_updated == 1 || guest_updated == 1 )) \
     || die "recorded update in $LAST_UPDATE_FILE had no host or guest changes to roll back"
 
   step "Pre-checking rollback preconditions"
   if (( host_updated )); then
-    [[ -n "$host_branch" && -n "$host_old" && -n "$host_new" ]] \
+    [[ -n "$host_branch" && "$host_old" =~ ^[0-9a-f]{40}$ && "$host_new" =~ ^[0-9a-f]{40}$ ]] \
       || die "incomplete host rollback metadata in $LAST_UPDATE_FILE"
     check_git_clean_and_branch "$host_branch"
     local cur_head
