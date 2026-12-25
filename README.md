@@ -231,9 +231,9 @@ The host waits for at least three failed checks over 150 seconds before acting. 
 BlueBubbles over guest SSH before deciding whether to restart the app or the VM. It leaves
 intentionally stopped VMs (`systemctl stop` or `./vm.sh stop`) alone, recovers crashed or
 rebooted `--no-service` VMs automatically, and won't restart on iMessage sign-out or a full
-host or guest disk (reporting the disk fault with recovery steps instead). By default it
+host or guest disk (reporting the fault with recovery steps instead). By default it
 waits five minutes between attempts and allows three attempts per hour, including failed
-ones, and `./recover.sh status` shows the last recovery error. If recovery stopped a manual
+ones, and `./recover.sh status` shows the last error and active disk or sign-out faults. If recovery stopped a manual
 VM but couldn't restart it, the next eligible check will retry (`./recover.sh reset` cancels
 that retry). For a systemd-managed VM, `./recover.sh enable` warns if non-interactive
 restarts aren't configured yet; see `./recover.sh privilege` for permissions scoped to
@@ -260,29 +260,32 @@ is shell code and subsequent commands will load it.
 
 ```sh
 ./backup.sh restore /mnt/backup/box.tar.age -i "$HOME/box-key.txt"
-# Review box.conf, especially STATE_DIR, BIND_ADDR and SERVER_URL, before continuing.
+# Review box.conf, especially BIND_ADDR and SERVER_URL, before continuing.
 ./vm.sh apply-config
 sudo systemctl enable --now imessage-box.service
 ```
 
 Restore requires an empty or missing state directory (an interrupted restore can be
 retried; stale staging files are cleaned automatically). Pass `--skip-config` to keep an
-existing destination config. A `STATE_DIR` set in `box.conf` takes precedence over a
-value exported in the shell. To restore elsewhere, point `BOX_CONF` at a fresh config path
-and set `STATE_DIR` explicitly. For a manual VM, use `./vm.sh start` instead of the last
+existing destination config. Restore updates any mismatched `STATE_DIR` in the restored
+`box.conf` to match the restore destination (or clears it when restoring to the default
+`./state`). To restore elsewhere, point `BOX_CONF` at a fresh config path and set
+`STATE_DIR` explicitly. For a manual VM, use `./vm.sh start` instead of the last
 two commands. Check `./status.sh` and verify sign-in before retiring the original disk.
 
 ### Update the host and BlueBubbles
 
-Back up first. With a running VM and a clean `master` checkout, run `./update.sh --check`
-to fetch the upstream revision and compare versions. `./update.sh` fast-forwards the host
-scripts and installs the pinned, checksum-verified BlueBubbles release if needed. It checks
-the server API (and Private API helper when it was connected), refreshes macOS privacy
-permissions automatically on code-signature changes when `SIP=off`, and rolls back on
-failure. `./update.sh --rollback` undoes the last
-recorded update, including BlueBubbles configuration if the app changed. It does not upgrade
-macOS. Restart a running web console to load new code. Stopping the console during a VM
-restart doesn't cancel the restart. Wait for it to finish before starting maintenance.
+Back up first. Run `./update.sh --check` to compare versions (when the VM is stopped, guest
+checks are skipped). `./update.sh` fast-forwards a clean `master` checkout and installs the
+pinned, checksum-verified BlueBubbles release if needed; on detached release tags, tarball
+installs, non-default branches, or checkouts without an `origin` remote, it skips host
+updates with upgrade instructions and still checks or updates BlueBubbles from local pins.
+It checks the server API (and Private API helper when it was connected), refreshes macOS
+privacy permissions automatically on code-signature changes when `SIP=off`, and rolls back on
+failure. `./update.sh --rollback` undoes the last recorded update, including BlueBubbles
+configuration if the app changed. It does not upgrade macOS. Restart a running web console
+to load new code. Stopping the console during a VM restart doesn't cancel the restart. Wait
+for it to finish before starting maintenance.
 
 ## Commands
 
@@ -308,7 +311,7 @@ restart doesn't cancel the restart. Wait for it to finish before starting mainte
 | `./vm.sh compact` | Stop the VM, reclaim sparse/zeroed space in `disk.qcow2`, and restart. |
 | `./vm.sh reset` | Revert to the clean 11 GB base image in seconds (signs iMessage out; keeps SMBIOS). |
 | `./db.sh sync\|stats\|chats\|messages\|thread\|search\|serve` | Sync and query the host-side SQLite database (with FTS5 search and optional read-only HTTP API). |
-| `./uninstall.sh [--yes] [--purge-cache]` | Stop and delete the VM, systemd units (VM, DB sync/HTTP, recovery timer) and `state/` (`--purge-cache` removes cached downloads too). |
+| `./uninstall.sh [--yes] [--purge-cache]` | Stop and delete the VM, systemd units (VM, DB sync/HTTP, recovery timer), recovery polkit/sudoers rule if present, and `state/` (`--purge-cache` removes cached downloads too). |
 
 ## Local SQLite database (`./db.sh`)
 

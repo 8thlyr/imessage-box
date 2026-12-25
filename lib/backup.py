@@ -5,10 +5,12 @@ from contextlib import contextmanager
 import errno
 import fcntl
 import hashlib
+import io
 import json
 import os
 import posixpath
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -1018,22 +1020,153 @@ def _validate_and_rebase_disks(stage, manifest, extracted_files):
             _qemu_check(os.path.join(stage, ap))
 
 
-def _check_restored_box_conf_hints(box_conf_path, state_dir):
-    """Read restored box.conf as plain text (never execute it) to print helpful migration hints."""
+_STATE_DIR_ASSIGN_RE = re.compile(r"^([ \t]*(?:export[ \t]+)?)STATE_DIR=(.*)$")
+_DEFAULT_STATE_DIR = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "state"))
+
+
+def _same_path(a, b):
+    aa, ba = os.path.abspath(a), os.path.abspath(b)
+    return aa == ba or os.path.realpath(aa) == os.path.realpath(ba)
+
+
+def _parse_shell_word(s):
+    """Parse one bash assignment RHS word. Returns (value, rest) or None if malformed."""
+    out = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch in (" ", "\t", ";", "&", "|"):
+            break
+        if ch == "'":
+            end = s.find("'", i + 1)
+            if end < 0:
+                return None
+            out.append(s[i + 1:end])
+            i = end + 1
+        elif ch == '"':
+            i += 1
+            while i < n and s[i] != '"':
+                if s[i] == "\\" and i + 1 < n and s[i + 1] in ('"', "\\", "$", "`"):
+                    out.append(s[i + 1])
+                    i += 2
+                else:
+                    out.append(s[i])
+                    i += 1
+            if i >= n:
+                return None
+            i += 1
+        elif ch == "\\":
+            if i + 1 < n:
+                out.append(s[i + 1])
+                i += 2
+            else:
+                return None
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out), s[i:]
+
+
+def _matches_state_dir(cfg_state, state_abs, default_state):
+    if cfg_state in ("", "$BOX_DIR/state", "${BOX_DIR}/state"):
+        return _same_path(default_state, state_abs)
+    if "$" in cfg_state or "`" in cfg_state:
+        return False
+    if cfg_state.startswith("~"):
+        expanded = os.path.expanduser(cfg_state)
+        if expanded.startswith("~"):
+            return False
+        return _same_path(expanded, state_abs)
+    if not os.path.isabs(cfg_state):
+        return False
+    return _same_path(cfg_state, state_abs)
+
+
+def _rewrite_restored_box_conf(staged_conf, state_abs):
+    """Rewrite or clear mismatched STATE_DIR assignments in staged box.conf (never execute it)."""
+    with open(staged_conf, "rb") as f:
+        raw = f.read()
+    text = raw.decode("utf-8", errors="surrogateescape")
+    is_default = _same_path(state_abs, _DEFAULT_STATE_DIR)
+    quoted_state = shlex.quote(state_abs)
+
+    out_lines = []
+    changed = False
+    last_old = None
+    has_unrewritten = False
+
+    for raw_line in text.splitlines(keepends=True):
+        if raw_line.endswith("\r\n"):
+            body, eol = raw_line[:-2], "\r\n"
+        elif raw_line.endswith("\n"):
+            body, eol = raw_line[:-1], "\n"
+        else:
+            body, eol = raw_line, ""
+
+        m = _STATE_DIR_ASSIGN_RE.match(body)
+        if not m:
+            out_lines.append(raw_line)
+            continue
+
+        prefix, rhs = m.group(1), m.group(2)
+        parsed = _parse_shell_word(rhs)
+        if parsed is None:
+            has_unrewritten = True
+            out_lines.append(raw_line)
+            continue
+
+        cfg_state, rest = parsed
+        rest_stripped = rest.lstrip()
+        if rest_stripped and not rest_stripped.startswith("#"):
+            has_unrewritten = True
+            out_lines.append(raw_line)
+            continue
+
+        if _matches_state_dir(cfg_state, state_abs, _DEFAULT_STATE_DIR):
+            out_lines.append(raw_line)
+            continue
+
+        changed = True
+        last_old = cfg_state
+        if not is_default:
+            comment = rest if rest_stripped.startswith("#") else ""
+            out_lines.append("%sSTATE_DIR=%s%s%s" % (prefix, quoted_state, comment, eol))
+
+    if not changed:
+        return None, None, has_unrewritten
+
+    action = ("cleared" if is_default else "rewritten", last_old)
+    return "".join(out_lines).encode("utf-8", errors="surrogateescape"), action, has_unrewritten
+
+
+def _check_restored_box_conf_hints(box_conf_path, state_dir, state_dir_action=None, has_unrewritten_state_dir=False):
+    """Report STATE_DIR adjustments and check restored box.conf (plain text, never executed) for migration hints."""
+    if state_dir_action:
+        action, old_val = state_dir_action
+        if action == "cleared":
+            print(
+                "NOTE: cleared mismatched STATE_DIR=%s in restored %s (using default %s)"
+                % (old_val, box_conf_path, state_dir),
+                file=sys.stderr,
+            )
+        elif action == "rewritten":
+            print(
+                "NOTE: updated STATE_DIR in restored %s to %s (was %s)"
+                % (box_conf_path, state_dir, old_val or "empty"),
+                file=sys.stderr,
+            )
+    if has_unrewritten_state_dir:
+        print(
+            "WARN: restored %s has a STATE_DIR line that could not be updated automatically (restored to %s); review before starting"
+            % (box_conf_path, state_dir),
+            file=sys.stderr,
+        )
     try:
         with open(box_conf_path, "r", encoding="utf-8", errors="replace") as f:
             text = f.read(65536)
     except OSError:
         return
-    m_state = re.search(r"^[ \t]*STATE_DIR[ \t]*=[ \t]*['\"]?([^'\"#\n]+?)['\"]?[ \t]*(?:#.*)?$", text, re.M)
-    if m_state:
-        cfg_state = m_state.group(1).strip()
-        if cfg_state and os.path.abspath(cfg_state) != os.path.abspath(state_dir):
-            print(
-                "WARN: restored %s sets STATE_DIR=%s (restored to %s); review before starting"
-                % (box_conf_path, cfg_state, state_dir),
-                file=sys.stderr,
-            )
     m_bind = re.search(r"^[ \t]*BIND_ADDR[ \t]*=[ \t]*['\"]?([^'\"#\n]+?)['\"]?[ \t]*(?:#.*)?$", text, re.M)
     if m_bind:
         bind = m_bind.group(1).strip()
@@ -1076,6 +1209,8 @@ def restore_backup(state_dir, box_conf, in_file, identities, skip_config, vm_nam
     age_cmd.append(in_abs)
 
     state_abs = os.path.abspath(state_dir)
+    state_dir_action = None
+    has_unrewritten_state_dir = False
 
     with StateLock(state_abs, mode="restore") as lock:
         _check_vm_not_running(state_abs, vm_name)
@@ -1283,10 +1418,17 @@ def restore_backup(state_dir, box_conf, in_file, identities, skip_config, vm_nam
                 conf_mode = extracted_files["config/box.conf"]["mode"]
                 conf_parent = os.path.dirname(box_conf_abs)
                 try:
+                    rewritten_conf, state_dir_action, has_unrewritten_state_dir = _rewrite_restored_box_conf(
+                        staged_conf, state_abs
+                    )
                     with _acquiring():
                         fd, tmp_conf = tempfile.mkstemp(prefix=".box.conf.", suffix=".tmp", dir=conf_parent)
-                    with os.fdopen(fd, "wb") as df, open(staged_conf, "rb") as sf:
-                        shutil.copyfileobj(sf, df)
+                    with os.fdopen(fd, "wb") as df:
+                        if rewritten_conf is not None:
+                            shutil.copyfileobj(io.BytesIO(rewritten_conf), df)
+                        else:
+                            with open(staged_conf, "rb") as sf:
+                                shutil.copyfileobj(sf, df)
                     os.chmod(tmp_conf, conf_mode)
                     with _acquiring():
                         _atomic_place_no_overwrite(tmp_conf, box_conf_abs)
@@ -1344,7 +1486,7 @@ def restore_backup(state_dir, box_conf, in_file, identities, skip_config, vm_nam
             _rmtree_force(stage)
 
     if restore_conf:
-        _check_restored_box_conf_hints(box_conf_abs, state_abs)
+        _check_restored_box_conf_hints(box_conf_abs, state_abs, state_dir_action, has_unrewritten_state_dir)
         _print_stdout("restored state to %s and config to %s (%d files)" % (state_abs, box_conf_abs, len(extracted_files)))
     else:
         if not has_conf and not skip_config:

@@ -42,6 +42,7 @@ db_wants=(
   "/etc/systemd/system/timers.target.wants/${VM_NAME}-db-sync.timer"
   "/etc/systemd/system/multi-user.target.wants/${VM_NAME}-db-http.service"
 )
+used_sudo=0
 db_found=0
 for u in "${db_units[@]}"; do
   if [[ -e "/etc/systemd/system/$u" || -L "/etc/systemd/system/$u" ]]; then
@@ -55,6 +56,7 @@ for w in "${db_wants[@]}"; do
   fi
 done
 if [[ "$db_found" == 1 ]]; then
+  used_sudo=1
   $SUDO systemctl stop "${db_units[@]}" >/dev/null 2>&1 || true
   for u in "${db_units[@]}"; do
     $SUDO rm -f "/etc/systemd/system/$u"
@@ -65,11 +67,58 @@ if [[ "$db_found" == 1 ]]; then
   ok "removed database sync and HTTP units for $VM_NAME"
 fi
 unit="/etc/systemd/system/$VM_NAME.service"
-if [[ -f "$unit" ]]; then
-  $SUDO systemctl disable --now "$VM_NAME.service" || true
-  $SUDO rm -f "$unit"
-  $SUDO systemctl daemon-reload
+wants="/etc/systemd/system/multi-user.target.wants/$VM_NAME.service"
+if [[ -e "$unit" || -L "$unit" || -e "$wants" || -L "$wants" ]]; then
+  used_sudo=1
+  $SUDO systemctl disable --now "$VM_NAME.service" >/dev/null 2>&1 || true
+  $SUDO rm -f "$unit" "$wants"
+  $SUDO systemctl daemon-reload || true
   ok "removed $VM_NAME.service"
+fi
+recover_files=(
+  "/etc/polkit-1/rules.d/50-${VM_NAME}-recover.rules"
+  "/etc/sudoers.d/${VM_NAME}-recover"
+)
+recover_visible=0
+recover_check=0
+for recover_file in "${recover_files[@]}"; do
+  if [[ -e "$recover_file" || -L "$recover_file" ]]; then
+    recover_visible=1
+    recover_check=1
+  elif [[ $EUID -ne 0 ]]; then
+    recover_dir="$(dirname "$recover_file")"
+    recover_parent="$(dirname "$recover_dir")"
+    if [[ ! -x "$recover_dir" ]] && [[ -d "$recover_dir" || ( -d "$recover_parent" && ! -x "$recover_parent" ) ]]; then
+      recover_check=1
+    fi
+  fi
+done
+if [[ "$recover_check" == 1 ]]; then
+  # shellcheck disable=SC2016
+  recover_script='rc=0; for f in "$@"; do if [ -e "$f" ] || [ -L "$f" ]; then if rm -f "$f"; then printf "%s\n" "$f"; else rc=1; fi; fi; done; exit "$rc"'
+  removed_recover=""
+  recover_rc=0
+  if [[ $EUID -eq 0 ]]; then
+    removed_recover="$(sh -c "$recover_script" _ "${recover_files[@]}")" || recover_rc=$?
+  elif [[ "$used_sudo" == 1 || "$recover_visible" == 1 ]]; then
+    removed_recover="$(sudo sh -c "$recover_script" _ "${recover_files[@]}")" || recover_rc=$?
+  else
+    removed_recover="$(sudo -n sh -c "$recover_script" _ "${recover_files[@]}" 2>/dev/null)" || recover_rc=$?
+  fi
+  if [[ -n "$removed_recover" ]]; then
+    while IFS= read -r recover_file; do
+      if [[ -n "$recover_file" ]]; then
+        ok "removed $recover_file"
+      fi
+    done <<< "$removed_recover"
+  fi
+  if [[ "$recover_rc" != 0 ]]; then
+    if [[ $EUID -eq 0 || "$used_sudo" == 1 || "$recover_visible" == 1 ]]; then
+      warn "could not remove recovery privilege files; remove manually if present: sudo rm -f ${recover_files[*]}"
+    else
+      log "if you configured recovery privileges, remove them with: sudo rm -f ${recover_files[*]}"
+    fi
+  fi
 fi
 "$BOX_DIR/vm.sh" stop 90 || true
 if pid="$(vm_pid)"; then kill -9 "$pid" || true; fi

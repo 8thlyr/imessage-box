@@ -22,7 +22,7 @@ CPUS="${CPUS:-2}"
 for setting in CPUS RAM_MB; do
   if [[ ! "${!setting}" =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
     printf 'Invalid %s in %s: expected a decimal integer\n' "$setting" "$BOX_CONF" >&2
-    return 1
+    exit 1
   fi
 done
 unset setting
