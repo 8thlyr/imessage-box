@@ -322,6 +322,46 @@ class TestGuestStage(unittest.TestCase):
             self.assertFalse(any("eraseDisk" in line for line in calls))
             self.assertFalse(any("startosinstall" in line for line in calls))
 
+    def test_stage1_stall_reboot_reports_prepared(self):
+        with tempfile.TemporaryDirectory() as root:
+            env, paths = make_env(root, disks=[("/dev/disk5", "68719476736")])
+            vol = os.path.join(root, "vol")
+            os.makedirs(os.path.join(vol, "macOS Install Data"))
+            env["STAGE1_VOLUME"] = vol
+            env["STAGE1_INSTALL_DIR"] = make_installer(root)
+            stop = os.path.join(root, "stop")
+            env["STUB_STOP"] = stop
+            startos = os.path.join(
+                env["STAGE1_INSTALL_DIR"], "Install macOS Test.app", "Contents", "Resources", "startosinstall"
+            )
+            write_file(
+                startos,
+                "#!/bin/bash\n"
+                'printf \'startosinstall %s\\n\' "$*" >> "$STUB_CALLS"\n'
+                'while [ ! -f "$STUB_STOP" ]; do /bin/sleep 0.05; done\n'
+                "exit 0\n",
+                executable=True,
+            )
+            write_file(
+                os.path.join(root, "bin", "reboot"),
+                "#!/bin/bash\n"
+                'printf \'reboot %s\\n\' "$*" >> "$STUB_CALLS"\n'
+                'touch "$STUB_STOP"\n'
+                'kill -TERM "$PPID"\n'
+                "exit 0\n",
+                executable=True,
+            )
+            try:
+                proc = subprocess.run(
+                    [BASH, STAGE1, BASE], env=env, text=True, capture_output=True, timeout=30
+                )
+            finally:
+                open(stop, "a", encoding="utf-8").close()
+            events = read_reports(paths["reports"])
+            names = [s for s, _ in events]
+            self.assertIn("prepared", names, proc.stdout + proc.stderr)
+            self.assertIn("stall-reboot", names, proc.stdout + proc.stderr)
+
     def test_stage2_hosts_tunnel_block_is_idempotent(self):
         with tempfile.TemporaryDirectory() as root:
             hosts = "127.0.0.1 localhost\n::1 localhost\n"

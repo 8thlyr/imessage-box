@@ -4,6 +4,7 @@
 # Usage: bash stage1.sh http://10.0.2.2:PORT/TOKEN
 B="$1"
 TMPD="${STAGE1_TMPDIR:-/tmp}"
+VOL="${STAGE1_VOLUME:-/Volumes/Macintosh HD}"
 r() { curl -fsS -m 15 -G "$B/report" --data-urlencode "s=$1" --data-urlencode "m=${2:-}" >/dev/null 2>&1 || true; }
 fail() { r stage1-error "$1"; echo "imessage-box stage1 failed: $1"; exit 1; }
 
@@ -40,7 +41,7 @@ r erased "$target"
 LOGF="$TMPD/startosinstall.log"
 trap 'touch "$TMPD/prepared"' USR1
 "$INST/Contents/Resources/startosinstall" --agreetolicense --nointeraction \
-  --volume "/Volumes/Macintosh HD" --pidtosignal $$ >"$LOGF" 2>&1 &
+  --volume "$VOL" --pidtosignal $$ >"$LOGF" 2>&1 &
 SP=$!
 r installing "startosinstall pid $SP"
 last=""; still=0
@@ -55,13 +56,14 @@ while kill -0 "$SP" 2>/dev/null; do
   cur=$(tail -c 300 "$LOGF" | tr '\r' '\n' | grep -v '^ *$' | tail -1)
   if [ "$cur" != "$last" ]; then r progress "$cur"; last="$cur"; still=0; else still=$((still + 10)); fi
   # Seen once: staging finished at "164.8%" and nothing rebooted. Staged data present + 20 min idle = reboot.
-  if [ "$still" -ge 1200 ] && [ -d "/Volumes/Macintosh HD/macOS Install Data" ]; then
+  if [ "$still" -ge 1200 ] && [ -d "$VOL/macOS Install Data" ]; then
+    r prepared "staging done after stall, rebooting into the installer"
     r stall-reboot "$cur"
     reboot
   fi
 done
 wait "$SP"; rc=$?
-if [ -f "$TMPD/prepared" ] || { [ "$rc" = 0 ] && [ -d "/Volumes/Macintosh HD/macOS Install Data" ]; }; then
+if [ -f "$TMPD/prepared" ] || { [ "$rc" = 0 ] && [ -d "$VOL/macOS Install Data" ]; }; then
   r prepared "startosinstall exited $rc after staging, rebooting"
   reboot
 fi
