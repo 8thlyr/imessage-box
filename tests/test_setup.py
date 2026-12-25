@@ -344,6 +344,156 @@ class TestSetup(unittest.TestCase):
             self.assertIsNone(data["INJECTED"])
             self.assertFalse(os.path.exists(pwned))
 
+    @unittest.skipUnless(shutil.which("qemu-img"), "qemu-img required")
+    def test_phase_snapshot_resume_preserves_base_and_overlay(self):
+        with open(INSTALL_SH, encoding="utf-8") as f:
+            src = f.read()
+        m_backing = re.search(r"(?ms)^qcow2_backing\(\) \{.*?^\}\n", src)
+        m_snap = re.search(r"(?ms)^phase_snapshot\(\) \{.*?^\}\n", src)
+        self.assertIsNotNone(m_backing, "qcow2_backing function not found")
+        self.assertIsNotNone(m_snap, "phase_snapshot function not found")
+
+        with tempfile.TemporaryDirectory() as d:
+            fake_box = os.path.join(d, "fake-box")
+            write_file(os.path.join(fake_box, "vm.sh"), "#!/usr/bin/env bash\nexit 0\n", executable=True)
+            ample_df = os.path.join(d, "ample-df")
+            write_file(
+                os.path.join(ample_df, "df"),
+                "#!/usr/bin/env bash\n"
+                "echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'\n"
+                "echo '/dev/fake 104857600 1048576 103809024 1% /'\n",
+                executable=True,
+            )
+            low_df = os.path.join(d, "low-df")
+            write_file(
+                os.path.join(low_df, "df"),
+                "#!/usr/bin/env bash\n"
+                "echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'\n"
+                "echo '/dev/fake 10485760 9437184 1048576 90% /'\n",
+                executable=True,
+            )
+            harness = os.path.join(d, "snap.sh")
+            write_file(
+                harness,
+                "#!/usr/bin/env bash\nset -euo pipefail\n"
+                f". {shlex.quote(os.path.join(REPO, 'lib', 'common.sh'))}\n"
+                f"BOX_DIR={shlex.quote(fake_box)}\n"
+                + m_backing.group(0)
+                + "\n"
+                + m_snap.group(0)
+                + "\nphase_snapshot\n",
+                executable=True,
+            )
+
+            raw_path = os.path.join(d, "payload.raw")
+            payload = bytearray(2 * 1024 * 1024)
+            payload[0:65536] = b"\x5a" * 65536
+            payload[1024 * 1024:1024 * 1024 + 65536] = b"\xa5" * 65536
+            with open(raw_path, "wb") as f:
+                f.write(payload)
+            template = os.path.join(d, "template.qcow2")
+            subprocess.run(["qemu-img", "convert", "-f", "raw", "-O", "qcow2", raw_path, template], check=True)
+
+            def init_state(name):
+                st = os.path.join(d, name)
+                os.makedirs(os.path.join(st, "vm"))
+                os.makedirs(os.path.join(st, "progress"))
+                shutil.copyfile(template, os.path.join(st, "vm", "disk.qcow2"))
+                write_file(os.path.join(st, "vm", "OVMF_VARS.fd"), f"vars-{name}\n")
+                return st
+
+            def run_snap(st, compress, low=False):
+                df_dir = low_df if low else ample_df
+                env = {
+                    **os.environ,
+                    "PATH": f"{df_dir}:{os.environ['PATH']}",
+                    "BOX_CONF": os.devnull,
+                    "STATE_DIR": st,
+                    "SNAPSHOT": "1",
+                    "COMPRESS_BASE": str(compress),
+                    "DRY_RUN": "0",
+                }
+                return subprocess.run(["bash", harness], env=env, capture_output=True, text=True)
+
+            def verify(st, expected_inode=None, expected_bytes=None):
+                vmd = os.path.join(st, "vm")
+                base = os.path.join(vmd, "base.qcow2")
+                disk = os.path.join(vmd, "disk.qcow2")
+                self.assertTrue(os.path.isfile(base))
+                self.assertTrue(os.path.isfile(disk))
+                st_base = os.stat(base)
+                self.assertEqual(stat.S_IMODE(st_base.st_mode), 0o444)
+                with open(base, "rb") as f:
+                    base_bytes = f.read()
+                if expected_inode is not None:
+                    self.assertEqual(st_base.st_ino, expected_inode)
+                if expected_bytes is not None:
+                    self.assertEqual(base_bytes, expected_bytes)
+                base_info = json.loads(subprocess.check_output(
+                    ["qemu-img", "info", "--output=json", base], text=True
+                ))
+                self.assertEqual(base_info.get("format"), "qcow2")
+                self.assertFalse(base_info.get("backing-filename"))
+                subprocess.run(["qemu-img", "check", "-q", base], check=True)
+                disk_info = json.loads(subprocess.check_output(
+                    ["qemu-img", "info", "--output=json", disk], text=True
+                ))
+                self.assertEqual(disk_info.get("backing-filename"), "base.qcow2")
+                subprocess.run(["qemu-img", "check", "-q", disk], check=True)
+                out_raw = os.path.join(d, "verify.raw")
+                subprocess.run(["qemu-img", "convert", "-f", "qcow2", "-O", "raw", disk, out_raw], check=True)
+                with open(out_raw, "rb") as f:
+                    self.assertEqual(f.read(), bytes(payload))
+                os.unlink(out_raw)
+                with open(os.path.join(vmd, "OVMF_VARS.fd"), "rb") as f1, \
+                     open(os.path.join(vmd, "OVMF_VARS.base.fd"), "rb") as f2:
+                    self.assertEqual(f1.read(), f2.read())
+                self.assertTrue(os.path.isfile(os.path.join(st, "progress", "snapshot")))
+                return st_base.st_ino, base_bytes
+
+            # 1-3: Interrupted after overlay creation, before OVMF_VARS.base.fd / snapshot marker.
+            for idx, (compress, low) in enumerate(((0, False), (1, True), (1, False))):
+                st = init_state(f"overlay-{idx}")
+                r0 = run_snap(st, compress, low=False)
+                self.assertEqual(r0.returncode, 0, r0.stdout + r0.stderr)
+                inode, base_bytes = verify(st)
+                os.unlink(os.path.join(st, "progress", "snapshot"))
+                os.unlink(os.path.join(st, "vm", "OVMF_VARS.base.fd"))
+                r1 = run_snap(st, compress, low=low)
+                self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+                verify(st, expected_inode=inode, expected_bytes=base_bytes)
+
+            # 4: Interrupted after base.qcow2 exists and before disk.qcow2 overlay exists.
+            st4 = init_state("missing-overlay")
+            self.assertEqual(run_snap(st4, 0).returncode, 0)
+            inode4, bytes4 = verify(st4)
+            os.unlink(os.path.join(st4, "vm", "disk.qcow2"))
+            os.unlink(os.path.join(st4, "progress", "snapshot"))
+            os.unlink(os.path.join(st4, "vm", "OVMF_VARS.base.fd"))
+            r4 = run_snap(st4, 0)
+            self.assertEqual(r4.returncode, 0, r4.stdout + r4.stderr)
+            verify(st4, expected_inode=inode4, expected_bytes=bytes4)
+
+            # 5: Interrupted after base.qcow2 exists while disk.qcow2 is still standalone full disk.
+            st5 = init_state("standalone-disk")
+            self.assertEqual(run_snap(st5, 1).returncode, 0)
+            inode5, bytes5 = verify(st5)
+            shutil.copyfile(template, os.path.join(st5, "vm", "disk.qcow2"))
+            os.unlink(os.path.join(st5, "progress", "snapshot"))
+            os.unlink(os.path.join(st5, "vm", "OVMF_VARS.base.fd"))
+            r5 = run_snap(st5, 1, low=True)
+            self.assertEqual(r5.returncode, 0, r5.stdout + r5.stderr)
+            verify(st5, expected_inode=inode5, expected_bytes=bytes5)
+
+            # 6: Missing base.qcow2 while disk.qcow2 is already an overlay must fail, not self-reference.
+            st6 = init_state("orphan-overlay")
+            self.assertEqual(run_snap(st6, 0).returncode, 0)
+            os.unlink(os.path.join(st6, "vm", "base.qcow2"))
+            os.unlink(os.path.join(st6, "progress", "snapshot"))
+            r6 = run_snap(st6, 0)
+            self.assertNotEqual(r6.returncode, 0)
+            self.assertFalse(os.path.exists(os.path.join(st6, "vm", "base.qcow2")))
+
 
 if __name__ == "__main__":
     unittest.main()

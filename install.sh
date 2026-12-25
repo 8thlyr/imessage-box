@@ -745,6 +745,27 @@ phase_firstboot() {
   mark firstboot
 }
 
+# qcow2_backing IMAGE: print the resolved backing path for a qcow2 image (empty
+# if standalone), or return non-zero if IMAGE is not a readable qcow2 image.
+qcow2_backing() {
+  local img="$1" info
+  info="$(qemu-img info --output=json "$img" 2>/dev/null)" || return 1
+  python3 -c '
+import json, os, sys
+try:
+    d = json.loads(sys.argv[1])
+except ValueError:
+    sys.exit(1)
+if not isinstance(d, dict) or d.get("format") != "qcow2":
+    sys.exit(1)
+bf = d.get("backing-filename") or ""
+if not bf:
+    sys.exit(0)
+full = d.get("full-backing-filename") or os.path.join(os.path.dirname(os.path.realpath(sys.argv[2])), bf)
+print(os.path.realpath(full))
+' "$info" "$img"
+}
+
 phase_snapshot() {
   [[ "$SNAPSHOT" == 1 ]] || return 0
   is_done snapshot && return 0
@@ -752,10 +773,43 @@ phase_snapshot() {
   [[ "$DRY_RUN" == 1 ]] && { log "[dry-run] would stop the VM and turn disk.qcow2 into base.qcow2 + overlay"; return 0; }
   "$BOX_DIR/vm.sh" stop
   rm -f "$VMD/base.qcow2.tmp" "$VMD/disk.qcow2.new"
-  if [[ -f "$VMD/base.qcow2" && ! -f "$VMD/disk.qcow2" ]]; then
-    log "resuming interrupted snapshot: recreating thin overlay from existing base.qcow2"
-    (cd "$VMD" && chmod 444 base.qcow2 && qemu-img create -q -f qcow2 -b base.qcow2 -F qcow2 disk.qcow2)
+  local base_backing="" disk_backing="" base_real="" base_ok=0 disk_ok=0
+  if [[ -f "$VMD/base.qcow2" ]]; then
+    if base_backing="$(qcow2_backing "$VMD/base.qcow2")" && [[ -z "$base_backing" ]] && qemu-img check -q "$VMD/base.qcow2" >/dev/null 2>&1; then
+      base_ok=1
+      base_real="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$VMD/base.qcow2")"
+    fi
+  fi
+  if [[ -f "$VMD/disk.qcow2" ]]; then
+    if disk_backing="$(qcow2_backing "$VMD/disk.qcow2")"; then
+      disk_ok=1
+    fi
+  fi
+  if (( base_ok )); then
+    if (( disk_ok )) && [[ "$disk_backing" == "$base_real" ]] && qemu-img check -q "$VMD/disk.qcow2" >/dev/null 2>&1; then
+      log "resuming interrupted snapshot: keeping existing base.qcow2 and thin overlay"
+      chmod 444 "$VMD/base.qcow2"
+    else
+      log "resuming interrupted snapshot: recreating thin overlay from existing base.qcow2"
+      (
+        cd "$VMD"
+        chmod 444 base.qcow2
+        qemu-img create -q -f qcow2 -b base.qcow2 -F qcow2 disk.qcow2.new
+        mv -f disk.qcow2.new disk.qcow2
+      )
+    fi
   else
+    if [[ -f "$VMD/base.qcow2" ]]; then
+      if (( disk_ok )) && [[ -z "$disk_backing" ]]; then
+        warn "removing invalid existing base.qcow2; recreating from standalone disk.qcow2"
+        rm -f "$VMD/base.qcow2"
+      else
+        die "existing $VMD/base.qcow2 is invalid or not standalone, and $VMD/disk.qcow2 is not a standalone disk; refusing to overwrite base.qcow2"
+      fi
+    fi
+    [[ -f "$VMD/disk.qcow2" ]] || die "missing VM disk image ($VMD/disk.qcow2)"
+    (( disk_ok )) || die "VM disk image ($VMD/disk.qcow2) is unreadable or not a qcow2 image"
+    [[ -z "$disk_backing" ]] || die "$VMD/disk.qcow2 depends on missing backing image ($disk_backing); refusing to overwrite base.qcow2"
     local free_gb disk_gb need_compress_gb before
     free_gb=$(( $(df -P -k "$VMD" | awk 'NR==2{print $4}') / 1024 / 1024 ))
     disk_gb=$(( ($(du -k "$VMD/disk.qcow2" | cut -f1) + 1048575) / 1048576 ))
@@ -769,8 +823,8 @@ phase_snapshot() {
           qemu-img convert -m 16 -c -O qcow2 disk.qcow2 base.qcow2.tmp
         fi
         qemu-img check -q base.qcow2.tmp
-        mv base.qcow2.tmp base.qcow2
-        chmod 444 base.qcow2
+        chmod 444 base.qcow2.tmp
+        mv -f base.qcow2.tmp base.qcow2
         qemu-img create -q -f qcow2 -b base.qcow2 -F qcow2 disk.qcow2.new
         mv -f disk.qcow2.new disk.qcow2
       )
@@ -778,14 +832,15 @@ phase_snapshot() {
       [[ "$COMPRESS_BASE" == 1 ]] && warn "only ${free_gb} GB free (need ~${need_compress_gb} GB to compress a ${before} disk); skipping base image compression"
       (
         cd "$VMD"
-        mv disk.qcow2 base.qcow2
+        mv -f disk.qcow2 base.qcow2
         chmod 444 base.qcow2
-        qemu-img create -q -f qcow2 -b base.qcow2 -F qcow2 disk.qcow2
+        qemu-img create -q -f qcow2 -b base.qcow2 -F qcow2 disk.qcow2.new
+        mv -f disk.qcow2.new disk.qcow2
       )
     fi
     ok "base image saved ($before -> $(du -h "$VMD/base.qcow2" | cut -f1)); ./vm.sh reset returns here"
   fi
-  cp "$VMD/OVMF_VARS.fd" "$VMD/OVMF_VARS.base.fd"
+  cp -f "$VMD/OVMF_VARS.fd" "$VMD/OVMF_VARS.base.fd"
   mark snapshot
 }
 
