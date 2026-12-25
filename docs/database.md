@@ -87,7 +87,7 @@
 
 ## Optional Local Read-Only HTTP API
 
-Bind a lightweight read-only JSON server on `127.0.0.1:1235` (configurable via `DB_HTTP_HOST` / `DB_HTTP_PORT` or flags) for local tools and agents:
+Bind a lightweight read-only JSON server on `127.0.0.1:1235` (configurable via `DB_HTTP_HOST` / `DB_HTTP_PORT` or flags; restricted to loopback addresses and loopback `Host` headers) for local tools and agents:
 
 ```sh
 ./db.sh serve --host 127.0.0.1 --port 1235
