@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Behavioral tests for backup.sh and lib/backup.py (Python 3.8+ stdlib)."""
-import concurrent.futures, fcntl, hashlib, io, json, multiprocessing, os, select, shutil, signal, stat, subprocess, sys, tarfile, tempfile, time, unittest
+import concurrent.futures, errno, fcntl, hashlib, io, json, multiprocessing, os, select, shutil, signal, stat, subprocess, sys, tarfile, tempfile, time, unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -16,6 +17,7 @@ def _state_lock_racer(barrier, state_dir, q, idx, fail):
             time.sleep(0.002)
             if fail:
                 raise backup_mod.BackupError("simulated failure")
+            os.mkdir(os.path.join(state_dir, "vm"), 0o700)
             lk.mark_committed()
             q.put((idx, "ok", ""))
     except backup_mod.BackupError as exc:
@@ -297,13 +299,50 @@ class TestBackup(unittest.TestCase):
             self.assertEqual([p.name for p in race_dir.iterdir() if p.name.startswith(".imessage-box-")], [])
 
             c_dir = root / "create-race"; c_dir.mkdir()
-            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-                cres = list(ex.map(
-                    lambda i: _run([BACKUP, "create", str(c_dir / f"a{i}.age"), "-r", pub], env=self._env(src_st, src_conf)),
-                    range(4),
-                ))
-            self.assertEqual(sum(1 for r in cres if r.returncode == 0), 1)
-            self.assertFalse(any("Traceback" in r.stderr for r in cres))
+            c_bin = root / "create-race-bin"; c_bin.mkdir()
+            gate = root / "create-race.gate"
+            age_gate = c_bin / "age"
+            age_gate.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, sys, time\n"
+                "deadline = time.monotonic() + 15.0\n"
+                "while not os.path.exists(os.environ['TEST_AGE_GATE']) and time.monotonic() < deadline:\n"
+                "    time.sleep(0.01)\n"
+                "os.execv(os.environ['TEST_REAL_AGE'], [os.environ['TEST_REAL_AGE']] + sys.argv[1:])\n",
+                encoding="utf-8",
+            )
+            age_gate.chmod(0o755)
+            c_env = self._env(src_st, src_conf, mock_bin=c_bin)
+            c_env.update({"TEST_REAL_AGE": shutil.which("age"), "TEST_AGE_GATE": str(gate)})
+            cprocs = [
+                subprocess.Popen(
+                    [BACKUP, "create", str(c_dir / f"a{i}.age"), "-r", pub],
+                    env=c_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                for i in range(4)
+            ]
+            couts = []
+            try:
+                deadline = time.monotonic() + 10.0
+                while sum(1 for p in cprocs if p.poll() is not None) < 3 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                gate.write_text("go\n", encoding="utf-8")
+                for p in cprocs:
+                    _, err = p.communicate(timeout=10)
+                    couts.append((p.returncode, err))
+            finally:
+                if not gate.exists():
+                    gate.write_text("go\n", encoding="utf-8")
+                for p in cprocs:
+                    if p.poll() is None:
+                        p.kill()
+                        p.communicate()
+                    else:
+                        for s in (p.stdout, p.stderr):
+                            if s is not None:
+                                s.close()
+            self.assertEqual(sum(1 for rc, _ in couts if rc == 0), 1)
+            self.assertFalse(any("Traceback" in err for _, err in couts))
             self.assertEqual(len(list(c_dir.iterdir())), 1)
 
     def test_signal_interruption_cleans_up_no_leaked_plaintext_or_stale_lock(self):
@@ -410,6 +449,96 @@ class TestBackup(unittest.TestCase):
 
                 retry = _run([BACKUP, "restore", str(arc), "-i", key], env=self._env(rst, rconf))
                 self.assertEqual(retry.returncode, 0, retry.stderr)
+
+            # SIGKILL mid-extraction leaves stale lock + staging dir inside state; retry cleans and succeeds.
+            kd = root / "r-sigkill"; kd.mkdir()
+            kst, kconf = kd / "state", kd / "box.conf"
+            kfifo = root / "rf-sigkill"; os.mkfifo(kfifo)
+            k_env = self._env(kst, kconf, mock_bin=wrap_bin)
+            k_env.update({"TEST_REAL_AGE": real_age, "TEST_AGE_FIFO": str(kfifo), "TEST_STAGE_PARENT": str(kd)})
+            kfd = os.open(kfifo, os.O_RDWR | os.O_NONBLOCK)
+            try:
+                pk = subprocess.Popen(
+                    [BACKUP, "restore", str(arc), "-i", key],
+                    env=k_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+                )
+                rdy, _, _ = select.select([kfd], [], [], 5.0)
+                self.assertTrue(rdy and os.read(kfd, 64), "restore did not extract secret before SIGKILL")
+            finally:
+                os.close(kfd)
+            os.killpg(pk.pid, signal.SIGKILL)
+            pk.communicate(timeout=10)
+            self.assertTrue((kst / "install.lock").exists())
+            self.assertTrue(any(kst.rglob("guest_ssh_ed25519")))
+            self.assertEqual([p.name for p in kd.iterdir()], ["state"])
+
+            retry_k = _run([BACKUP, "restore", str(arc), "-i", key], env=self._env(kst, kconf))
+            self.assertEqual(retry_k.returncode, 0, retry_k.stderr)
+            self.assertTrue((kst / "vm/disk.qcow2").is_file() and kconf.is_file())
+            self.assertEqual([p.name for p in kst.iterdir() if p.name.startswith(".")], [])
+            self.assertEqual(sorted(p.name for p in kd.iterdir()), ["box.conf", "state"])
+
+    def test_symlinked_and_omitted_box_conf_and_fs_errors(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            key, pub = _mk_key(d)
+            src_st, src_conf, _ = self._fixture(root / "src")
+            real_conf = root / "dotfiles-box.conf"
+            real_conf.write_text("VM_NAME=test-box\nRAM_MB=3072\n# symlink-sentinel\n", encoding="utf-8")
+            real_conf.chmod(0o640)
+            sym_conf = root / "sym-box.conf"
+            sym_conf.symlink_to(real_conf)
+
+            sym_arc = root / "sym.age"
+            rc = _run([BACKUP, "create", str(sym_arc), "-r", pub], env=self._env(src_st, sym_conf))
+            self.assertEqual(rc.returncode, 0, rc.stderr)
+            sym_dst = root / "sym-dst"; sym_dst.mkdir()
+            rr = _run([BACKUP, "restore", str(sym_arc), "-i", key], env=self._env(sym_dst / "state", sym_dst / "box.conf"))
+            self.assertEqual(rr.returncode, 0, rr.stderr)
+            restored_conf = sym_dst / "box.conf"
+            self.assertTrue(restored_conf.is_file() and not restored_conf.is_symlink())
+            self.assertEqual(restored_conf.read_text(encoding="utf-8"), real_conf.read_text(encoding="utf-8"))
+            self.assertEqual(stat.S_IMODE(restored_conf.stat().st_mode), 0o640)
+
+            # Archive without box.conf warns on restore unless --skip-config is given.
+            noconf_arc = root / "noconf.age"
+            _run([BACKUP, "create", str(noconf_arc), "-r", pub], env=self._env(src_st, root / "missing.conf"), check=True)
+            (root / "nc1").mkdir(); (root / "nc2").mkdir()
+            nc1 = _run([BACKUP, "restore", str(noconf_arc), "-i", key], env=self._env(root / "nc1/state", root / "nc1/box.conf"))
+            self.assertEqual(nc1.returncode, 0, nc1.stderr)
+            self.assertIn("WARN:", nc1.stderr)
+            self.assertIn("box.conf", nc1.stderr)
+            nc2 = _run([BACKUP, "restore", str(noconf_arc), "-i", key, "--skip-config"], env=self._env(root / "nc2/state", root / "nc2/box.conf"))
+            self.assertEqual(nc2.returncode, 0, nc2.stderr)
+            self.assertNotIn("WARN:", nc2.stderr)
+
+            # Extraction ENOSPC and commit OSError report clear space/filesystem errors without traceback or corrupt.
+            fs1 = root / "fs1"; fs1.mkdir()
+            buf1 = io.StringIO()
+            with mock.patch("os.write", side_effect=OSError(errno.ENOSPC, "No space left on device")), \
+                 mock.patch.object(sys, "stderr", buf1):
+                code = backup_mod.main([
+                    "restore", "--state-dir", str(fs1 / "state"), "--box-conf", str(fs1 / "box.conf"),
+                    "--vm-name", "test-box", "--identity", key, str(sym_arc),
+                ])
+            self.assertEqual(code, 1)
+            self.assertIn("not enough free space", buf1.getvalue().lower())
+            self.assertNotIn("corrupt", buf1.getvalue().lower())
+            self.assertNotIn("Traceback", buf1.getvalue())
+            self.assertEqual(list(fs1.iterdir()), [])
+
+            fs2 = root / "fs2"; fs2.mkdir()
+            buf2 = io.StringIO()
+            with mock.patch("shutil.copyfileobj", side_effect=OSError(errno.ENOSPC, "No space left on device")), \
+                 mock.patch.object(sys, "stderr", buf2):
+                code2 = backup_mod.main([
+                    "restore", "--state-dir", str(fs2 / "state"), "--box-conf", str(fs2 / "box.conf"),
+                    "--vm-name", "test-box", "--identity", key, str(sym_arc),
+                ])
+            self.assertEqual(code2, 1)
+            self.assertIn("not enough free space", buf2.getvalue().lower())
+            self.assertNotIn("Traceback", buf2.getvalue())
+            self.assertEqual(list(fs2.iterdir()), [])
 
 
 if __name__ == "__main__":
