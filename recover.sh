@@ -18,7 +18,7 @@
 #   RECOVER_BB_MAX_ATTEMPTS (1), RECOVER_WATCH_INTERVAL (60),
 #   RECOVER_HOST_MIN_FREE_MB (128), RECOVER_GUEST_MIN_FREE_MB (128).
 # Exit codes: 0 healthy/skipped/recovered, 1 error/action failed, 2 bad usage,
-#             3 non-recoverable fault (bad credentials, host port fault, full disk, budget exhausted).
+#             3 non-recoverable fault (iMessage sign-out, bad credentials, host port fault, full disk, budget exhausted).
 set -euo pipefail
 . "$(dirname "$0")/lib/common.sh"
 
@@ -437,6 +437,48 @@ print("signed-in" if data.get("detected_imessage") else "logged-out")
 ' <<<"$1"
 }
 
+GUEST_DISK_FAULT=""
+GUEST_DISK_FREE_MB=""
+
+guest_disk_probe_cmd() {
+  local min_kb=$(( RECOVER_GUEST_MIN_FREE_MB * 1024 ))
+  # shellcheck disable=SC2016
+  printf 'df_full=$({ df -Pk /System/Volumes/Data 2>/dev/null || df -Pk "$HOME" 2>/dev/null || df -Pk / 2>/dev/null; } | awk -v min=%s '\''NR==2 && $4 ~ /^[0-9]+$/ && ($4 + 0) < min { print int($4 / 1024) }'\''); if [ -n "$df_full" ]; then echo "PROBE_DISK_FULL:$df_full"; exit 0; fi' "$min_kb"
+}
+
+guest_disk_error_msg() {
+  local mb="$1"
+  printf "guest disk (/System/Volumes/Data) full or critically low (%s MB free, need at least %s MB); free space inside macOS via './vm.sh ssh' (clean caches/logs/attachments) and run './vm.sh compact', or './vm.sh reset'; not restarting" \
+    "$mb" "$RECOVER_GUEST_MIN_FREE_MB"
+}
+
+# check_guest_disk: checks free space on the guest macOS Data volume over SSH.
+# Sets GUEST_DISK_FAULT and GUEST_DISK_FREE_MB and returns 1 when below threshold; returns 0 otherwise.
+check_guest_disk() {
+  GUEST_DISK_FAULT=""
+  GUEST_DISK_FREE_MB=""
+  (( RECOVER_GUEST_MIN_FREE_MB > 0 )) || return 0
+  [[ -r "$SECRETS/guest_ssh_ed25519" ]] || return 0
+  local out rc=0 cmd
+  cmd="$(guest_disk_probe_cmd)"
+  if have timeout; then
+    out="$(timeout "$RECOVER_SSH_TIMEOUT" "${GSSH[@]}" "$cmd" 2>/dev/null 9>&-)" || rc=$?
+  else
+    out="$("${GSSH[@]}" "$cmd" 2>/dev/null 9>&-)" || rc=$?
+  fi
+  (( rc == 0 )) || return 0
+  case "$out" in
+    *PROBE_DISK_FULL:*)
+      local mb="${out#*PROBE_DISK_FULL:}"
+      mb="${mb%%[^0-9]*}"
+      GUEST_DISK_FREE_MB="${mb:-0}"
+      GUEST_DISK_FAULT="guest disk (/System/Volumes/Data) full or critically low (${GUEST_DISK_FREE_MB} MB free, need at least ${RECOVER_GUEST_MIN_FREE_MB} MB)"
+      return 1
+      ;;
+  esac
+  return 0
+}
+
 # guest_probe_bb: checks guest SSH reachability, guest free disk space, and guest-local BB status.
 # Prints one of: guest-disk-full:<mb> | guest-bb-up | guest-bb-down | guest-auth-err | ssh-auth-err | guest-hung
 guest_probe_bb() {
@@ -444,11 +486,10 @@ guest_probe_bb() {
     echo "ssh-auth-err"
     return 0
   fi
-  local out err_file rc=0 cmd="" min_kb=$(( RECOVER_GUEST_MIN_FREE_MB * 1024 ))
+  local out err_file rc=0 cmd=""
   err_file="$(mktemp)"
-  if (( min_kb > 0 )); then
-    # shellcheck disable=SC2016
-    cmd='df_full=$({ df -Pk "$HOME" 2>/dev/null || df -Pk / 2>/dev/null; } | awk -v min='"$min_kb"' '\''NR==2 && $4 ~ /^[0-9]+$/ && ($4 + 0) < min { print int($4 / 1024) }'\''); [ -n "$df_full" ] && { echo "PROBE_DISK_FULL:$df_full"; exit 0; }; '
+  if (( RECOVER_GUEST_MIN_FREE_MB > 0 )); then
+    cmd="$(guest_disk_probe_cmd); "
   fi
   # shellcheck disable=SC2016
   cmd+='PW="$HOME/Library/Application Support/imessage-box-bb.pw"; [ -r "$PW" ] || { echo PROBE_NOPW; exit 0; }; raw=$(curl -sS -m 5 -G -w "\n%{http_code}" http://127.0.0.1:1234/api/v1/ping --data-urlencode "password@$PW" 2>/dev/null) || { echo PROBE_DOWN; exit 0; }; code=${raw##*$'\''\n'\''}; body=${raw%$'\''\n'\''*}; case "$code" in 200) printf "%s" "$body" | grep -q pong || { echo PROBE_DOWN; exit 0; } ;; 401|403) echo PROBE_AUTH; exit 0 ;; *) echo PROBE_DOWN; exit 0 ;; esac; raw=$(curl -sS -m 5 -G -w "\n%{http_code}" http://127.0.0.1:1234/api/v1/server/info --data-urlencode "password@$PW" 2>/dev/null) || { echo PROBE_DOWN; exit 0; }; code=${raw##*$'\''\n'\''}; body=${raw%$'\''\n'\''*}; case "$code" in 200) printf "%s" "$body" | grep -q '\''"data"[[:space:]]*:[[:space:]]*{'\'' && echo PROBE_UP || echo PROBE_DOWN ;; 401|403) echo PROBE_AUTH ;; *) echo PROBE_DOWN ;; esac'
@@ -693,7 +734,8 @@ handle_outage() {
   case "$gprobe" in
     guest-disk-full:*)
       local gmb="${gprobe#guest-disk-full:}"
-      local msg="guest disk full or critically low (${gmb} MB free, need at least ${RECOVER_GUEST_MIN_FREE_MB} MB); free space inside macOS via './vm.sh ssh' (clean caches/logs/attachments) and run './vm.sh compact', or './vm.sh reset'; not restarting"
+      local msg
+      msg="$(guest_disk_error_msg "$gmb")"
       warn "$msg"
       audit_log "guest-disk-full free_mb=$gmb"
       clear_outage "$now"
@@ -876,12 +918,31 @@ cmd_check() {
         fi
         local info_st=""
         if [[ "$BB_HTTP_CODE" == 200 ]] && info_st="$(bb_info_state "$BB_HTTP_BODY" 2>/dev/null)"; then
-          clear_outage "$now" healthy
+          local faults=()
           if [[ "$info_st" == logged-out ]]; then
-            ok "healthy (BlueBubbles up, iMessage not signed in; not restarting)"
-          else
-            ok "healthy ($VM_NAME pid $vpid, BlueBubbles up)"
+            local signout_msg="iMessage not signed in (BlueBubbles up); run './signin.sh' to sign in; not restarting"
+            warn "$signout_msg"
+            audit_log "imessage-signed-out"
+            faults+=("$signout_msg")
           fi
+          if ! check_guest_disk; then
+            local disk_msg
+            disk_msg="$(guest_disk_error_msg "$GUEST_DISK_FREE_MB")"
+            warn "$disk_msg"
+            audit_log "guest-disk-full free_mb=$GUEST_DISK_FREE_MB"
+            faults+=("$disk_msg")
+          fi
+          if (( ${#faults[@]} > 0 )); then
+            local combined_msg="${faults[0]}"
+            if (( ${#faults[@]} > 1 )); then
+              combined_msg="${faults[0]} | ${faults[1]}"
+            fi
+            clear_outage "$now"
+            record_error "$now" "$combined_msg"
+            return 3
+          fi
+          clear_outage "$now" healthy
+          ok "healthy ($VM_NAME pid $vpid, BlueBubbles up)"
           return 0
         fi
       fi
@@ -1095,6 +1156,17 @@ cmd_status() {
   printf 'budget       %s/%s actions in last %ss\n' "$budget_used" "$RECOVER_BUDGET_MAX" "$RECOVER_BUDGET_WINDOW_S"
   if [[ -d "$STATE_DIR" ]] && ! check_host_disk; then
     printf 'host disk    WARN: %s\n' "$HOST_DISK_FAULT"
+  fi
+  if [[ -d "$STATE_DIR" && "$(cat "$VMD/boot-mode" 2>/dev/null || echo run)" == run ]] && vm_running; then
+    if ! check_guest_disk; then
+      printf 'guest disk   WARN: %s\n' "$GUEST_DISK_FAULT"
+    fi
+    if [[ -r "$SECRETS/bluebubbles-password" && -s "$SECRETS/bluebubbles-password" ]] \
+      && bb_http_get server/info \
+      && [[ "$BB_HTTP_CODE" == 200 ]] \
+      && [[ "$(bb_info_state "$BB_HTTP_BODY" 2>/dev/null || true)" == logged-out ]]; then
+      printf 'iMessage     WARN: iMessage not signed in (run ./signin.sh)\n'
+    fi
   fi
   if have systemctl && systemctl --user cat "${VM_NAME}-recover.timer" >/dev/null 2>&1; then
     printf 'user timer   %s-recover.timer %s, %s\n' "$VM_NAME" \

@@ -231,9 +231,9 @@ The host waits for at least three failed checks over 150 seconds before acting. 
 BlueBubbles over guest SSH before deciding whether to restart the app or the VM. It leaves
 intentionally stopped VMs (`systemctl stop` or `./vm.sh stop`) alone, recovers crashed or
 rebooted `--no-service` VMs automatically, and won't restart on iMessage sign-out or a full
-host or guest disk (reporting the disk fault with recovery steps instead). By default it
+host or guest disk (reporting the fault with recovery steps instead). By default it
 waits five minutes between attempts and allows three attempts per hour, including failed
-ones, and `./recover.sh status` shows the last recovery error. If recovery stopped a manual
+ones, and `./recover.sh status` shows the last error and active disk or sign-out faults. If recovery stopped a manual
 VM but couldn't restart it, the next eligible check will retry (`./recover.sh reset` cancels
 that retry). For a systemd-managed VM, `./recover.sh enable` warns if non-interactive
 restarts aren't configured yet; see `./recover.sh privilege` for permissions scoped to
