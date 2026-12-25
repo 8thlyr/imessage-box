@@ -1835,13 +1835,119 @@ def query_contacts(conn, search=None, limit=100, offset=0):
 
 
 # ------------------------------------------------------- Read-only HTTP API
+def _validate_loopback_host(host):
+    """Return a canonical loopback IP for host, or raise ValueError if non-loopback."""
+    import ipaddress
+
+    raw = (host or "").strip()
+    if not raw:
+        raise ValueError(
+            "refusing to bind DB HTTP server to an empty host "
+            "(loopback only: 127.0.0.1, ::1, or localhost)"
+        )
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    if raw.lower() == "localhost":
+        return "127.0.0.1"
+    if "%" in raw:
+        raise ValueError(
+            f"refusing to bind DB HTTP server to non-loopback host {host!r} "
+            "(loopback only: 127.0.0.1, ::1, or localhost)"
+        )
+    try:
+        ip = ipaddress.ip_address(raw)
+    except ValueError:
+        raise ValueError(
+            f"refusing to bind DB HTTP server to non-loopback host {host!r} "
+            "(loopback only: 127.0.0.1, ::1, or localhost)"
+        ) from None
+    if not ip.is_loopback:
+        raise ValueError(
+            f"refusing to bind DB HTTP server to non-loopback address {host!r} "
+            "(loopback only: 127.0.0.1, ::1, or localhost)"
+        )
+    return str(ip)
+
+
+def _parse_host_header(raw):
+    """Parse an HTTP Host header into (canonical_host, port_or_None), or None if malformed."""
+    import ipaddress
+
+    if not raw or any(ch.isspace() for ch in raw):
+        return None
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end == -1:
+            return None
+        host = raw[1:end]
+        rest = raw[end + 1 :]
+        if not host or "%" in host:
+            return None
+        if not rest:
+            port = None
+        elif rest.startswith(":"):
+            port_str = rest[1:]
+            if not re.fullmatch(r"[1-9][0-9]*", port_str):
+                return None
+            port = int(port_str)
+        else:
+            return None
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            return None
+        if ip.version != 6:
+            return None
+        return str(ip), port
+
+    if ":" in raw:
+        host, port_str = raw.rsplit(":", 1)
+        if ":" in host or not host or not re.fullmatch(r"[1-9][0-9]*", port_str):
+            return None
+        port = int(port_str)
+    else:
+        host = raw
+        port = None
+    return host.lower(), port
+
+
+def _is_valid_loopback_host_header(hosts, bound_host, bound_port):
+    """Return True iff Host headers contain a single loopback host matching bound_port."""
+    import ipaddress
+
+    if len(hosts) != 1:
+        return False
+    parsed = _parse_host_header(hosts[0].strip())
+    if parsed is None:
+        return False
+    host, port = parsed
+    if port is not None and port != bound_port:
+        return False
+    if host == "localhost" or host == bound_host:
+        return True
+    if "%" in host:
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback
+
+
 def _make_threading_http_server():
     import http.server
+    import socket
     import socketserver
 
     class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         daemon_threads = True
         allow_reuse_address = True
+
+        def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
+            bind_host = _validate_loopback_host(server_address[0])
+            if ":" in bind_host:
+                self.address_family = socket.AF_INET6
+            super().__init__((bind_host, server_address[1]), RequestHandlerClass, bind_and_activate)
 
     return ThreadingHTTPServer
 
@@ -1887,7 +1993,18 @@ def make_http_handler(db_path):
             raw = (qs.get(name, [""])[0] or "").strip().lower()
             return raw in ("1", "true", "yes")
 
+        def _check_host(self):
+            hosts = self.headers.get_all("Host") or []
+            bound_host = self.server.server_address[0]
+            bound_port = self.server.server_port
+            if not _is_valid_loopback_host_header(hosts, bound_host, bound_port):
+                self._send_json(403, {"error": "forbidden host"})
+                return False
+            return True
+
         def do_GET(self):
+            if not self._check_host():
+                return
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path.rstrip("/") or "/"
             qs = urllib.parse.parse_qs(parsed.query)
@@ -2009,6 +2126,8 @@ def make_http_handler(db_path):
                 conn.close()
 
         def _reject_write(self):
+            if not self._check_host():
+                return
             self._send_json(405, {"error": "this HTTP API is read-only"})
 
         do_POST = do_PUT = do_DELETE = _reject_write
@@ -2194,7 +2313,7 @@ def build_parser():
     sp = sub.add_parser("rebuild-fts", help="Rebuild the FTS5 index from stored messages")
 
     sp = sub.add_parser("serve", help="Run a local read-only HTTP JSON API")
-    sp.add_argument("--host", default="127.0.0.1")
+    sp.add_argument("--host", default="127.0.0.1", help="Loopback bind address (127.0.0.1, ::1, or localhost)")
     sp.add_argument("--port", type=int, default=1235)
 
     return p
@@ -2238,6 +2357,7 @@ def main(argv=None):
             return 0
 
         if args.cmd == "serve":
+            bind_host = _validate_loopback_host(args.host)
             # Verify DB is readable before binding, or warn if not yet synced
             if not os.path.exists(args.db):
                 print(
@@ -2245,8 +2365,12 @@ def main(argv=None):
                     file=sys.stderr,
                 )
             srv_cls = globals().get("ThreadingHTTPServer") or _make_threading_http_server()
-            srv = srv_cls((args.host, args.port), make_http_handler(args.db))
-            print(f"listening (read-only) on http://{args.host}:{args.port} -> {os.path.abspath(args.db)}", flush=True)
+            srv = srv_cls((bind_host, args.port), make_http_handler(args.db))
+            host_disp = f"[{bind_host}]" if ":" in bind_host else bind_host
+            print(
+                f"listening (read-only) on http://{host_disp}:{srv.server_port} -> {os.path.abspath(args.db)}",
+                flush=True,
+            )
             try:
                 srv.serve_forever()
             except KeyboardInterrupt:
