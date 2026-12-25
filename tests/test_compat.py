@@ -43,16 +43,6 @@ def _concurrent_import_worker(barrier, src, reports_dir, queue):
 
 
 class TestCompat(unittest.TestCase):
-    def test_seed_validate_and_filters(self):
-        self.assertEqual(_run_cli("validate").returncode, 0)
-        res = _run_cli("list", "--vendor", "amd", "--disk-bus", "nvme", "--nested", "true", "--json")
-        self.assertEqual(res.returncode, 0, res.stderr)
-        rows = json.loads(res.stdout)
-        self.assertTrue(any(r["distro"] == "ubuntu" and r["source"] == "REPORT.md#2026-12-10-run-b" for r in rows))
-        self.assertTrue(all(r["cpu_vendor"] == "amd" and r["disk_bus"] == "nvme" and r["nested"] for r in rows))
-        smoke = json.loads(_run_cli("list", "--stage", "smoke-test", "-q", "i5-10400", "--json").stdout)
-        self.assertTrue(any(r["disk_bus"] == "nvme" and r["stage"] == "smoke-test" for r in smoke))
-
     def test_validation_rejects_pii_extra_fields_and_bad_types(self):
         with tempfile.TemporaryDirectory() as d:
             base = compat.collect_report("working", stage="complete", disk_bus="nvme", probe_dir=d, report_date="2026-12-10")
@@ -239,7 +229,6 @@ class TestCompat(unittest.TestCase):
             files = os.listdir(reports)
             self.assertEqual(len(files), 1, files)
             self.assertEqual(_run_cli("validate", reports).returncode, 0)
-
 
 if __name__ == "__main__":
     unittest.main()

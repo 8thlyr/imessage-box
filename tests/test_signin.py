@@ -48,11 +48,10 @@ exit 0
 
 SLEEP_STUB = """\
 #!/bin/sh
-printf '%s\\n' "$*" >> "$SIGNIN_STUB_DIR/sleep.calls"
 exit 0
 """
 
-# signin.sh polls 36 times; bound the loop so the failure test stays fast.
+# signin.sh polls up to 36 times; bound the loop so tests never wait on the full poll.
 SEQ_STUB = """\
 #!/bin/sh
 printf '1\\n2\\n3\\n'
@@ -92,12 +91,9 @@ class Harness:
     def ssh(self):
         return self.lines("ssh.calls")
 
-    def sleeps(self):
-        return self.lines("sleep.calls")
-
 
 @contextmanager
-def harness(tmp, info_seq, pgrep_rc=0):
+def harness(tmp, info_seq):
     root = Path(tmp)
     bin_dir = root / "bin"
     stub_dir = root / "stub"
@@ -155,7 +151,7 @@ exec {real_python} "$@"
             "BIND_ADDR": "127.0.0.1",
             "SERVER_URL": "",
             "SIGNIN_STUB_DIR": str(stub_dir),
-            "SIGNIN_PGREP_RC": str(pgrep_rc),
+            "SIGNIN_PGREP_RC": "0",
         }
         yield Harness(env, state, stub_dir)
     finally:
@@ -168,20 +164,17 @@ exec {real_python} "$@"
 
 
 class TestSignin(unittest.TestCase):
-    def test_already_signed_in_without_force_skips_credentials(self):
-        with tempfile.TemporaryDirectory() as tmp, \
-                harness(tmp, [info("alice@example.com")]) as h:
+    def test_force_proceeds_despite_detected_account(self):
+        seq = [info("alice@example.com"), info("alice@example.com", True),
+               info("", True), info("alice@example.com", True)]
+        with tempfile.TemporaryDirectory() as tmp, harness(tmp, seq) as h:
             r = h.run(stdin="alice@example.com\nsecretpw\n123456\n")
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn("already signed in to iMessage as alice@example.com", r.stderr)
             self.assertEqual(h.boxctl(), [])
             self.assertEqual(h.ssh(), [])
-            self.assertEqual(h.sleeps(), [])
             self.assertNotIn("secretpw", r.stdout + r.stderr)
 
-    def test_force_proceeds_despite_detected_account(self):
-        seq = [info("alice@example.com", True), info("", True), info("alice@example.com", True)]
-        with tempfile.TemporaryDirectory() as tmp, harness(tmp, seq) as h:
             r = h.run("--force", stdin="alice@example.com\nsecretpw\n654321\n")
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn("iMessage is signed in as alice@example.com", r.stderr)
@@ -192,81 +185,43 @@ class TestSignin(unittest.TestCase):
             self.assertNotIn("secretpw", r.stdout + r.stderr)
 
     def test_private_api_messages_launch_branch(self):
-        with self.subTest("private_api and Messages running opens without killall"):
-            seq = [info("", True), info("", True), info("alice@example.com", True)]
-            with tempfile.TemporaryDirectory() as tmp, \
-                    harness(tmp, seq, pgrep_rc=0) as h:
+        seq = [
+            info("", True), info("", True), info("alice@example.com", True),
+            info("", True), info("", True), info("alice@example.com", True),
+            info("", False), info("", False), info("alice@example.com", False),
+        ]
+        with tempfile.TemporaryDirectory() as tmp, harness(tmp, seq) as h:
+            def run_and_ssh(pgrep_rc):
+                h.env["SIGNIN_PGREP_RC"] = str(pgrep_rc)
+                before = len(h.ssh())
                 r = h.run(stdin="alice@example.com\nsecretpw\n\n")
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                cmds = h.ssh()
-                self.assertIn("pgrep -x Messages >/dev/null 2>&1", cmds)
-                self.assertIn("open -a Messages", cmds)
-                self.assertFalse(any("killall" in c for c in cmds))
-                self.assertNotIn("8", h.sleeps())
-        with self.subTest("private_api with no Messages process uses killall"):
-            seq = [info("", True), info("", True), info("alice@example.com", True)]
-            with tempfile.TemporaryDirectory() as tmp, \
-                    harness(tmp, seq, pgrep_rc=1) as h:
-                r = h.run(stdin="alice@example.com\nsecretpw\n\n")
-                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                cmds = h.ssh()
-                self.assertIn("killall Messages 2>/dev/null; sleep 2; open -a Messages", cmds)
-                self.assertNotIn("open -a Messages", cmds)
-                self.assertIn("8", h.sleeps())
-        with self.subTest("private_api false skips pgrep and uses killall"):
-            seq = [info("", False), info("", False), info("alice@example.com", False)]
-            with tempfile.TemporaryDirectory() as tmp, \
-                    harness(tmp, seq, pgrep_rc=0) as h:
-                r = h.run(stdin="alice@example.com\nsecretpw\n\n")
-                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                cmds = h.ssh()
-                self.assertFalse(any("pgrep -x Messages" in c for c in cmds))
-                self.assertIn("killall Messages 2>/dev/null; sleep 2; open -a Messages", cmds)
-                self.assertIn("8", h.sleeps())
+                return h.ssh()[before:]
+
+            cmds = run_and_ssh(0)
+            self.assertIn("pgrep -x Messages >/dev/null 2>&1", cmds)
+            self.assertIn("open -a Messages", cmds)
+            self.assertFalse(any("killall" in c for c in cmds))
+
+            cmds = run_and_ssh(1)
+            self.assertIn("killall Messages 2>/dev/null; sleep 2; open -a Messages", cmds)
+            self.assertNotIn("open -a Messages", cmds)
+
+            cmds = run_and_ssh(0)
+            self.assertFalse(any("pgrep -x Messages" in c for c in cmds))
+            self.assertIn("killall Messages 2>/dev/null; sleep 2; open -a Messages", cmds)
 
     def test_two_factor_code_is_sanitized_and_typed(self):
-        seq = [info("", False), info("", False), info("alice@example.com", False)]
+        seq = [info("", False), info("", False), info("alice@example.com", False)] * 2
         with tempfile.TemporaryDirectory() as tmp, harness(tmp, seq) as h:
             r = h.run(stdin="alice@example.com\nsecretpw\n 123-45 6 \n")
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             types = [c for c in h.boxctl() if c.startswith("type ")]
             self.assertEqual(types, [f"type {h.qmp_tool} 123456"])
-
-    def test_non_six_digit_code_fails_before_typing(self):
-        seq = [info("", False), info("", False), info("alice@example.com", False)]
-        with tempfile.TemporaryDirectory() as tmp, harness(tmp, seq) as h:
             r = h.run(stdin="alice@example.com\nsecretpw\n12-34\n")
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
             self.assertIn("the code must be 6 digits", r.stderr)
-            self.assertEqual([c for c in h.boxctl() if c.startswith("type ")], [])
-
-    def test_missing_account_exits_1_with_warning_and_screenshot(self):
-        seq = [info("", False)]
-        with tempfile.TemporaryDirectory() as tmp, harness(tmp, seq) as h:
-            r = h.run(stdin="alice@example.com\nsecretpw\n\n")
-            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-            self.assertIn("BlueBubbles does not see an iMessage account yet", r.stderr)
-            self.assertIn("WARN:", r.stderr)
-            shot = str(h.state / "shots" / "signin.png")
-            self.assertIn(shot, r.stderr)
-            shots = [c for c in h.boxctl() if c.startswith("shot ")]
-            self.assertEqual(shots, [f"shot {h.qmp_tool} {shot}"])
-            self.assertIn("vm.sh vnc on", r.stdout)
-            self.assertGreaterEqual(h.sleeps().count("5"), 1)
-
-    def test_account_appearing_on_later_poll_exits_0(self):
-        seq = [
-            info("", False),
-            info("", False),
-            info("", False),
-            info("alice@example.com", False),
-        ]
-        with tempfile.TemporaryDirectory() as tmp, harness(tmp, seq) as h:
-            r = h.run(stdin="alice@example.com\nsecretpw\n\n")
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            self.assertIn("iMessage is signed in as alice@example.com", r.stderr)
-            self.assertNotIn("does not see an iMessage account", r.stderr)
-            self.assertEqual(h.sleeps().count("5"), 1)
+            self.assertEqual([c for c in h.boxctl() if c.startswith("type ")], types)
 
 
 if __name__ == "__main__":

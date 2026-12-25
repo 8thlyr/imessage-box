@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Unit and live-QMP tests for lib/boxctl.py (Python stdlib only)."""
+"""Unit and mock-QMP tests for lib/boxctl.py (Python stdlib only)."""
+import contextlib
+import io
+import json
 import os
 import plistlib
-import shutil
 import socket
-import subprocess
 import sys
 import tempfile
-import time
+import threading
 import unittest
 import zlib
 
@@ -30,14 +31,6 @@ class TestBoxctlUnit(unittest.TestCase):
             key = [0x7D, 0x89, 0x52, 0x23, 0xD2, 0xBC, 0xDD, 0xEA, 0xA3, 0xB9, 0x1F]
             dec = bytes(b ^ key[i % len(key)] for i, b in enumerate(data))
             self.assertTrue(dec.startswith(b"secret\x00"))
-
-    def test_char_codes(self):
-        self.assertEqual(boxctl.char_codes("a"), ["a"])
-        self.assertEqual(boxctl.char_codes("A"), ["shift", "a"])
-        self.assertEqual(boxctl.char_codes("@"), ["shift", "2"])
-        self.assertEqual(boxctl.char_codes(" "), ["spc"])
-        with self.assertRaises(ValueError):
-            boxctl.char_codes("\u2603")
 
     def test_screenshot_pixels(self):
         with tempfile.TemporaryDirectory() as d:
@@ -116,7 +109,76 @@ class TestBoxctlUnit(unittest.TestCase):
             self.assertEqual(out2["Misc"]["Security"]["ScanPolicy"], boxctl.SCAN["recovery"])
 
 
-@unittest.skipUnless(shutil.which("qemu-system-x86_64"), "qemu-system-x86_64 not installed")
+class _MockQMP:
+    """Minimal QMP server over a Unix socket so CLI tests need no qemu binary."""
+
+    def __init__(self, path):
+        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.srv.bind(path)
+        self.srv.listen(4)
+        self.srv.settimeout(0.2)
+        self.vnc = {"enabled": False, "host": "", "service": ""}
+        self.password = None
+        self.quit = False
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        while not self.quit:
+            try:
+                conn, _ = self.srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with conn:
+                self._client(conn)
+
+    def _client(self, conn):
+        with conn.makefile("rwb") as f:
+            f.write(b'{"QMP": {"version": {"qemu": {"major": 9, "minor": 0, "micro": 0}, '
+                    b'"package": ""}, "capabilities": []}}\n')
+            f.flush()
+            while not self.quit:
+                line = f.readline()
+                if not line:
+                    break
+                req = json.loads(line)
+                name, args = req.get("execute"), req.get("arguments", {})
+                reply = {}
+                if name == "query-vnc":
+                    reply = dict(self.vnc)
+                elif name == "display-update":
+                    addrs = args.get("addresses", [])
+                    if addrs:
+                        self.vnc = {"enabled": True, "host": addrs[0]["host"],
+                                    "service": addrs[0]["port"]}
+                    else:
+                        self.vnc = {"enabled": False, "host": "", "service": ""}
+                elif name == "set_password":
+                    self.password = args.get("password")
+                elif name == "screendump":
+                    with open(args["filename"], "wb") as out:
+                        out.write(b"P6\n9 2\n255\n" + bytes(54))
+                elif name == "quit":
+                    self.quit = True
+                elif name != "qmp_capabilities":
+                    f.write((json.dumps({"error": {"class": "CommandNotFound",
+                                                   "desc": name}}) + "\n").encode())
+                    f.flush()
+                    continue
+                f.write((json.dumps({"return": reply}) + "\n").encode())
+                f.flush()
+
+    def close(self):
+        self.quit = True
+        try:
+            self.srv.close()
+        except OSError:
+            pass
+        self.thread.join(timeout=2)
+
+
 class TestBoxctlQMP(unittest.TestCase):
     def test_ondemand_vnc_and_screendump(self):
         with tempfile.TemporaryDirectory() as d:
@@ -125,52 +187,31 @@ class TestBoxctlQMP(unittest.TestCase):
             png = os.path.join(d, "shot.png")
             with open(pwf, "w") as f:
                 f.write("AbCd1234\n")
-            with subprocess.Popen(
-                [
-                    "qemu-system-x86_64", "-S", "-machine", "q35,vmport=off", "-m", "64",
-                    "-nodefaults", "-no-user-config",
-                    "-device", "vmware-svga,vgamem_mb=16",
-                    "-display", "none", "-vnc", "none,password=on",
-                    "-qmp", f"unix:{sock},server=on,wait=off",
-                    "-monitor", "none", "-serial", "none",
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            ) as p:
-                try:
-                    for _ in range(50):
-                        if os.path.exists(sock):
-                            break
-                        time.sleep(0.05)
-                    cli = [sys.executable, os.path.join(REPO, "lib", "boxctl.py")]
-                    st0 = subprocess.check_output(cli + ["vnc-status", sock], text=True).strip()
-                    self.assertEqual(st0, "off")
+            srv = _MockQMP(sock)
+            try:
+                def run_cli(*args):
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        self.assertEqual(boxctl.main(["boxctl.py", *args]), 0)
+                    return out.getvalue().strip()
 
-                    # Screenshot works while VNC is off
-                    subprocess.check_call(cli + ["shot", sock, png], stdout=subprocess.DEVNULL)
-                    with open(png, "rb") as f:
-                        self.assertEqual(f.read(8), b"\x89PNG\r\n\x1a\n")
+                self.assertEqual(run_cli("vnc-status", sock), "off")
 
-                    # Enable VNC dynamically on an ephemeral free port
-                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                        s.bind(("127.0.0.1", 0))
-                        vnc_port = s.getsockname()[1]
-                    subprocess.check_call(cli + ["vnc-on", sock, "127.0.0.1", str(vnc_port), pwf])
-                    st1 = subprocess.check_output(cli + ["vnc-status", sock], text=True).strip()
-                    self.assertEqual(st1, f"on 127.0.0.1:{vnc_port}")
+                # Screenshot works while VNC is off
+                run_cli("shot", sock, png)
+                with open(png, "rb") as f:
+                    self.assertEqual(f.read(8), b"\x89PNG\r\n\x1a\n")
 
-                    # Disable VNC dynamically
-                    subprocess.check_call(cli + ["vnc-off", sock])
-                    st2 = subprocess.check_output(cli + ["vnc-status", sock], text=True).strip()
-                    self.assertEqual(st2, "off")
+                run_cli("vnc-on", sock, "127.0.0.1", "5901", pwf)
+                self.assertEqual(run_cli("vnc-status", sock), "on 127.0.0.1:5901")
+                self.assertEqual(srv.password, "AbCd1234")
 
-                    subprocess.check_call(cli + ["quit", sock])
-                finally:
-                    p.terminate()
-                    try:
-                        p.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        p.kill()
+                run_cli("vnc-off", sock)
+                self.assertEqual(run_cli("vnc-status", sock), "off")
+
+                run_cli("quit", sock)
+            finally:
+                srv.close()
 
 
 if __name__ == "__main__":

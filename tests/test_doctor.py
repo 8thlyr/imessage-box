@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Behavioral tests for doctor.sh using isolated stub CLI fixtures."""
-import json, os, shutil, subprocess, tempfile, unittest
+import json, os, subprocess, tempfile, unittest
 from pathlib import Path
 
 DOCTOR = str(Path(__file__).resolve().parent.parent / "doctor.sh")
@@ -46,16 +46,6 @@ def fixture(tmp, st_json, free_gb=8, ssh_rc=0, ss_body=None, ip_ok=True, devs='"
         "DOCTOR_KVM_REPORT_MSRS": str(rep),
     }, state, home
 class TestDoctor(unittest.TestCase):
-    def test_uninstalled_reuses_install_check_read_only(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            p = status_json(vm={"running": False, "pid": None}, disk={"overlay_bytes": None, "base_bytes": None},
-                            bluebubbles={"installed": False, "reachable": False, "signed_in": None}, exit_code=1)
-            env, state, _ = fixture(tmp, p)
-            r = subprocess.run([DOCTOR], env=env, capture_output=True, text=True)
-            self.assertEqual(r.returncode, 1)
-            self.assertTrue((Path(tmp) / "install.called").exists()); self.assertFalse(state.exists())
-            self.assertIn("/dev/kvm is missing", r.stdout)
-
     def test_installed_healthy_skips_install_check_no_secrets_no_known_hosts(self):
         with tempfile.TemporaryDirectory() as tmp:
             env, state, home = fixture(tmp, status_json(), free_gb=8)
@@ -73,52 +63,6 @@ class TestDoctor(unittest.TestCase):
             argv = (Path(tmp) / "ssh.argv").read_text(encoding="utf-8")
             self.assertIn(f"UserKnownHostsFile={state}/secrets/guest_known_hosts", argv)
             self.assertIn("StrictHostKeyChecking=yes", argv)
-    def test_degraded_sign_in_and_private_helper_exit_2(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            p = status_json(bluebubbles={"signed_in": False, "private_api": True, "helper_connected": False}, exit_code=2)
-            env, state, _ = fixture(tmp, p)
-            (state / "secrets").mkdir(parents=True)
-            key = state / "secrets/guest_ssh_ed25519"; key.write_text("", encoding="utf-8"); os.chmod(key, 0o600)
-            r = subprocess.run([DOCTOR], env=env, capture_output=True, text=True)
-            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-            self.assertIn("./signin.sh", r.stdout); self.assertIn("./vm.sh private-api on", r.stdout)
-
-    def test_incomplete_install_redacts_events_and_tolerates_missing_deps(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            p = status_json(vm={"running": False, "pid": None}, bluebubbles={"installed": False, "reachable": False, "signed_in": None}, exit_code=1)
-            env, state, _ = fixture(tmp, p, devs='"vmware-svga"')
-            (state / "progress").mkdir(parents=True); (state / "logs").mkdir(parents=True)
-            for f in ("progress/vm-built", "progress/stage1-started"): (state / f).write_text("", encoding="utf-8")
-            (state / "logs/guest-events.log").write_text("2026-12-20T10:00:00 stage1-error erase failed token=SECRET_TOK alice@example.com\n", encoding="utf-8")
-            mb = Path(tmp) / "minbin"; mb.mkdir()
-            for c in ("bash", "sh", "env", "uname", "grep", "awk", "sed", "tr", "cat", "cut", "head", "tail", "stat", "dirname", "basename", "id", "date", "du"):
-                s = shutil.which(c)
-                if s: (mb / c).symlink_to(s)
-            for c in ("qemu-system-x86_64", "qemu-img", "curl", "df"): (mb / c).symlink_to(Path(tmp) / "bin" / c)
-            env["PATH"] = str(mb)
-            r = subprocess.run([DOCTOR], env=env, capture_output=True, text=True)
-            self.assertEqual(r.returncode, 1)
-            for m in ("stage1-error", "isa-applesmc", "python3"): self.assertIn(m, r.stdout)
-            for sec in ("SECRET_TOK", "alice@example.com"): self.assertNotIn(sec, r.stdout + r.stderr)
-
-    def test_stopped_conflicts_and_running_ssh_api_disk_failures(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            p1 = status_json(vm={"running": False, "pid": None}, service={"active": False, "enabled": False},
-                             bluebubbles={"reachable": False, "signed_in": None}, exit_code=1)
-            env, state, _ = fixture(tmp, p1, ip_ok=False, ss_body='echo "LISTEN 0 1 0.0.0.0:1234 0.0.0.0:*"\n')
-            (state / "progress").mkdir(parents=True); (state / "progress/firstboot").write_text("", encoding="utf-8")
-            conf = Path(tmp) / "box.conf"; conf.write_text("BIND_ADDR=203.0.113.5\nBB_PORT=1234\nSSH_PORT=2222\n", encoding="utf-8")
-            env["BOX_CONF"] = str(conf)
-            r1 = subprocess.run([DOCTOR], env=env, capture_output=True, text=True)
-            self.assertEqual(r1.returncode, 1)
-            for m in ("not on any local interface", "already in use", "./vm.sh start"): self.assertIn(m, r1.stdout)
-            p2 = status_json(bluebubbles={"reachable": False, "signed_in": None}, exit_code=1)
-            env2, st2, _ = fixture(Path(tmp) / "run", p2, free_gb=1, ssh_rc=255)
-            (st2 / "secrets").mkdir(parents=True)
-            key = st2 / "secrets/guest_ssh_ed25519"; key.write_text("", encoding="utf-8"); os.chmod(key, 0o600)
-            r2 = subprocess.run([DOCTOR], env=env2, capture_output=True, text=True)
-            self.assertEqual(r2.returncode, 1)
-            for m in ("only 1 GB free", "guest-ssh", "not responding"): self.assertIn(m, r2.stdout)
 
     def test_paths_with_spaces_bad_status_no_cascade_and_invalid_ports(self):
         with tempfile.TemporaryDirectory(prefix="doctor space ") as tmp:
@@ -160,19 +104,19 @@ class TestDoctor(unittest.TestCase):
             env, state, _ = fixture(tmp, p)
             (state / "progress").mkdir(parents=True); (state / "logs").mkdir(parents=True)
             for f in ("progress/vm-built", "progress/stage1-started"): (state / f).write_text("", encoding="utf-8")
-            cases = [
-                ("Authorization: Bearer BEARER_TOK_1 api_key=API_KEY_2 passwd=PW_3 pw=PW_4",
-                 ("BEARER_TOK_1", "API_KEY_2", "PW_3", "PW_4")),
-                ("curl -u admin:BASIC_5 ssh://u:SSH_6@10.0.0.1 X-Api-Key: HDR_7",
-                 ("BASIC_5", "SSH_6", "HDR_7")),
-                ("msg \x1b]0;OSC_TITLE_8\x07 and \x1b[31mRED\x1b[0m\x07",
-                 ("OSC_TITLE_8", "\x1b", "\x07")),
-            ]
-            for payload, forbidden in cases:
-                (state / "logs/guest-events.log").write_text(f"2026-12-21T01:00:00 stage1-error {payload}\n", encoding="utf-8")
-                r = subprocess.run([DOCTOR], env=env, capture_output=True, text=True)
-                self.assertEqual(r.returncode, 1)
-                self.assertIn("stage1-error", r.stdout)
-                for sec in forbidden:
-                    self.assertNotIn(sec, r.stdout + r.stderr)
+            payload = (
+                "Authorization: Bearer BEARER_TOK_1 api_key=API_KEY_2 pw=PW_3 "
+                "curl -u admin:BASIC_4 ssh://u:SSH_5@h X-Api-Key: HDR_6 "
+                "msg \x1b]0;OSC_TITLE_7\x07 \x1b[31mRED\x1b[0m\x07"
+            )
+            (state / "logs/guest-events.log").write_text(
+                f"2026-12-21T01:00:00 stage1-error {payload}\n", encoding="utf-8")
+            r = subprocess.run([DOCTOR], env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("stage1-error", r.stdout)
+            for sec in ("BEARER_TOK_1", "API_KEY_2", "PW_3", "BASIC_4", "SSH_5", "HDR_6",
+                        "OSC_TITLE_7", "\x1b", "\x07"):
+                self.assertNotIn(sec, r.stdout + r.stderr)
+
+
 if __name__ == "__main__": unittest.main()

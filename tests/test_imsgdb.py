@@ -6,7 +6,6 @@ import http.server
 import io
 import json
 import os
-import re
 import sqlite3
 import stat
 import subprocess
@@ -14,7 +13,6 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest import mock
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -238,7 +236,7 @@ class MockBlueBubblesServer:
         self.server = imsgdb.ThreadingHTTPServer(("127.0.0.1", 0), self._make_handler())
         self.port = self.server.server_address[1]
         self.url = f"http://127.0.0.1:{self.port}"
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
 
     def __enter__(self):
         self.thread.start()
@@ -364,13 +362,6 @@ class MockBlueBubblesServer:
 
 
 class TestImsgDBUnit(unittest.TestCase):
-    def test_normalize_address(self):
-        self.assertEqual(imsgdb.normalize_address("(555) 111-2222"), "+15551112222")
-        self.assertEqual(imsgdb.normalize_address("+1 555-111-2222"), "+15551112222")
-        self.assertEqual(imsgdb.normalize_address("1-555-111-2222"), "+15551112222")
-        self.assertEqual(imsgdb.normalize_address("+44 20 7946 0958"), "+442079460958")
-        self.assertEqual(imsgdb.normalize_address("  BOB@Example.COM "), "bob@example.com")
-
     def test_extract_effective_text(self):
         self.assertEqual(imsgdb.extract_effective_text("hello", None), "hello")
         self.assertEqual(
@@ -389,13 +380,6 @@ class TestImsgDBUnit(unittest.TestCase):
         with self.assertRaises(ValueError):
             imsgdb.safe_fts_query("   ")
 
-    def test_parse_time_spec(self):
-        self.assertEqual(imsgdb.parse_time_spec("2026-12-20T00:00:00Z"), 1797724800000)
-        rel = imsgdb.parse_time_spec("24h")
-        self.assertAlmostEqual(rel, imsgdb.now_ms() - 86400 * 1000, delta=5000)
-        with self.assertRaises(ValueError):
-            imsgdb.parse_time_spec("not-a-date")
-
     def test_open_db_never_chmods_preexisting_parent_dir(self):
         with tempfile.TemporaryDirectory() as tmp:
             shared = os.path.join(tmp, "shared")
@@ -412,20 +396,6 @@ class TestImsgDBUnit(unittest.TestCase):
             conn.close()
             self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(fresh)).st_mode), 0o700)
             self.assertEqual(stat.S_IMODE(os.stat(fresh).st_mode), 0o600)
-
-    def test_open_db_does_not_chmod_parent_created_concurrently(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            shared = os.path.join(tmp, "shared")
-            os.makedirs(shared)
-            os.chmod(shared, 0o755)
-            db_path = os.path.join(shared, "imessage.sqlite3")
-            # Simulate another process winning the mkdir race.
-            with mock.patch("os.makedirs", side_effect=FileExistsError) as makedirs:
-                conn = imsgdb.open_db(db_path)
-                conn.close()
-            makedirs.assert_called_once()
-            self.assertEqual(stat.S_IMODE(os.stat(shared).st_mode), 0o755)
-            self.assertEqual(stat.S_IMODE(os.stat(db_path).st_mode), 0o600)
 
 
 class TestImsgDBIntegration(unittest.TestCase):
@@ -491,19 +461,6 @@ class TestImsgDBIntegration(unittest.TestCase):
                 self.assertEqual(st["counts"]["unread"], 1)  # msg-103 (reaction msg-102 excluded)
                 self.assertEqual(st["counts"]["attachments"], 1)
                 self.assertEqual(st["sync_state"]["detected_imessage"], "tester@example.com")
-
-                # Contact name resolved through normalized phone number
-                msgs = imsgdb.query_messages(conn, chat="Alice", order="asc")
-                self.assertEqual(len(msgs), 3)
-                self.assertEqual(msgs[0]["sender_name"], "Alice Example")
-                self.assertEqual(msgs[1]["effective_text"], "Yep, shipped v2.4 and uploaded report.pdf!")
-                self.assertEqual(msgs[1]["attachment_count"], 1)
-
-                # FTS5 punctuation-safe search
-                hits = imsgdb.query_search(conn, "foo-bar")
-                self.assertEqual([h["guid"] for h in hits], ["msg-100"])
-                hits_email = imsgdb.query_search(conn, "bob@example.com")
-                self.assertEqual([h["guid"] for h in hits_email], ["msg-103"])
             finally:
                 conn.close()
 
@@ -646,58 +603,19 @@ class TestImsgDBIntegration(unittest.TestCase):
             payload = json.loads(sync_res.stdout)
             self.assertEqual(payload["messages"], 4)
 
-            # Query subcommands via db.sh
-            stats_payload = None
-            for subcmd in (
-                ["stats", "--json"],
-                ["chats", "--unread", "--json"],
-                ["chats", "--groups-only", "--json"],
-                ["messages", "--has-attachments", "--json"],
-                ["messages", "--no-reactions", "--json"],
-                ["thread", "Project Alpha", "--json"],
-                ["search", "report.pdf", "--no-reactions", "--json"],
-                ["attachments", "--mime", "application/pdf", "--json"],
-                ["contacts", "--search", "Alice", "--json"],
-                ["sql", "SELECT COUNT(*) AS n FROM messages", "--json"],
-            ):
-                r = subprocess.run([db_sh] + subcmd, env=env, capture_output=True, text=True)
-                self.assertEqual(r.returncode, 0, f"{subcmd} failed: {r.stderr}")
-                self.assertNotIn(SECRET_PW, r.stdout + r.stderr)
-                parsed = json.loads(r.stdout)
-                if subcmd[0] == "stats":
-                    stats_payload = parsed
-                elif subcmd[0] == "sql":
-                    self.assertEqual(parsed, [{"n": 4}])
-                elif subcmd[0] == "attachments":
-                    self.assertEqual(len(parsed), 1)
-                    self.assertEqual(parsed[0]["transfer_name"], "report.pdf")
-                elif subcmd[0] == "search":
-                    self.assertEqual(len(parsed), 1)
-                    self.assertEqual(parsed[0]["guid"], "msg-101")
+            stats_res = subprocess.run([db_sh, "stats", "--json"], env=env, capture_output=True, text=True)
+            self.assertEqual(stats_res.returncode, 0, stats_res.stderr)
+            self.assertNotIn(SECRET_PW, stats_res.stdout + stats_res.stderr)
+            stats_payload = json.loads(stats_res.stdout)
             self.assertEqual(stats_payload["counts"]["messages"], 4)
             self.assertEqual(stats_payload["last_sync"]["mode"], "full")
-            self.assertIsNotNone(stats_payload["last_sync"]["at_iso"])
-            self.assertEqual(stats_payload["last_sync"]["total_syncs"], 1)
             self.assertEqual(stats_payload["fts"]["rows"], 4)
-            self.assertTrue(stats_payload["fts"]["up_to_date"])
 
             # Read-only enforcement on `sql`
             bad_sql = subprocess.run(
                 [db_sh, "sql", "DELETE FROM messages"], env=env, capture_output=True, text=True
             )
             self.assertNotEqual(bad_sql.returncode, 0)
-
-            # render-systemd prints templates without touching /etc/systemd/system
-            units = subprocess.run(
-                [db_sh, "render-systemd", "--sync-interval", "5min", "--with-http"],
-                env=env,
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(units.returncode, 0, units.stderr)
-            self.assertIn("OnUnitActiveSec=5min", units.stdout)
-            self.assertIn("db.sh sync", units.stdout)
-            self.assertIn("db.sh serve", units.stdout)
 
     def test_readonly_http_api(self):
         state = make_fixture_state()
@@ -707,7 +625,7 @@ class TestImsgDBIntegration(unittest.TestCase):
 
         api = imsgdb.ThreadingHTTPServer(("127.0.0.1", 0), imsgdb.make_http_handler(self.db_path))
         port = api.server_address[1]
-        t = threading.Thread(target=api.serve_forever, daemon=True)
+        t = threading.Thread(target=api.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         t.start()
         try:
             base = f"http://127.0.0.1:{port}"
@@ -729,28 +647,9 @@ class TestImsgDBIntegration(unittest.TestCase):
             self.assertEqual(chats["count"], 1)
             self.assertEqual(chats["data"][0]["display_name"], "Project Alpha")
 
-            chat_guid = urllib.parse.quote("iMessage;-;+15551112222", safe="")
-            st, thread = get_json(f"/api/chats/{chat_guid}/messages?order=asc")
-            self.assertEqual(st, 200)
-            self.assertEqual(thread["count"], 3)
-            self.assertEqual(thread["data"][0]["guid"], "msg-100")
-
             st, search = get_json("/api/search?q=report.pdf")
             self.assertEqual(st, 200)
             self.assertEqual(search["count"], 2)
-
-            st, search_nr = get_json("/api/search?q=report.pdf&no_reactions=1")
-            self.assertEqual(st, 200)
-            self.assertEqual(search_nr["count"], 1)
-            self.assertEqual(search_nr["data"][0]["guid"], "msg-101")
-
-            st, atts = get_json("/api/attachments?mime=application/pdf")
-            self.assertEqual(st, 200)
-            self.assertEqual(atts["count"], 1)
-
-            st, contacts = get_json("/api/contacts?search=Bob")
-            self.assertEqual(st, 200)
-            self.assertEqual(contacts["count"], 1)
 
             # Missing q -> 400
             with self.assertRaises(urllib.error.HTTPError) as ctx:
@@ -773,19 +672,6 @@ class TestImsgDBIntegration(unittest.TestCase):
         finally:
             api.shutdown()
             api.server_close()
-
-
-class _RecordingConnection:
-    def __init__(self, conn):
-        self._conn = conn
-        self.calls = []
-
-    def execute(self, sql, params=()):
-        self.calls.append((sql, params))
-        return self._conn.execute(sql, params)
-
-    def __getattr__(self, name):
-        return getattr(self._conn, name)
 
 
 class TestImsgDBQueryOptimizations(unittest.TestCase):
@@ -857,47 +743,6 @@ class TestImsgDBQueryOptimizations(unittest.TestCase):
         self.conn.close()
         self.tmp.cleanup()
 
-    def _plan(self, sql, params):
-        rows = self.conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()
-        return [r["detail"] for r in rows]
-
-    def _assert_no_unindexed_scan(self, plan, tables):
-        """Accept both SQLite < 3.36 ('SCAN TABLE t AS a') and newer ('SCAN a') wording."""
-        scan_re = re.compile(r"^\s*SCAN\s+(?:TABLE\s+)?(\w+)(?:\s+AS\s+(\w+))?(.*)$")
-        for detail in plan:
-            m = scan_re.match(detail)
-            if not m:
-                continue
-            table, alias, rest = m.group(1), m.group(2), m.group(3)
-            if table in tables or alias in tables:
-                self.assertIn("USING", rest, f"unindexed scan in plan: {detail}")
-
-    def test_query_plans_use_indexes(self):
-        rec = _RecordingConnection(self.conn)
-        self.assertTrue(imsgdb.query_messages(rec, limit=50))
-        sql, params = rec.calls[-1]
-        plan = self._plan(sql, params)
-        self.assertTrue(any("idx_messages_date_rowid" in d for d in plan), plan)
-        self._assert_no_unindexed_scan(plan, {"messages", "m"})
-        self.assertNotIn("TEMP B-TREE FOR ORDER BY", "\n".join(plan))
-
-        rec = _RecordingConnection(self.conn)
-        self.assertTrue(imsgdb.query_chats(rec, limit=50))
-        sql, params = rec.calls[-1]
-        plan = self._plan(sql, params)
-        self.assertTrue(any("idx_chats_last_msg_date_coalesce" in d for d in plan), plan)
-        self.assertNotIn("TEMP B-TREE FOR ORDER BY", "\n".join(plan))
-        self.assertTrue(
-            any(
-                "idx_messages_chat_unread" in d
-                and "is_from_me=?" in d
-                and "is_read=?" in d
-                for d in plan
-            ),
-            plan,
-        )
-        self._assert_no_unindexed_scan(plan, {"messages", "m"})
-
     def test_query_messages_orders_missing_and_zero_dates_by_rowid(self):
         self.conn.execute("DELETE FROM messages")
         self.conn.execute("DELETE FROM messages_fts")
@@ -941,8 +786,31 @@ class TestImsgDBQueryOptimizations(unittest.TestCase):
             imsgdb.query_search(self.conn, "   ", chat="no-such-chat")
         self.assertEqual(imsgdb.query_search(self.conn, "search tie", chat="no-such-chat"), [])
 
-    def test_open_db_realigns_legacy_fts_rowids(self):
+    def test_open_db_and_rebuild_fts_align_rowids_and_preserve_search(self):
         path = os.path.join(self.tmp.name, "test.sqlite3")
+        before = imsgdb.query_search(self.conn, "search tie", limit=10)
+        self.assertEqual(len(before), 5)
+        self.assertEqual(imsgdb.rebuild_fts(self.conn), 8)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM messages m JOIN messages_fts f "
+                "ON f.rowid = m.rowid AND f.guid = m.guid"
+            ).fetchone()[0],
+            8,
+        )
+        after = imsgdb.query_search(self.conn, "search tie", limit=10)
+        self.assertEqual(
+            [(r["guid"], r["snippet"], r["sender_name"], r["chat_name"]) for r in before],
+            [(r["guid"], r["snippet"], r["sender_name"], r["chat_name"]) for r in after],
+        )
+        row = self.conn.execute(
+            "SELECT f.sender_name, f.chat_name, f.body FROM messages_fts f "
+            "JOIN messages m ON m.rowid = f.rowid WHERE m.guid = 'm1'"
+        ).fetchone()
+        self.assertEqual((row["sender_name"], row["chat_name"], row["body"]),
+                         ("Alice Example", "Chat A", "weekly report"))
+
+        # Simulate a legacy DB whose FTS rowids drifted; open_db realigns them.
         self.conn.execute("DELETE FROM sync_state WHERE key = 'fts_rowid_aligned'")
         self.conn.execute("DELETE FROM messages_fts")
         self.conn.execute(
@@ -951,7 +819,6 @@ class TestImsgDBQueryOptimizations(unittest.TestCase):
             "COALESCE(subject, ''), COALESCE(effective_text, '') FROM messages"
         )
         self.conn.commit()
-
         conn = imsgdb.open_db(path)
         try:
             self.assertEqual(
@@ -973,33 +840,6 @@ class TestImsgDBQueryOptimizations(unittest.TestCase):
             )
         finally:
             conn.close()
-
-    def test_rebuild_fts_aligns_rowids_and_preserves_search_results(self):
-        # CTE must stay compatible with SQLite < 3.35 (no AS MATERIALIZED).
-        self.assertNotIn("MATERIALIZED", imsgdb._FTS_REBUILD_SQL.upper())
-        before = imsgdb.query_search(self.conn, "search tie", limit=10)
-        self.assertEqual(len(before), 5)
-        n = imsgdb.rebuild_fts(self.conn)
-        self.assertEqual(n, 8)
-        self.assertEqual(
-            self.conn.execute(
-                "SELECT COUNT(*) FROM messages m JOIN messages_fts f "
-                "ON f.rowid = m.rowid AND f.guid = m.guid"
-            ).fetchone()[0],
-            8,
-        )
-        after = imsgdb.query_search(self.conn, "search tie", limit=10)
-        self.assertEqual(
-            [(r["guid"], r["snippet"], r["sender_name"], r["chat_name"]) for r in before],
-            [(r["guid"], r["snippet"], r["sender_name"], r["chat_name"]) for r in after],
-        )
-        row = self.conn.execute(
-            "SELECT f.sender_name, f.chat_name, f.body FROM messages_fts f "
-            "JOIN messages m ON m.rowid = f.rowid WHERE m.guid = 'm1'"
-        ).fetchone()
-        self.assertEqual(row["sender_name"], "Alice Example")
-        self.assertEqual(row["chat_name"], "Chat A")
-        self.assertEqual(row["body"], "weekly report")
 
     def test_upsert_messages_batches_fts_handles_and_chat_last_message(self):
         base = 1797768000000

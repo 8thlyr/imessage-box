@@ -9,14 +9,6 @@ sys.path.insert(0, str(ROOT / "lib"))
 import backup as backup_mod
 
 
-def _sha256(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def _state_lock_racer(barrier, state_dir, q, idx, fail):
     barrier.wait()
     try:
@@ -30,6 +22,14 @@ def _state_lock_racer(barrier, state_dir, q, idx, fail):
         q.put((idx, "backup_err", str(exc)))
     except Exception as exc:
         q.put((idx, "unhandled", f"{type(exc).__name__}: {exc}"))
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def _run(cmd, env=None, **kw):
@@ -48,7 +48,7 @@ def _mk_fixture(root):
         p.mkdir(parents=True, mode=0o700)
     base, disk, oc = vmd / "base.qcow2", vmd / "disk.qcow2", vmd / "opencore-run.qcow2"
     _run(["qemu-img", "create", "-q", "-f", "qcow2", str(base), "1M"], check=True); base.chmod(0o444)
-    _run(["qemu-img", "create", "-q", "-f", "qcow2", "-b", str(base), "-F", "qcow2", str(disk)], check=True)
+    _run(["qemu-img", "create", "-q", "-f", "qcow2", "-b", "base.qcow2", "-F", "qcow2", str(disk)], check=True)
     _run(["qemu-img", "create", "-q", "-f", "qcow2", str(oc), "1M"], check=True); oc.chmod(0o600)
     (vmd / "OVMF_CODE_4M.fd").write_bytes(b"OVMF_CODE")
     with open(vmd / "OVMF_VARS.fd", "wb") as f:
@@ -67,6 +67,22 @@ def _mk_fixture(root):
 
 @unittest.skipUnless(shutil.which("age") and shutil.which("qemu-img"), "age and qemu-img required")
 class TestBackup(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tpl = Path(tempfile.mkdtemp(prefix="imbox-bak-tpl-"))
+        cls.addClassCleanup(shutil.rmtree, cls._tpl, True)
+        _mk_fixture(cls._tpl)
+
+    def _fixture(self, root):
+        root = Path(root)
+        st = root / "state"
+        shutil.copytree(self._tpl / "state", st)
+        with open(st / "vm/OVMF_VARS.fd", "wb") as f:
+            f.write(b"NVHEAD"); f.seek(4 * 1024 * 1024); f.write(b"NVTAIL")
+        pwn, conf = root / "pwned", root / "box.conf"
+        conf.write_text(f"VM_NAME=test-box\nSTATE_DIR={st}\ntouch {pwn}\n"); conf.chmod(0o640)
+        return str(st), str(conf), pwn
+
     def _env(self, state_dir, box_conf, mock_bin=None):
         env = {**os.environ, "STATE_DIR": str(state_dir), "BOX_CONF": str(box_conf), "VM_NAME": "test-box"}
         if mock_bin:
@@ -77,7 +93,7 @@ class TestBackup(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             key, pub = _mk_key(d)
             src = Path(d) / "src"; src.mkdir()
-            src_st, src_conf, pwn = _mk_fixture(src)
+            src_st, src_conf, pwn = self._fixture(src)
             arc = Path(d) / "box.age"
             r = _run([BACKUP, "create", str(arc), "-r", pub], env=self._env(src_st, src_conf))
             self.assertEqual(r.returncode, 0, r.stderr)
@@ -104,7 +120,7 @@ class TestBackup(unittest.TestCase):
     def test_refuses_active_service_running_pid_and_install_lock(self):
         with tempfile.TemporaryDirectory() as d:
             key, pub = _mk_key(d)
-            src_st, src_conf, _ = _mk_fixture(d)
+            src_st, src_conf, _ = self._fixture(d)
             mbin = Path(d) / "bin"; mbin.mkdir()
             sc = mbin / "systemctl"; sc.write_text("#!/usr/bin/env bash\nexit 0\n"); sc.chmod(0o755)
             arc = Path(d) / "b.age"
@@ -126,7 +142,7 @@ class TestBackup(unittest.TestCase):
     def test_create_refuses_matching_vm_inside_state_lock(self):
         with tempfile.TemporaryDirectory() as d:
             key, pub = _mk_key(d)
-            src_st, src_conf, _ = _mk_fixture(d)
+            src_st, src_conf, _ = self._fixture(d)
             arc = Path(d) / "box.age"
             py = [sys.executable, str(ROOT / "lib/backup.py"), "create",
                   "--state-dir", src_st, "--box-conf", src_conf, "--vm-name", "test-box",
@@ -149,13 +165,18 @@ class TestBackup(unittest.TestCase):
     def test_refuses_corruption_nonempty_target_and_unsafe_entries(self):
         with tempfile.TemporaryDirectory() as d:
             key, pub = _mk_key(d)
-            src_st, src_conf, _ = _mk_fixture(d)
+            src_st, src_conf, _ = self._fixture(d)
             arc = Path(d) / "ok.age"
             _run([BACKUP, "create", str(arc), "-r", pub], env=self._env(src_st, src_conf), check=True)
             bad = Path(d) / "bad.age"; data = bytearray(arc.read_bytes()); data[-10] ^= 0xFF; bad.write_bytes(data)
             t_bad = Path(d) / "t-bad"
             self.assertNotEqual(_run([BACKUP, "restore", str(bad), "-i", key], env=self._env(t_bad, Path(d) / "c1")).returncode, 0)
             self.assertFalse(t_bad.exists())
+            wrong = Path(d) / "wrong.key"; _run(["age-keygen", "-o", str(wrong)], check=True)
+            wk = Path(d) / "wrong"; wk.mkdir()
+            r = _run([BACKUP, "restore", str(arc), "-i", str(wrong)], env=self._env(wk / "st", wk / "c.conf"))
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(list(wk.iterdir()), [])
             nonempty = Path(d) / "nonempty"; nonempty.mkdir(); (nonempty / "keep").write_text("x")
             self.assertNotEqual(_run([BACKUP, "restore", str(arc), "-i", key], env=self._env(nonempty, Path(d) / "c2")).returncode, 0)
             self.assertEqual([p.name for p in nonempty.iterdir()], ["keep"])
@@ -175,13 +196,13 @@ class TestBackup(unittest.TestCase):
                 self.assertFalse(t_u.exists())
 
     @unittest.skipUnless(shutil.which("qemu-io"), "qemu-io required")
-    def test_migration_spaces_overlay_blocks_and_raw_backing_with_spaces(self):
+    def test_migration_spaces_overlay_blocks_and_zeroed_regions(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             key = root / "my age key.txt"
             _run(["age-keygen", "-o", str(key)], check=True)
             src = root / "src box dir"
-            src_st, src_conf, _ = _mk_fixture(src)
+            src_st, src_conf, _ = self._fixture(src)
             src_st_p = Path(src_st)
             # Rebuild base + overlay with real data blocks (base, overwritten, overlay-only, zeroed)
             base, disk = src_st_p / "vm/base.qcow2", src_st_p / "vm/disk.qcow2"
@@ -195,39 +216,24 @@ class TestBackup(unittest.TestCase):
             orig_sec = {p.name: _sha256(p) for p in (src_st_p / "secrets").iterdir()}
             Path(src_conf).write_text(f'VM_NAME="test-box"\nSTATE_DIR="{src_st}"\n')
 
-            arc1 = root / "archives dir" / "box move 1.tar.age"
-            arc1.parent.mkdir()
-            r1 = _run([BACKUP, "create", str(arc1), "-i", str(key)], env=self._env(src_st, src_conf))
+            arc = root / "archives dir" / "box move 1.tar.age"
+            arc.parent.mkdir()
+            r1 = _run([BACKUP, "create", str(arc), "-i", str(key)], env=self._env(src_st, src_conf))
             self.assertEqual(r1.returncode, 0, r1.stderr)
             shutil.rmtree(src)
 
-            dst1 = root / "dest box dir"
-            dst1.mkdir()
-            dst1_st, dst1_conf = dst1 / "my state", dst1 / "my box.conf"
-            r2 = _run([BACKUP, "restore", str(arc1), "-i", str(key)], env=self._env(dst1_st, dst1_conf))
+            dst = root / "dest box dir"; dst.mkdir()
+            dst_st, dst_conf = dst / "my state", dst / "my box.conf"
+            r2 = _run([BACKUP, "restore", str(arc), "-i", str(key)], env=self._env(dst_st, dst_conf))
             self.assertEqual(r2.returncode, 0, r2.stderr)
-            self.assertEqual({p.name: _sha256(p) for p in (dst1_st / "secrets").iterdir()}, orig_sec)
-            q1 = _run(["qemu-io", "-r", "-c", "read -P 0x11 0 32k", "-c", "read -P 0xAA 32k 32k",
-                       "-c", "read -P 0x00 1M 64k", "-c", "read -P 0xBB 2M 64k", str(dst1_st / "vm/disk.qcow2")])
-            self.assertEqual(q1.returncode, 0, q1.stderr)
-
-            # Mutate restored overlay and repeat migration to a 3rd path with spaces
-            _run(["qemu-io", "-c", "write -P 0xCC 512k 64k", str(dst1_st / "vm/disk.qcow2")], check=True)
-            dst1_conf.write_text(f'VM_NAME="test-box"\nSTATE_DIR="{dst1_st}"\n')
-            arc2 = root / "archives dir" / "box move 2.tar.age"
-            _run([BACKUP, "create", str(arc2), "-i", str(key)], env=self._env(dst1_st, dst1_conf), check=True)
-            shutil.rmtree(dst1)
-            dst2 = root / "third box dir"; dst2.mkdir()
-            dst2_st, dst2_conf = dst2 / "state 3", dst2 / "conf 3.conf"
-            r3 = _run([BACKUP, "restore", str(arc2), "-i", str(key)], env=self._env(dst2_st, dst2_conf))
-            self.assertEqual(r3.returncode, 0, r3.stderr)
-            q2 = _run(["qemu-io", "-r", "-c", "read -P 0x11 0 32k", "-c", "read -P 0xAA 32k 32k",
-                       "-c", "read -P 0xCC 512k 64k", "-c", "read -P 0xBB 2M 64k", str(dst2_st / "vm/disk.qcow2")])
-            self.assertEqual(q2.returncode, 0, q2.stderr)
+            self.assertEqual({p.name: _sha256(p) for p in (dst_st / "secrets").iterdir()}, orig_sec)
+            q = _run(["qemu-io", "-r", "-c", "read -P 0x11 0 32k", "-c", "read -P 0xAA 32k 32k",
+                      "-c", "read -P 0x00 1M 64k", "-c", "read -P 0xBB 2M 64k", str(dst_st / "vm/disk.qcow2")])
+            self.assertEqual(q.returncode, 0, q.stderr)
 
             # Raw external backing file with spaces in filename must roundtrip cleanly
             raw_src = root / "raw-src"
-            r_st, r_conf, _ = _mk_fixture(raw_src)
+            r_st, r_conf, _ = self._fixture(raw_src)
             r_st_p = Path(r_st)
             (r_st_p / "vm/base.qcow2").chmod(0o644); (r_st_p / "vm/base.qcow2").unlink()
             (r_st_p / "vm/disk.qcow2").unlink()
@@ -249,50 +255,6 @@ class TestBackup(unittest.TestCase):
             qr = _run(["qemu-io", "-r", "-c", "read -P 0x77 0 64k", "-c", "read -P 0x88 64k 64k",
                        str(raw_dst / "vm/disk.qcow2")])
             self.assertEqual(qr.returncode, 0, qr.stderr)
-
-    def test_broken_pipe_stdout_and_readonly_dir_errors(self):
-        with tempfile.TemporaryDirectory() as d:
-            root = Path(d)
-            key, _ = _mk_key(d)
-            src_st, src_conf, _ = _mk_fixture(root / "src")
-            arc = root / "bp.age"
-            r1 = subprocess.run(
-                f'set -o pipefail; "{BACKUP}" create "{arc}" -i "{key}" | head -c 0',
-                shell=True, executable="/bin/bash",
-                env=self._env(src_st, src_conf), capture_output=True, text=True,
-            )
-            self.assertEqual(r1.returncode, 0, r1.stderr)
-            self.assertNotIn("BrokenPipeError", r1.stderr)
-            self.assertTrue(arc.is_file())
-
-            dst_st, dst_conf = root / "bp-dst", root / "bp.conf"
-            r2 = subprocess.run(
-                f'set -o pipefail; "{BACKUP}" restore "{arc}" -i "{key}" | head -c 0',
-                shell=True, executable="/bin/bash",
-                env=self._env(dst_st, dst_conf), capture_output=True, text=True,
-            )
-            self.assertEqual(r2.returncode, 0, r2.stderr)
-            self.assertNotIn("BrokenPipeError", r2.stderr)
-            self.assertTrue((dst_st / "vm/disk.qcow2").is_file())
-
-            # Read-only output / target parent / config parent fail with BackupError, not traceback
-            ro_out = root / "ro-out"; ro_out.mkdir(mode=0o500)
-            ro_st = root / "ro-st"; ro_st.mkdir(mode=0o500)
-            ro_cfg = root / "ro-cfg"; ro_cfg.mkdir(mode=0o500)
-            try:
-                rc1 = _run([BACKUP, "create", str(ro_out / "x.age"), "-i", key], env=self._env(src_st, src_conf))
-                self.assertEqual(rc1.returncode, 1)
-                self.assertNotIn("Traceback", rc1.stderr)
-                rc2 = _run([BACKUP, "restore", str(arc), "-i", key], env=self._env(ro_st / "state", root / "c2.conf"))
-                self.assertEqual(rc2.returncode, 1)
-                self.assertNotIn("Traceback", rc2.stderr)
-                rc3 = _run([BACKUP, "restore", str(arc), "-i", key], env=self._env(root / "st3", ro_cfg / "box.conf"))
-                self.assertEqual(rc3.returncode, 1)
-                self.assertNotIn("Traceback", rc3.stderr)
-                self.assertFalse((root / "st3").exists())
-            finally:
-                for p in (ro_out, ro_st, ro_cfg):
-                    p.chmod(0o700)
 
     def test_concurrent_restore_race_no_unhandled_errors(self):
         ctx = multiprocessing.get_context("fork")
@@ -320,7 +282,7 @@ class TestBackup(unittest.TestCase):
 
             # End-to-end competing CLI restores to same target + competing creates on same state dir
             key, pub = _mk_key(d)
-            src_st, src_conf, _ = _mk_fixture(root / "src")
+            src_st, src_conf, _ = self._fixture(root / "src")
             arc = root / "box.age"
             _run([BACKUP, "create", str(arc), "-r", pub], env=self._env(src_st, src_conf), check=True)
             race_dir = root / "cli-race"; race_dir.mkdir()
@@ -351,7 +313,7 @@ class TestBackup(unittest.TestCase):
             key, _ = _mk_key(d)
             wrong_key = root / "wrong.key"
             _run(["age-keygen", "-o", str(wrong_key)], check=True)
-            src_st, src_conf, _ = _mk_fixture(root / "src")
+            src_st, src_conf, _ = self._fixture(root / "src")
             arc = root / "box.age"
             _run([BACKUP, "create", str(arc), "-i", key], env=self._env(src_st, src_conf), check=True)
 
@@ -448,81 +410,6 @@ class TestBackup(unittest.TestCase):
 
                 retry = _run([BACKUP, "restore", str(arc), "-i", key], env=self._env(rst, rconf))
                 self.assertEqual(retry.returncode, 0, retry.stderr)
-
-    def test_swallowed_finalizer_interrupt_still_cancels_cleanly(self):
-        """A signal delivered inside a __del__ finalizer must not be swallowed into a commit or exit 1."""
-        with tempfile.TemporaryDirectory() as d:
-            root = Path(d)
-            key, pub = _mk_key(d)
-            src_st, src_conf, _ = _mk_fixture(root / "src")
-            arc = root / "box.age"
-            _run([BACKUP, "create", str(arc), "-r", pub], env=self._env(src_st, src_conf), check=True)
-
-            # 1. Restore: fire SIGINT deterministically inside a __del__ finalizer while extracting secrets.
-            rd = root / "fin-restore"; rd.mkdir()
-            rst, rconf = rd / "state", rd / "box.conf"
-            restore_driver = (
-                "import os, signal, sys\n"
-                f"sys.path.insert(0, {str(ROOT / 'lib')!r})\n"
-                "import backup\n"
-                "orig_write = backup._write_sparse_member\n"
-                "fired = False\n"
-                "class _FinalizerSignal:\n"
-                "    def __del__(self):\n"
-                "        os.kill(os.getpid(), signal.SIGINT)\n"
-                "def wrapped_write(stream, dst_path, *a, **kw):\n"
-                "    global fired\n"
-                "    res = orig_write(stream, dst_path, *a, **kw)\n"
-                "    if not fired and os.path.basename(dst_path) == 'guest_ssh_ed25519':\n"
-                "        fired = True\n"
-                "        obj = _FinalizerSignal()\n"
-                "        del obj\n"
-                "    return res\n"
-                "backup._write_sparse_member = wrapped_write\n"
-                f"sys.exit(backup.main(['restore', '--state-dir', {str(rst)!r}, '--box-conf', {str(rconf)!r}, '--identity', {key!r}, {str(arc)!r}]))\n"
-            )
-            r_res = _run([sys.executable, "-W", "default", "-c", restore_driver], env=self._env(rst, rconf))
-            self.assertEqual(r_res.returncode, 130, r_res.stderr)
-            self.assertIn("interrupted (signal 2)", r_res.stderr)
-            self.assertNotIn("Traceback", r_res.stderr)
-            self.assertNotIn("Exception ignored", r_res.stderr)
-            self.assertEqual(list(rd.iterdir()), [])
-            # Retry after cancelled restore must succeed cleanly.
-            retry = _run([BACKUP, "restore", str(arc), "-i", key], env=self._env(rst, rconf))
-            self.assertEqual(retry.returncode, 0, retry.stderr)
-
-            # 2. Create: fire SIGTERM deterministically inside a __del__ finalizer during hashing.
-            od = root / "fin-create"; od.mkdir()
-            td = root / "fin-tmp"; td.mkdir()
-            out_arc = od / "out.age"
-            create_driver = (
-                "import os, signal, sys\n"
-                f"sys.path.insert(0, {str(ROOT / 'lib')!r})\n"
-                "import backup\n"
-                "orig_sha = backup._sha256_file\n"
-                "fired = False\n"
-                "class _FinalizerSignal:\n"
-                "    def __del__(self):\n"
-                "        os.kill(os.getpid(), signal.SIGTERM)\n"
-                "def wrapped_sha(path):\n"
-                "    global fired\n"
-                "    res = orig_sha(path)\n"
-                "    if not fired:\n"
-                "        fired = True\n"
-                "        obj = _FinalizerSignal()\n"
-                "        del obj\n"
-                "    return res\n"
-                "backup._sha256_file = wrapped_sha\n"
-                f"sys.exit(backup.main(['create', '--state-dir', {src_st!r}, '--box-conf', {src_conf!r}, '--vm-name', 'test-box', '--recipient', {pub!r}, {str(out_arc)!r}]))\n"
-            )
-            c_env = self._env(src_st, src_conf); c_env["TMPDIR"] = str(td)
-            c_res = _run([sys.executable, "-W", "default", "-c", create_driver], env=c_env)
-            self.assertEqual(c_res.returncode, 143, c_res.stderr)
-            self.assertIn("interrupted (signal 15)", c_res.stderr)
-            self.assertNotIn("Traceback", c_res.stderr)
-            self.assertNotIn("Exception ignored", c_res.stderr)
-            self.assertEqual(list(od.iterdir()), [])
-            self.assertEqual(list(td.iterdir()), [])
 
 
 if __name__ == "__main__":

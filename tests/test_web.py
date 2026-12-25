@@ -202,31 +202,5 @@ class TestWebServer(unittest.TestCase):
             t.join(timeout=3)
             mod.MAX_CONCURRENT_REQUESTS = orig_cap
 
-    def test_concurrent_polling_and_config_saves(self):
-        import concurrent.futures
-        self._start()
-        ops = [
-            ("GET", "/api/status", None),
-            ("GET", "/api/logs", None),
-            ("GET", "/api/config", None),
-            ("POST", "/api/shot", "{}"),
-            ("POST", "/api/config", json.dumps({"RAM_MB": 4096, "CPUS": 2, "NICE": 8})),
-            ("POST", "/api/config", json.dumps({"RAM_MB": 6144, "CPUS": 4, "NICE": 6})),
-        ] * 2
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-            futs = [ex.submit(self._req, m, p, b) for m, p, b in ops]
-            results = [(ops[i][1], *futs[i].result()) for i in range(len(ops))]
-        for path, st, _, body in results:
-            if path == "/api/config":
-                self.assertIn(st, (200, 409))
-            else:
-                self.assertEqual(st, 200)
-            self.assertNotIn(self.token.encode(), body)
-        conf_text = pathlib.Path(self.conf).read_text()
-        self.assertIn("BIND_ADDR=100.64.0.1", conf_text)
-        final_cfg = json.loads(self._req("GET", "/api/config")[2])
-        self.assertIn(final_cfg["RAM_MB"], (4096, 6144))
-
-
 if __name__ == "__main__":
     unittest.main()

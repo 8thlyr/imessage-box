@@ -21,21 +21,63 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check scripts and compatibility reports
+      - name: Lint scripts, validate reports, and install test deps
         run: |
+          (
+            sudo apt-get update -qq -o Acquire::Languages=none
+            sudo apt-get install -y -qq --no-install-recommends age qemu-utils
+          ) > "$RUNNER_TEMP/apt.log" 2>&1 &
+          apt_pid=$!
+
           for script in *.sh lib/*.sh guest/*.sh; do bash -n "$script"; done
           curl -fsSL -o "$RUNNER_TEMP/shellcheck.tar.xz" https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz
           echo "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198  $RUNNER_TEMP/shellcheck.tar.xz" | sha256sum -c -
           tar -xJ --strip-components=1 -C "$RUNNER_TEMP" shellcheck-v0.11.0/shellcheck < "$RUNNER_TEMP/shellcheck.tar.xz"
           rm -f "$RUNNER_TEMP/shellcheck.tar.xz"
-          "$RUNNER_TEMP/shellcheck" -x ./*.sh ./lib/*.sh ./guest/*.sh
+          printf '%s\0' ./*.sh ./lib/*.sh ./guest/*.sh | xargs -0 -n 1 -P "$(nproc)" "$RUNNER_TEMP/shellcheck" -x
           node --check web/app.js
           ./compat.sh validate
 
-      - name: Install test dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends age qemu-system-x86 qemu-utils qrencode zbar-tools
+          if ! wait "$apt_pid"; then
+            cat "$RUNNER_TEMP/apt.log"
+            exit 1
+          fi
 
       - name: Run tests
-        run: python3 -m unittest discover -s tests -v
+        run: |
+          python3 - <<'PY'
+          import concurrent.futures, glob, os, subprocess, sys, time
+          t0 = time.monotonic()
+          # Start largest/slowest test files first (LPT scheduling) to minimize parallel tail latency.
+          files = sorted(glob.glob("tests/test_*.py"), key=lambda p: -os.path.getsize(p))
+          if not files:
+              sys.exit("no test files found under tests/test_*.py")
+          def run_file(path):
+              name = os.path.basename(path)
+              t = time.monotonic()
+              p = subprocess.run(
+                  [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", name, "-v"],
+                  capture_output=True, text=True,
+              )
+              return name, p.returncode, time.monotonic() - t, p.stdout + p.stderr
+          failed = []
+          with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as ex:
+              futs = [ex.submit(run_file, p) for p in files]
+              for fut in concurrent.futures.as_completed(futs):
+                  name, rc, dt, out = fut.result()
+                  print(f"=== {name} ({dt:.2f}s, rc={rc}) ===")
+                  if rc != 0:
+                      print(out)
+                      failed.append(name)
+                  elif "Ran 0 tests" in out:
+                      print(out)
+                      failed.append(f"{name} (0 tests)")
+                  else:
+                      for line in out.splitlines():
+                          if line.startswith(("Ran ", "OK", "test_")):
+                              print(line)
+          print(f"\nTotal parallel test wall time: {time.monotonic() - t0:.2f}s ({len(files)} files)")
+          if failed:
+              print(f"FAILED files: {', '.join(failed)}", file=sys.stderr)
+              sys.exit(1)
+          PY
